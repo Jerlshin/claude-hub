@@ -27,6 +27,7 @@ CONVENIENCE_WRAPPERS: tuple[tuple[str, str], ...] = (
     ("claude-handoff", "handoff"),
     ("claude-switch", "handoff"),
     ("claude-adopt", "adopt"),
+    ("claude-stop", "stop"),
 )
 
 

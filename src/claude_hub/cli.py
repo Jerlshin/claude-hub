@@ -37,6 +37,7 @@ from claude_hub.sessions import (
     format_tasks_plain,
     serialize_session,
 )
+from claude_hub.stop import build_stop_plan, execute_stop
 from claude_hub.sync import install_shell_rc_hooks, sync_all
 from claude_hub.ui import (
     Column,
@@ -128,6 +129,7 @@ def render_help_overview(theme: Theme) -> str:
         row("sessions [--all]", "claude-sessions", "Live/background/recent sessions, tasks & scratchpads"),
         row("handoff [ID]", "claude-handoff", "Resume a session on another account (--to <acct|auto>)"),
         row("adopt [ID]", "claude-adopt", "Push/resume into target background daemon & attach"),
+        row("stop <ID...>", "claude-stop", "Gracefully stop live BG/FG session(s) by ID (keeps state)"),
         "",
         f"{theme.bold('ACCOUNT LIFECYCLE')}",
         row("init", "", "Auto-discover ~/.claude* profiles & bootstrap shared state"),
@@ -147,6 +149,7 @@ def render_help_overview(theme: Theme) -> str:
         f"  {theme.dim('$')} {theme.cyan('claude-sessions')}                          {theme.dim('# See live FG/BG sessions & 27/34 task counts')}",
         f"  {theme.dim('$')} {theme.cyan('claude-handoff 3e9e32c0 --to auto')}        {theme.dim('# Resume on best available account automatically')}",
         f"  {theme.dim('$')} {theme.cyan('claude-adopt 3e9e32c0 --to work')}          {theme.dim('# Move into backup background daemon & attach')}",
+        f"  {theme.dim('$')} {theme.cyan('claude-stop 3e9e32c0')}                     {theme.dim('# Stop a live BG/FG session (preserves tasks & state)')}",
         f"  {theme.dim('$')} {theme.cyan('claude-work --keychain')}                   {theme.dim('# Run using Keychain login instead of 1yr token')}",
         f"  {theme.dim('$')} {theme.cyan('claude-hub doctor --fix --probe')}          {theme.dim('# Auto-repair links/perms & probe every profile')}",
         "",
@@ -701,8 +704,95 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     for line in render_table(theme, columns, table_rows):
         print(line)
 
-    print(theme.dim("\nTip: hand off any session via `claude-handoff <id> --to <account|auto>` or `claude-adopt <id> --to <account>`"))
+    print(theme.dim("\nTip: `claude-handoff <id> --to auto` · `claude-adopt <id> --to <acct>` · `claude-stop <id>`"))
     return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    reg = load_registry(home)
+    theme = _make_theme(args)
+
+    results_json: list[dict[str, Any]] = []
+    exit_code = 0
+
+    for query in args.sessions:
+        plan = build_stop_plan(
+            reg,
+            query,
+            account_filter=args.account,
+            force=args.force,
+            kill=args.kill,
+            remove_bg=args.rm,
+            home=home,
+        )
+
+        if args.dry_run:
+            if args.json:
+                results_json.append(plan.to_dict())
+                continue
+            tgts_str = (
+                ", ".join(
+                    f"{t.account} ({t.kind}{f' · pid {t.pid}' if t.pid else ''})" for t in plan.targets
+                )
+                if plan.targets
+                else "none (not running)"
+            )
+            items = [
+                ("Session", f"{theme.cyan_bold(plan.short_id)}  {theme.dim(plan.session_id)}"),
+                ("Targets", tgts_str),
+                ("Workspace", short_path(plan.cwd, home) if plan.cwd else "·"),
+                ("Options", " · ".join(x for x in ("force" if plan.force else "", "kill" if plan.kill else "", "rm" if plan.remove_bg else "") if x) or "graceful"),
+            ]
+            for line in render_kv_panel(theme, "Stop Session Plan (dry-run)", items):
+                print(line)
+            for notice in plan.notices:
+                print(f"  {theme.yellow('!')} {notice}")
+            for sh_lbl in plan.in_flight_shells[:3]:
+                if plan.blocked_by_in_flight:
+                    print(f"    {theme.dim('├─')} {theme.dim(truncate_text(sh_lbl, 88))}")
+            if plan.blocked_by_in_flight:
+                exit_code = 1
+            continue
+
+        outcome = execute_stop(plan, reg)
+        if args.json:
+            results_json.append(outcome.to_dict())
+            if outcome.status in ("blocked", "failed"):
+                exit_code = 1
+            continue
+
+        if outcome.status == "stopped":
+            for st in outcome.stopped_targets:
+                kind = st["kind"]
+                pid_s = f" · pid {st['pid']}" if st.get("pid") else ""
+                rm_s = " · removed from roster" if st.get("removed") else ""
+                meta_s = f"({kind}{pid_s}{rm_s})"
+                print(
+                    f"{theme.green_bold('✓')} Stopped {theme.cyan_bold(outcome.short_id)} "
+                    f"on {theme.bold(st['account'])} {theme.dim(meta_s)} "
+                    f"{theme.dim('— conversation, tasks & scratchpad preserved')}"
+                )
+        elif outcome.status == "already_stopped":
+            print(f"{theme.dim('○')} Session {theme.cyan_bold(outcome.short_id)} is already stopped.")
+        elif outcome.status == "blocked":
+            exit_code = 1
+            for n in outcome.notices:
+                print(f"{theme.yellow_bold('!')} {n}", file=sys.stderr)
+            for sh_lbl in plan.in_flight_shells[:3]:
+                print(f"  {theme.dim('├─')} {theme.dim(truncate_text(sh_lbl, 88))}", file=sys.stderr)
+        else:
+            exit_code = 1
+            for err in outcome.errors:
+                print(f"{theme.red_bold('✕')} {outcome.short_id}: {err}", file=sys.stderr)
+
+        if outcome.status != "blocked":
+            for n in outcome.notices:
+                print(f"  {theme.dim('›')} {theme.dim(n)}")
+
+    if args.json:
+        print(json.dumps(results_json[0] if len(results_json) == 1 else results_json, indent=2))
+    return exit_code
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:
@@ -1047,6 +1137,21 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     )
     _add_handoff_flags(p_ad, default_bg=True, default_attach=True)
     p_ad.set_defaults(func=cmd_handoff)
+
+    # stop
+    p_sp = _add_sub(
+        "stop",
+        aliases=("kill",),
+        help="Gracefully stop live background or foreground session(s) by ID (preserves transcript, tasks & scratchpad)",
+    )
+    p_sp.add_argument("sessions", nargs="+", help="One or more session UUIDs or 8-char short IDs")
+    p_sp.add_argument("--account", help="Only stop the session on this specific account")
+    p_sp.add_argument("-f", "--force", action="store_true", help="Stop even if background shell commands are still in flight")
+    p_sp.add_argument("-k", "--kill", action="store_true", help="Escalate to SIGKILL if process does not exit gracefully")
+    p_sp.add_argument("--rm", action="store_true", help="Also remove stopped background entry from `claude agents` (keeps conversation)")
+    p_sp.add_argument("--dry-run", action="store_true", help="Preview stop plan without sending signals")
+    p_sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_sp.set_defaults(func=cmd_stop)
 
     # sync
     p_sy = _add_sub("sync", help="Reconcile shared state symlinks, persistent tmpdir, wrappers, and shell loaders")

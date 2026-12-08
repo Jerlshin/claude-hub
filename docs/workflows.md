@@ -39,6 +39,13 @@ If the quota-blocked background worker still has live shell commands running (e.
   ```bash
   claude-handoff 3e9e32c0 --to backup --stop-source
   ```
+- Or stop any live background or foreground session directly by ID across any account (preserving transcripts, tasks, plans, and scratchpad):
+  ```bash
+  claude-stop 3e9e32c0                       # Safe graceful stop (refuses if shell cmds are in flight)
+  claude-stop 3e9e32c0 --force               # Force-stop even with in-flight commands
+  claude-stop 3e9e32c0 --force --rm          # Stop and also remove from `claude agents`
+  claude-stop b2c246e1 --account default     # Stop only on a specific account
+  ```
 
 ---
 

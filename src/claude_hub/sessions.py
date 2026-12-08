@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 from typing import Any
 
 from claude_hub.paths import (
@@ -23,11 +24,23 @@ def pid_alive(pid: int | None) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    # Treat unreaped zombie processes ('Z' state) as exited, not alive.
+    try:
+        st = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "state="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        if not st or st.startswith("Z"):
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def task_summary(shared: pathlib.Path, session_id: str) -> dict[str, int] | None:
@@ -173,6 +186,8 @@ def collect_sessions(reg: dict[str, Any]) -> list[dict[str, Any]]:
                 "bg_account": None,
                 "bg_accounts": set(),
                 "fg_accounts": set(),
+                "bg_pids": {},
+                "fg_pids": {},
                 "tasks": None,
                 "scratch_shared": 0,
                 "scratch_legacy": 0,
@@ -201,6 +216,8 @@ def collect_sessions(reg: dict[str, Any]) -> list[dict[str, Any]]:
                         rec["bg_live"] = True
                         rec["bg_account"] = aname
                         rec["bg_accounts"].add(aname)
+                        if isinstance(wpid, int):
+                            rec["bg_pids"][aname] = wpid
                         rec["account"] = aname
                         rec["mode"] = "BG-LIVE"
                         rec["pid"] = wpid
@@ -232,6 +249,10 @@ def collect_sessions(reg: dict[str, Any]) -> list[dict[str, Any]]:
                         if aname not in rec["bg_accounts"]:
                             rec["fg_live"] = True
                             rec["fg_accounts"].add(aname)
+                            if isinstance(spid, int):
+                                rec["fg_pids"].setdefault(aname, [])
+                                if spid not in rec["fg_pids"][aname]:
+                                    rec["fg_pids"][aname].append(spid)
                             if not rec["bg_live"]:
                                 rec["mode"] = "FG-LIVE"
                                 rec["account"] = aname

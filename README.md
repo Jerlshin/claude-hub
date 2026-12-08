@@ -158,6 +158,7 @@ claude-hub doctor --fix             # Auto-repairs symlinks, wrappers, and 0600/
 | `claude-hub sessions [--all] [--cwd] [--account] [--json]` | `claude-sessions` | Unified view of active/background/recent sessions, task progress, scratchpad counts & blocks |
 | `claude-hub handoff [ID] --to <acct\|auto>` | `claude-handoff`, `claude-switch` | Resume a session on another account with tasks, plans, scratchpad, CWD & flags preserved |
 | `claude-hub adopt [ID] --to <acct\|auto>` | `claude-adopt` | Hand off a session directly into the target account's background daemon (`--bg --attach`) |
+| `claude-hub stop <ID...> [--force] [--rm]` | `claude-stop` | Gracefully stop live BG/FG session(s) by ID across any account (preserves state; protects in-flight cmds) |
 | `claude-hub token <acct> [--from-stdin \| --file]` | — | Mint or store a `0600` 1-year setup-token with format validation & duplicate-paste protection |
 | `claude-hub add <name> [email]` | — | Provision a new account profile, link shared state, and regenerate wrappers & shell loaders |
 | `claude-hub remove <name> [--delete-dir]` | — | Unregister a profile cleanly (keeps `~/.claude-<name>` unless `--delete-dir` is passed) |
