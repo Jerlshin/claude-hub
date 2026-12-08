@@ -1,0 +1,83 @@
+# Architecture & Internals
+
+This document explains how `claude-hub` integrates cleanly with Claude Code's runtime without breaking active sessions, background daemons, or per-account authentication.
+
+---
+
+## 1. Shared vs. Isolated State Matrix
+
+Claude Code reads most state relative to `$CLAUDE_CONFIG_DIR` (or `~/.claude` when unset). Sharing the right directories—and isolating the wrong ones—is critical.
+
+### Shared (`~/.claude-shared/`, symlinked into every profile)
+
+| Entry | Purpose |
+|---|---|
+| `projects/` | Session transcripts (`.jsonl`) and per-project auto-memory |
+| `tasks/` | Task checklists (`TaskCreate` / `TaskUpdate` / `TaskList`), keyed by session UUID or `CLAUDE_CODE_TASK_LIST_ID` |
+| `plans/` | Plan-mode Markdown documents |
+| `todos/` | Legacy todo lists |
+| `teams/` | Multi-agent team state |
+| `agent-memory/` | User-scoped agent memory |
+| `agents/`, `commands/`, `output-styles/`, `rules/`, `workflows/` | User-level customizations |
+| `skills/`, `plugins/` | Installed skills and plugins |
+| `file-history/`, `paste-cache/`, `session-env/`, `history.jsonl` | Edit history, paste artifacts, session env, and prompt history |
+| `CLAUDE.md` *(optional)* | Points to `~/.claude-shared/CLAUDE.md` or an externally managed canonical file (`claude_md_target` in `accounts.json`) |
+
+### Strictly Isolated (kept local to each `~/.claude*` directory)
+
+| Entry | Why It Must Stay Isolated |
+|---|---|
+| `oauth_token`, `oauth_token.meta` | Per-account 1-year credentials (`0600`) |
+| `.claude.json` (`~/.claude.json` for `default`) | Stores `oauthAccount`, organization UUIDs, and account-specific profile metadata |
+| `daemon/`, `daemon.lock`, `daemon.log`, `daemon.status.json` | Each profile runs its own background daemon supervisor keyed by `sha256(CLAUDE_CONFIG_DIR)[:8]` |
+| `sessions/` | Live PID descriptors and peer tokens for running processes |
+| `jobs/` | Daemon job state including `providerEnv.CLAUDE_CONFIG_DIR` and `respawnFlags` |
+| `policy-limits.json*`, `remote-settings.json*`, `mcp-needs-auth-cache.json` | Per-organization policy limits and auth caches |
+| `settings.json` | Atomic writes by Claude Code replace symlinks; `claude-hub sync` updates `env.CLAUDE_CODE_TMPDIR` in place cleanly |
+
+---
+
+## 2. Persistent Cross-Account Scratchpad (`CLAUDE_CODE_TMPDIR`)
+
+Claude Code stores session scratchpads and background shell outputs in two locations under `{CLAUDE_CODE_TMPDIR || "/tmp"}/claude-{uid}/`:
+
+1. **Short-hash scratchpad**: `s/<12-digit-id>/scratchpad/` where `<12-digit-id>` is computed solely from `sessionId` (independent of `CLAUDE_CONFIG_DIR`):
+   ```python
+   digest = hashlib.sha256(session_id.lower().encode("utf-8")).digest()
+   scratch_id = f"{int.from_bytes(digest[:8], 'big') % (10**12):012d}"
+   ```
+2. **Project-scoped scratchpad & task outputs**: `<sanitized-cwd>/<session-id>/{scratchpad,tasks}/`.
+
+Because neither path depends on `CLAUDE_CONFIG_DIR`, exporting the same `CLAUDE_CODE_TMPDIR` across every profile makes scratchpads automatically shared and persistent across reboots.
+
+### Runtime Safety Invariants Enforced by `claude-hub`
+
+- **Real directory, never a symlink**: Claude Code opens `CLAUDE_CODE_TMPDIR` with `O_NOFOLLOW` and refuses symlinks. Both `claude-profile` and `claude-hub sync` refuse symlinked tmpdirs.
+- **Strict ownership & mode (`0700`)**: Owned by `os.getuid()` with `0700` permissions.
+- **Unix domain socket path length (< 104 bytes on macOS)**: `claude-hub doctor` verifies that the longest socket path under `CLAUDE_CODE_TMPDIR` stays safely under macOS's `struct sockaddr_un.sun_path` 104-byte cap.
+
+---
+
+## 3. Decoupled Per-Account Authentication (`claude-profile`)
+
+The POSIX `/bin/sh` launcher installed at `~/.local/bin/claude-profile` runs before every `claude` invocation with sub-millisecond overhead:
+
+1. **Eliminates global lock-in**: Runs `unset CLAUDE_CODE_OAUTH_TOKEN` unconditionally so no stale global env var can leak across accounts.
+2. **Preserves `default` semantics**: Unsets `CLAUDE_CONFIG_DIR` for `default` so Claude Code continues reading `~/.claude.json` and the default macOS Keychain entry (`Claude Code-credentials`), while named accounts export `CLAUDE_CONFIG_DIR="$HOME/.claude-<name>"` (`Claude Code-credentials-<sha256[:8]>`).
+3. **Coexistence of 1-year tokens and Keychain logins**:
+   - Normally reads `<profile>/oauth_token` and passes `CLAUDE_CODE_OAUTH_TOKEN` **only** into `exec claude`.
+   - Skips token injection when `--keychain`, `CLAUDE_AUTH_MODE=keychain`, `setup-token`, `auth login`, or `auth logout` is passed.
+
+---
+
+## 4. Safe Foreground & Background Session Handoff
+
+Because an already-running background daemon worker has its source account's `CLAUDE_CODE_OAUTH_TOKEN` baked into its OS environment, switching accounts requires resuming the session under the target profile:
+
+1. **Session & CWD Resolution**: Resolves full UUID, 8-char prefix, or `latest` across all profiles' daemon rosters, active `sessions/*.json`, `jobs/*/state.json`, and shared `projects/` transcripts (with greedy filesystem path decoding if a transcript was pruned).
+2. **Legacy Scratchpad Sync**: Copies any newer scratchpad files from `/private/tmp/claude-<uid>/` (or `/tmp/claude-<uid>/`) into `~/.claude-shared/tmp/` non-destructively (APFS copy-on-write on macOS).
+3. **In-Flight Shell Protection**: Checks `inFlight.tasks` in the source worker's `jobs/<short>/state.json`:
+   - If the source worker is quota-blocked with **0** in-flight child commands, `claude-handoff` cleanly stops it (`<source> stop <short>`, preserving transcripts & tasks) and resumes the exact session ID on the target account.
+   - If the source worker has **active in-flight shell commands** (e.g., a running training job or monitor script), `claude-handoff` **keeps the source worker alive** unless `--stop-source` is explicitly passed.
+4. **Task List Continuity Across Forks**: When a session has tasks in `~/.claude-shared/tasks/<session-id>/`, `claude-handoff` exports `CLAUDE_CODE_TASK_LIST_ID=<original-session-id>` so even a forked session (`--fork-session`) continues reading and updating the exact same task checklist.
+5. **Background Adoption (`claude-adopt` / `--bg --attach`)**: Launches `--bg --resume <session-id>` on the target account's daemon with preserved `respawnFlags` (`--model`, `--effort`, `--permission-mode`) and immediately attaches your terminal.

@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Tooling & test caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local secrets & runtime state (never commit)
+.env
+.env.*
+accounts.json
+oauth_token
+oauth_token.meta
+.probe-cache.json
+*.sops.yaml
