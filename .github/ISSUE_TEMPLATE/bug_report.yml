@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a bug, unexpected routing behavior, or edge case in claude-hub
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please make sure **no raw OAuth tokens or personal secrets** are pasted below.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `claude-pool -a work,backup`
+        2. Run `claude-switch --to auto`
+        3. See error...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `claude-hub --version`, `claude --version`, OS, and shell (Fish/Zsh/Bash).
+      placeholder: |
+        - claude-hub: v0.2.0
+        - Claude Code: 2.1.x
+        - OS: macOS / Ubuntu
+        - Shell: zsh / fish / bash
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`claude-hub doctor` output (redacted if needed)"
+      render: text

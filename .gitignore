@@ -30,4 +30,6 @@ accounts.json
 oauth_token
 oauth_token.meta
 .probe-cache.json
+.usage-cache.json
+.usage-history.json
 *.sops.yaml

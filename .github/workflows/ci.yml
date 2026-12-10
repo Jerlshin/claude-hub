@@ -5,12 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint-and-hygiene:
+  lint-and-build:
+    name: Lint, Hygiene & Package Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - name: Lint with ruff
         run: uvx ruff check src tests
       - name: Check POSIX shell syntax
@@ -27,8 +34,13 @@ jobs:
             echo "ERROR: hardcoded macOS /Users/ path found in repo!" >&2
             exit 1
           fi
+      - name: Build sdist & wheel
+        run: |
+          uv build
+          ls -lh dist/
 
   test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +54,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Install Python ${{ matrix.python-version }} and test
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Install Python ${{ matrix.python-version }} and run pytest
         run: |
           uv venv --python ${{ matrix.python-version }}
           uv pip install -e ".[dev]"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import socketserver
 import threading
 import time
 
@@ -95,7 +96,14 @@ def mock_anthropic_server():
             self.end_headers()
             self.wfile.write(b'{"id":"msg_test","content":[{"type":"text","text":"hi"}]}')
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class FastHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(port)
+
+    srv = FastHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "claude-hub"
 version = "0.2.0"
-description = "Unified multi-account infrastructure, shared state, persistent scratchpad, and seamless session handoff for Claude Code."
+description = "Zero-restart multi-account pool, live auth router, unified quota graph & session handoff for Claude Code."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -20,6 +20,8 @@ keywords = [
   "cli",
   "developer-tools",
   "session-handoff",
+  "auth-router",
+  "rate-limit",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -50,6 +52,8 @@ claude-hub = "claude_hub.cli:main"
 [project.urls]
 Homepage = "https://github.com/Jerlshin/claude-hub"
 Repository = "https://github.com/Jerlshin/claude-hub"
+Documentation = "https://github.com/Jerlshin/claude-hub/blob/main/docs/architecture.md"
+Changelog = "https://github.com/Jerlshin/claude-hub/blob/main/CHANGELOG.md"
 Issues = "https://github.com/Jerlshin/claude-hub/issues"
 
 [tool.hatch.build.targets.wheel]

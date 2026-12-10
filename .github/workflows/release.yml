@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Run lint & test suite
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]"
+          uv run ruff check src tests
+          uv run pytest -v
+      - name: Build wheel, sdist & SHA256 checksums
+        run: |
+          uv build
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+      - name: Publish Release Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "claude-hub ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

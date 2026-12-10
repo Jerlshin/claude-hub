@@ -38,14 +38,13 @@ import re
 import secrets
 import signal
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 from claude_hub import __version__
@@ -866,6 +865,13 @@ class AuthRouterServer(http.server.ThreadingHTTPServer):
         self.state = state
         super().__init__(server_address, AuthRouterHandler)
 
+    def server_bind(self) -> None:
+        """Bind loopback socket directly without blocking on reverse DNS (socket.getfqdn)."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
 
 class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1329,27 +1335,33 @@ def router_request(
     if not _pid_alive_fast(pid):
         raise RuntimeError("claude-hub router is not running (stale endpoint). Run `claude-hub router start`.")
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method=method,
-        headers={
-            "X-Claude-Hub-Secret": secret,
-            "Content-Type": "application/json",
-        },
-    )
+    headers = {
+        "Host": f"127.0.0.1:{port}",
+        "X-Claude-Hub-Secret": secret,
+        "Content-Type": "application/json",
+        "Connection": "close",
+    }
+    if data is not None:
+        headers["Content-Length"] = str(len(data))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-        try:
-            err = json.loads(body).get("error", body)
-        except Exception:
-            err = body or f"HTTP {exc.code}"
-        raise RuntimeError(f"Router request failed: {err}") from exc
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            try:
+                err = json.loads(raw).get("error", raw)
+            except Exception:
+                err = raw or f"HTTP {resp.status}"
+            raise RuntimeError(f"Router request failed: {err}")
+        return json.loads(raw) if raw.strip() else {}
+    except RuntimeError:
+        raise
     except Exception as exc:
         raise RuntimeError(f"Could not reach claude-hub router on 127.0.0.1:{port}: {exc}") from exc
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
 
 
 def get_router_status(home: pathlib.Path | None = None) -> dict[str, Any]:
@@ -1425,7 +1437,9 @@ def start_router_daemon(
                 cfg["policy"] = policy
             if upstream is not None:
                 cfg["upstream"] = upstream
-            chosen_port = pick_router_port(int(cfg.get("port") or DEFAULT_ROUTER_PORT))
+            raw_port = cfg.get("port")
+            preferred = DEFAULT_ROUTER_PORT if raw_port is None else int(raw_port)
+            chosen_port = pick_router_port(preferred)
             cfg["port"] = chosen_port
             save_router_config(cfg, h)
 

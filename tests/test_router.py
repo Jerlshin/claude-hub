@@ -3,14 +3,14 @@ live shell/monitor detection, FG continuity handoff, launcher proxy wiring, and 
 
 from __future__ import annotations
 
+import http.client
 import http.server
 import json
 import os
+import socketserver
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from claude_hub.cli import main
 from claude_hub.doctor import run_doctor
@@ -145,7 +145,14 @@ def _start_mock_anthropic_server():
         do_POST = _handle
         do_HEAD = _handle
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockAnthropicHandler)
+    class FastHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(port)
+
+    srv = FastHTTPServer(("127.0.0.1", 0), MockAnthropicHandler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -153,22 +160,27 @@ def _start_mock_anthropic_server():
 
 
 def _post_via_router(port: int, secret: str, init_acct: str, slot: str, token: str, sid: str) -> tuple[int, str]:
-    url = f"http://127.0.0.1:{port}/r/{secret}/{init_acct}/{slot}/v1/messages?beta=true"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}]}).encode(),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "X-Claude-Code-Session-Id": sid,
-        },
-    )
+    path = f"/r/{secret}/{init_acct}/{slot}/v1/messages?beta=true"
+    body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", errors="replace")
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "X-Claude-Code-Session-Id": sid,
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
 
 
 def test_router_live_switch_sse_isolation_and_passive_usage(isolated_env, tmp_path, capsys):
@@ -198,15 +210,13 @@ def test_router_live_switch_sse_isolation_and_passive_usage(isolated_env, tmp_pa
         # Unauthorized secret must be rejected with 403 on both proxy and control plane
         code_bad, _ = _post_via_router(rport, "deadbeef00000000", "default", "p999-1", "tok", sid_a)
         assert code_bad == 403
-        req_bad_ctrl = urllib.request.Request(
-            f"http://127.0.0.1:{rport}/_hub/health",
-            headers={"X-Claude-Hub-Secret": "wrong"},
-        )
+        conn_bad = http.client.HTTPConnection("127.0.0.1", rport, timeout=3)
         try:
-            urllib.request.urlopen(req_bad_ctrl, timeout=3)
-            raise AssertionError("Expected 403")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 403
+            conn_bad.request("GET", "/_hub/health", headers={"X-Claude-Hub-Secret": "wrong", "Connection": "close"})
+            resp_bad = conn_bad.getresponse()
+            assert resp_bad.status == 403
+        finally:
+            conn_bad.close()
 
         default_tok = (home / ".claude/oauth_token").read_text(encoding="utf-8").strip()
 
