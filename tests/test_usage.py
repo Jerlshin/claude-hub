@@ -11,14 +11,18 @@ import pytest
 
 from claude_hub.auth import save_account_token
 from claude_hub.cli import main
-from claude_hub.ui import Theme, strip_ansi
+from claude_hub.ui import Theme, display_width, render_scale_ruler, strip_ansi
 from claude_hub.usage import (
     AccountUsage,
     collect_local_usage_summary,
+    compute_fleet_summary,
     fetch_all_usage,
     format_countdown,
     get_cached_usage,
+    load_usage_history,
     recommend_account,
+    record_usage_history,
+    usage_trend_points,
 )
 
 
@@ -198,3 +202,77 @@ def test_local_usage_summary(isolated_env):
     assert summary["tasks_total"] == 3
     assert summary["tasks_done"] == 1
     assert summary["tasks_wip"] == 1
+
+
+def test_fleet_capacity_summary_graph_primitives_and_history(isolated_env, mock_anthropic_server, monkeypatch, capsys):
+    home = isolated_env["home"]
+    reg = isolated_env["reg"]
+    monkeypatch.setenv("CLAUDE_HUB_API_BASE", mock_anthropic_server)
+
+    # 1. Precision meter_bar, stacked_bar, sparkline, and scale ruler widths
+    t = Theme(color=True)
+    m0 = strip_ansi(t.meter_bar(0.0, width=20))
+    m50 = strip_ansi(t.meter_bar(50.0, width=20))
+    m100 = strip_ansi(t.meter_bar(100.0, width=20, rejected=True))
+    assert display_width(m0) == 22 and m0 == "│" + "·" * 20 + "│"
+    assert display_width(m50) == 22 and m50.count("█") == 10
+    assert display_width(m100) == 22 and m100 == "│" + "█" * 20 + "│"
+    assert display_width(render_scale_ruler(32, framed=True)) == 34
+    assert "25%" in render_scale_ruler(32) and "75%" in render_scale_ruler(32)
+
+    stk = strip_ansi(t.stacked_bar([("a", 80.0, "green"), ("b", 40.0, "cyan")], total=200.0, width=20))
+    assert display_width(stk) == 22 and stk.count("█") == 12
+
+    sp = strip_ansi(t.sparkline([0.0, 25.0, 50.0, 75.0, 100.0]))
+    assert len(sp) == 5 and sp[0] == "▁" and sp[-1] == "█"
+
+    # 2. Fleet capacity math across mixed OK / LIMITED / REVOKED accounts
+    now = time.time()
+    accs = [{"name": "a"}, {"name": "b"}, {"name": "c"}, {"name": "d"}]
+    umap = {
+        "a": AccountUsage(account="a", status="OK", five_hour_pct=10.0, seven_day_pct=20.0, checked_at=now),
+        "b": AccountUsage(account="b", status="OK", five_hour_pct=80.0, seven_day_pct=40.0, checked_at=now),
+        "c": AccountUsage(account="c", status="LIMITED", five_hour_pct=0.0, seven_day_pct=100.0, checked_at=now),
+        "d": AccountUsage(account="d", status="REVOKED", checked_at=now),
+    }
+    fleet = compute_fleet_summary(accs, umap)
+    assert fleet["authenticated_accounts"] == 3
+    assert fleet["ready_accounts"] == 2
+    assert fleet["limited_accounts"] == 1
+    assert fleet["needs_auth_accounts"] == 1
+    # Effective free: a=min(90,80)=80, b=min(20,60)=20, c=0 -> 100/300 = 1.00 seats free (33.3%)
+    assert fleet["effective_seats_free"] == 1.0
+    assert fleet["total_seats"] == 3.0
+    assert fleet["headroom_breakdown"][0]["account"] == "a"
+
+    # 3. Rolling usage history recording & burn-rate trend calculation
+    record_usage_history(
+        [AccountUsage(account="a", status="OK", five_hour_pct=10.0, seven_day_pct=20.0, checked_at=now - 1800)],
+        home=home,
+    )
+    record_usage_history(
+        [AccountUsage(account="a", status="OK", five_hour_pct=20.0, seven_day_pct=22.0, checked_at=now)],
+        home=home,
+    )
+    hist = load_usage_history(home)
+    vals, rate = usage_trend_points(hist, "a", window="5h")
+    assert vals == [10.0, 20.0]
+    assert rate == "+20%/h"
+
+    # 4. CLI unified dashboard, --compact, and --json fleet payload
+    assert main(["usage"]) == 0
+    out_graph = capsys.readouterr().out
+    assert "UNIFIED FLEET CAPACITY" in out_graph
+    assert "QUOTA GRAPH" in out_graph
+    assert "5h Session Pool" in out_graph
+    assert "7d Weekly Pool" in out_graph
+    assert "Usable Headroom" in out_graph
+
+    assert main(["usage", "--cached", "--compact"]) == 0
+    out_compact = capsys.readouterr().out
+    assert "5H SESSION" in out_compact and "7D WEEKLY" in out_compact
+
+    assert main(["usage", "--cached", "--json"]) == 0
+    j = json.loads(capsys.readouterr().out)
+    assert "fleet" in j
+    assert j["fleet"]["authenticated_accounts"] == len(reg["accounts"])

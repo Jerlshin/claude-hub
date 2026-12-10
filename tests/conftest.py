@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 
 import pytest
@@ -46,6 +47,8 @@ payload = {
     "CLAUDE_CODE_TMPDIR": os.environ.get("CLAUDE_CODE_TMPDIR"),
     "CLAUDE_ACCOUNT_PROFILE": os.environ.get("CLAUDE_ACCOUNT_PROFILE"),
     "CLAUDE_CODE_TASK_LIST_ID": os.environ.get("CLAUDE_CODE_TASK_LIST_ID"),
+    "ANTHROPIC_BASE_URL": os.environ.get("ANTHROPIC_BASE_URL"),
+    "CLAUDE_HUB_SLOT": os.environ.get("CLAUDE_HUB_SLOT"),
     "HAS_OAUTH_TOKEN": bool(tok),
     "OAUTH_TOKEN_TAG": tok if (tok and tok.startswith("sk-ant-oat01-test-")) else ("set" if tok else None),
 }
@@ -116,18 +119,20 @@ def isolated_env(
         (tdir / "2.json").write_text(json.dumps({"id": "2", "subject": "Task two", "status": "in_progress"}))
         (tdir / "3.json").write_text(json.dumps({"id": "3", "subject": "Task three", "status": "pending"}))
 
-        # Create dummy claude-hub executable in bdir for wrapper checks
+        # Create claude-hub executable in bdir using the active Python interpreter
         hub_stub = bdir / "claude-hub"
-        hub_stub.write_text("#!/bin/sh\nexec python3 -m claude_hub \"$@\"\n", encoding="utf-8")
+        hub_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m claude_hub "$@"\n', encoding="utf-8")
         os.chmod(hub_stub, 0o755)
 
         monkeypatch.setenv("CLAUDE_HUB_HOME", str(home))
         monkeypatch.setenv("CLAUDE_HUB_BIN_DIR", str(bdir))
         monkeypatch.setenv("CLAUDE_HUB_CLAUDE_BIN", str(fake_claude_bin))
+        monkeypatch.setenv("CLAUDE_HUB_PROXY", "0")
         monkeypatch.setenv("NO_COLOR", "1")
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_TMPDIR", raising=False)
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
 
         reg = build_default_registry(home=home)
         reg["claude_bin"] = str(fake_claude_bin)

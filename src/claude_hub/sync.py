@@ -21,11 +21,13 @@ from claude_hub.paths import (
 )
 
 CONVENIENCE_WRAPPERS: tuple[tuple[str, str], ...] = (
+    ("claude-pool", "pool"),
     ("claude-accounts", "status"),
     ("claude-usage", "usage"),
     ("claude-sessions", "sessions"),
+    ("claude-switch", "switch"),
+    ("claude-router", "router"),
     ("claude-handoff", "handoff"),
-    ("claude-switch", "handoff"),
     ("claude-adopt", "adopt"),
     ("claude-stop", "stop"),
 )
@@ -424,6 +426,15 @@ def sync_all(
         f'exec {shlex.quote(str(hub_bin))} token "$@"\n'
     )
     atomic_write_text(token_shim, shim_src, mode=0o755)
+
+    # Tighten permissions on local router state if initialized
+    rdir = shared / "router"
+    if rdir.is_dir() and not rdir.is_symlink():
+        os.chmod(rdir, 0o700)
+        for fn in ("secret", "endpoint", "config.json", "state.json", "routes.json", "router.log", "router.lock"):
+            rf = rdir / fn
+            if rf.is_file():
+                os.chmod(rf, 0o600)
 
     report.shell_loaders = generate_shell_loaders(reg, home=h)
     return report

@@ -118,7 +118,7 @@ def build_stop_plan(
     h = home or resolve_home()
     bdir = bin_dir(h)
     amap = account_map(reg)
-    sessions = collect_sessions(reg)
+    sessions = collect_sessions(reg, home=h)
     sess = resolve_session(reg, session_query, sessions)
 
     sid = sess["session_id"]
@@ -159,13 +159,13 @@ def build_stop_plan(
 
     in_flight = int(sess.get("in_flight") or 0) if (sess.get("bg_live") or sess.get("fg_live")) else 0
     in_flight_shells = list(sess.get("in_flight_shells") or [])
-    has_bg = any(t.kind == "bg" for t in targets)
-    blocked = bool(has_bg and in_flight > 0 and not force)
+    has_live = any(t.kind in ("bg", "fg") for t in targets)
+    blocked = bool(has_live and in_flight > 0 and not force)
 
     notices: list[str] = []
     if blocked:
         notices.append(
-            f"Refusing to stop {short}: {in_flight} in-flight background shell command(s) still running. "
+            f"Refusing to stop {short}: {in_flight} in-flight background shell/monitor command(s) still running. "
             f"Pass --force to stop anyway."
         )
     elif not targets:

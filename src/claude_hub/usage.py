@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import json
@@ -23,6 +24,11 @@ DEFAULT_API_BASE = "https://api.anthropic.com"
 DEFAULT_USAGE_MODEL = "claude-haiku-4-5-20251001"
 USAGE_CACHE_TTL_SECONDS = 5 * 60  # 5 minutes
 STATUS_CACHE_TTL_SECONDS = 15 * 60  # 15 minutes for `claude-accounts` passive display
+USAGE_HISTORY_MAX_POINTS = 48
+USAGE_HISTORY_MIN_INTERVAL = 120.0  # 2 minutes unless utilization changed >= 1%
+DEFAULT_SWITCH_THRESHOLD = 96.0  # Proactively switch before hitting 100% quota cap
+DEFAULT_ROUTING_POLICY = "smart"  # smart (expiry-first + weekly-aware) | headroom | priority
+VALID_ROUTING_POLICIES: tuple[str, ...] = ("smart", "headroom", "priority")
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,176 @@ class AccountUsage:
 
 def usage_cache_path(home: pathlib.Path | None = None) -> pathlib.Path:
     return shared_dir(home) / ".usage-cache.json"
+
+
+def usage_history_path(home: pathlib.Path | None = None) -> pathlib.Path:
+    return shared_dir(home) / ".usage-history.json"
+
+
+def load_usage_history(home: pathlib.Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    hp = usage_history_path(home)
+    if not hp.is_file():
+        return {}
+    try:
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if isinstance(v, list)}
+    except Exception:
+        pass
+    return {}
+
+
+def record_usage_history(
+    records: list[AccountUsage],
+    *,
+    home: pathlib.Path | None = None,
+) -> None:
+    """Append lightweight timestamped quota points (0600, zero secrets) for trend sparklines."""
+    valid = [
+        r
+        for r in records
+        if r.status in ("OK", "LIMITED") and (r.five_hour_pct is not None or r.seven_day_pct is not None)
+    ]
+    if not valid:
+        return
+    hist = load_usage_history(home)
+    changed = False
+    for r in valid:
+        pts = hist.setdefault(r.account, [])
+        ts = float(r.checked_at or time.time())
+        if pts:
+            last = pts[-1]
+            dt = ts - float(last.get("ts") or 0.0)
+            same_5 = last.get("u5") == r.five_hour_pct
+            same_7 = last.get("u7") == r.seven_day_pct
+            if dt < USAGE_HISTORY_MIN_INTERVAL and same_5 and same_7:
+                continue
+        pts.append({"ts": round(ts, 1), "u5": r.five_hour_pct, "u7": r.seven_day_pct})
+        if len(pts) > USAGE_HISTORY_MAX_POINTS:
+            hist[r.account] = pts[-USAGE_HISTORY_MAX_POINTS:]
+        changed = True
+    if changed:
+        with contextlib.suppress(OSError):
+            atomic_write_text(usage_history_path(home), json.dumps(hist, indent=2) + "\n", mode=0o600)
+
+
+def usage_trend_points(
+    history: dict[str, list[dict[str, Any]]],
+    account: str,
+    *,
+    window: str = "5h",
+) -> tuple[list[float], str]:
+    """Return ``(recent_pct_values, optional_rate_note)`` for an account's 5h or 7d history."""
+    key = "u5" if window == "5h" else "u7"
+    raw_pts = history.get(account) or []
+    pts = [(float(p.get("ts") or 0.0), float(p[key])) for p in raw_pts if p.get(key) is not None]
+    if len(pts) < 2:
+        return [], ""
+    vals = [v for _, v in pts[-12:]]
+    # Compute short-term burn rate when we have at least 10 minutes of span within the last 3h
+    t_end, v_end = pts[-1]
+    rate_note = ""
+    for t_start, v_start in reversed(pts[:-1]):
+        dt_h = (t_end - t_start) / 3600.0
+        if dt_h >= (10.0 / 60.0):
+            if dt_h <= 4.0:
+                dv = v_end - v_start
+                if dv >= 2.0:
+                    rate_note = f"+{int(round(dv / dt_h))}%/h"
+                elif dv <= -5.0:
+                    rate_note = "reset"
+            break
+    return vals, rate_note
+
+
+def compute_fleet_summary(
+    accounts: list[dict[str, Any]],
+    usage_map: dict[str, AccountUsage],
+) -> dict[str, Any]:
+    """Compute unified multi-account capacity metrics across 5h session & 7d weekly windows."""
+    total_accounts = len(accounts)
+    auth_accounts: list[tuple[str, AccountUsage]] = []
+    ready_count = 0
+    limited_count = 0
+    needs_auth_count = 0
+
+    u5_vals: list[float] = []
+    u7_vals: list[float] = []
+    usable_5h_sum = 0.0
+    usable_7d_sum = 0.0
+    effective_free_sum = 0.0
+    breakdown: list[dict[str, Any]] = []
+
+    for acc in accounts:
+        name = acc["name"]
+        u = usage_map.get(name)
+        if not u:
+            continue
+        if u.status == "OK":
+            ready_count += 1
+            auth_accounts.append((name, u))
+        elif u.status == "LIMITED":
+            limited_count += 1
+            auth_accounts.append((name, u))
+        else:
+            needs_auth_count += 1
+            continue
+
+        if u.five_hour_pct is not None:
+            u5_vals.append(float(u.five_hour_pct))
+        if u.seven_day_pct is not None:
+            u7_vals.append(float(u.seven_day_pct))
+
+        if u.status == "LIMITED":
+            free_5h = 0.0
+            free_7d = 0.0
+            eff_free = 0.0
+        else:
+            free_5h = max(0.0, 100.0 - float(u.five_hour_pct or 0.0))
+            free_7d = max(0.0, 100.0 - float(u.seven_day_pct or 0.0))
+            eff_free = min(free_5h, free_7d)
+
+        usable_5h_sum += free_5h
+        usable_7d_sum += free_7d
+        effective_free_sum += eff_free
+        breakdown.append(
+            {
+                "account": name,
+                "status": u.status,
+                "five_hour_pct": u.five_hour_pct,
+                "seven_day_pct": u.seven_day_pct,
+                "effective_free_pct": round(eff_free, 1),
+            }
+        )
+
+    n_auth = len(auth_accounts)
+    denom = float(n_auth * 100) if n_auth else 100.0
+    five_hour_avg = round(sum(u5_vals) / len(u5_vals), 1) if u5_vals else None
+    seven_day_avg = round(sum(u7_vals) / len(u7_vals), 1) if u7_vals else None
+    effective_free_pct = round((effective_free_sum / denom) * 100.0, 1) if n_auth else 0.0
+    usable_5h_free_pct = round((usable_5h_sum / denom) * 100.0, 1) if n_auth else 0.0
+    usable_7d_free_pct = round((usable_7d_sum / denom) * 100.0, 1) if n_auth else 0.0
+
+    # Sort headroom split highest-free first for visual clarity
+    breakdown.sort(key=lambda x: (-float(x["effective_free_pct"]), x["account"]))
+
+    return {
+        "total_accounts": total_accounts,
+        "authenticated_accounts": n_auth,
+        "ready_accounts": ready_count,
+        "limited_accounts": limited_count,
+        "needs_auth_accounts": needs_auth_count,
+        "five_hour_avg_pct": five_hour_avg,
+        "seven_day_avg_pct": seven_day_avg,
+        "usable_5h_seats_free": round(usable_5h_sum / 100.0, 2),
+        "usable_7d_seats_free": round(usable_7d_sum / 100.0, 2),
+        "effective_seats_free": round(effective_free_sum / 100.0, 2),
+        "total_seats": float(n_auth),
+        "usable_5h_free_pct": usable_5h_free_pct,
+        "usable_7d_free_pct": usable_7d_free_pct,
+        "effective_free_pct": effective_free_pct,
+        "headroom_breakdown": breakdown,
+    }
 
 
 def load_usage_cache(home: pathlib.Path | None = None) -> dict[str, dict[str, Any]]:
@@ -511,39 +687,216 @@ def fetch_all_usage(
                 results[rec.account] = rec
 
         cache = load_usage_cache(home)
+        fetched_records: list[AccountUsage] = []
         for acc in to_fetch:
             rec = results.get(acc["name"])
             if rec:
                 cache[rec.account] = rec.to_dict()
+                fetched_records.append(rec)
         save_usage_cache(cache, home)
+        record_usage_history(fetched_records, home=home)
 
     return results, round(time.monotonic() - t0, 2)
+
+
+def effective_window_state(
+    u: AccountUsage | None,
+    *,
+    now: float | None = None,
+) -> tuple[str, float, float, float | None, float]:
+    """Compute effective current status & utilization, honoring already-elapsed reset timestamps.
+
+    Returns ``(status, eff_5h_pct, eff_7d_pct, hrs_to_5h_reset, hrs_to_7d_reset)``.
+    """
+    cur = time.time() if now is None else now
+    if u is None:
+        return "UNKNOWN", 50.0, 50.0, None, 84.0
+    if u.status in ("REVOKED", "KEYCHAIN_MISSING", "ERROR", "TIMEOUT"):
+        return u.status, 100.0, 100.0, None, 168.0
+
+    # If a 5h reset timestamp has already passed, treat the 5h window as freshly reset
+    if u.five_hour_reset and cur >= u.five_hour_reset:
+        eff_5h = 0.0
+        hrs_5h: float | None = None
+        fh_rejected = False
+    else:
+        eff_5h = float(u.five_hour_pct) if u.five_hour_pct is not None else 0.0
+        hrs_5h = ((u.five_hour_reset - cur) / 3600.0) if u.five_hour_reset else None
+        fh_rejected = u.five_hour_status == "rejected" or eff_5h >= 100.0
+
+    # If a 7d reset timestamp has already passed, treat the 7d window as freshly reset
+    if u.seven_day_reset and cur >= u.seven_day_reset:
+        eff_7d = 0.0
+        hrs_7d = 168.0
+        sd_rejected = False
+    else:
+        eff_7d = float(u.seven_day_pct) if u.seven_day_pct is not None else 0.0
+        hrs_7d = max(0.25, (u.seven_day_reset - cur) / 3600.0) if u.seven_day_reset else 84.0
+        sd_rejected = u.seven_day_status == "rejected" or eff_7d >= 100.0
+
+    if fh_rejected or sd_rejected:
+        return "LIMITED", eff_5h, eff_7d, hrs_5h, hrs_7d
+    if u.status == "LIMITED" and not (u.active_reset and cur >= u.active_reset):
+        return "LIMITED", eff_5h, eff_7d, hrs_5h, hrs_7d
+    return "OK", eff_5h, eff_7d, hrs_5h, hrs_7d
+
+
+def account_needs_proactive_switch(
+    u: AccountUsage | None,
+    *,
+    threshold: float = DEFAULT_SWITCH_THRESHOLD,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Return ``(should_switch, reason)`` if an account hit or exceeded ``threshold`` on 5h or 7d."""
+    if u is None:
+        return False, ""
+    status, eff_5h, eff_7d, _, _ = effective_window_state(u, now=now)
+    if status in ("REVOKED", "KEYCHAIN_MISSING", "ERROR"):
+        return True, f"status={status.lower()}"
+    if status == "LIMITED":
+        return True, "quota-limited"
+    if eff_5h >= threshold:
+        return True, f"5h={int(round(eff_5h))}%>={int(round(threshold))}%"
+    if eff_7d >= threshold:
+        return True, f"7d={int(round(eff_7d))}%>={int(round(threshold))}%"
+    return False, ""
+
+
+def score_account_choice(
+    acc: dict[str, Any],
+    u: AccountUsage | None,
+    *,
+    policy: str = DEFAULT_ROUTING_POLICY,
+    threshold: float = DEFAULT_SWITCH_THRESHOLD,
+    now: float | None = None,
+) -> tuple[int, float, int, str]:
+    """Score an account for intelligent selection.
+
+    Returns ``(tier, score, neg_priority, reason)`` where higher sorts first:
+      - ``tier = 2``: healthy & below proactive ``threshold`` on both 5h and 7d (preferred)
+      - ``tier = 1``: healthy & <100% on both windows, between ``threshold`` and 99.9% (last resort)
+      - ``tier = 0``: ineligible (LIMITED, REVOKED, ERROR, or >=100%)
+    """
+    status, eff_5h, eff_7d, hrs_5h, hrs_7d = effective_window_state(u, now=now)
+    neg_pri = -int(acc.get("priority", 99))
+
+    if status in ("LIMITED", "REVOKED", "KEYCHAIN_MISSING", "ERROR", "TIMEOUT"):
+        return 0, -1.0, neg_pri, status.lower()
+    if eff_5h >= 100.0 or eff_7d >= 100.0:
+        return 0, -1.0, neg_pri, "at 100% cap"
+
+    below_threshold = eff_5h < threshold and eff_7d < threshold
+    tier = 2 if below_threshold else 1
+
+    if tier == 1:
+        # Last-resort grace tier: pick the one with most remaining headroom below 100%
+        rem = max(0.0, min(100.0 - eff_5h, 100.0 - eff_7d))
+        return 1, rem, neg_pri, f"near cap ({int(round(rem))}% left before 100%)"
+
+    if policy == "priority":
+        return 2, float(neg_pri), neg_pri, f"priority #{acc.get('priority', 99)}"
+
+    if policy == "headroom":
+        headroom = 100.0 - max(eff_5h, eff_7d)
+        return 2, headroom, neg_pri, f"{int(round(headroom))}% headroom"
+
+    # Default: `smart` — prioritize spending expiring weekly/5h tokens while protecting weekly caps
+    if status == "UNKNOWN":
+        return 2, 3.0, neg_pri, "unprobed (ready)"
+
+    rem_5h = max(0.0, threshold - eff_5h)
+    rem_7d = max(0.0, threshold - eff_7d)
+    eff_rem = min(rem_5h, rem_7d)
+
+    # Weekly burn-to-expiry urgency: % of weekly quota expiring per hour if unspent
+    u_7d = rem_7d / max(1.0, hrs_7d)
+
+    # 5h active-window urgency: prefer finishing an already-ticking 5h window before waking an idle account
+    u_5h = 0.0
+    if hrs_5h is not None and 0.0 < hrs_5h <= 5.0 and eff_5h > 0.0 and rem_7d >= 5.0:
+        u_5h = min(3.5, (eff_rem / max(0.5, hrs_5h)) * 0.15)
+
+    # Mild anti-thrash multiplier when remaining runway before threshold is very narrow (<5%)
+    runway_mult = 0.25 if eff_rem < 5.0 else 1.0
+    score = (u_7d * 10.0 + u_5h + eff_rem * 0.05) * runway_mult
+
+    # Clear human explanation of why this account scored well
+    if hrs_7d <= 36.0 and rem_7d >= 15.0:
+        reason = f"7d resets in {int(round(hrs_7d))}h · {int(round(100 - eff_7d))}% weekly to spend"
+    elif u_5h >= 1.5 and hrs_5h is not None:
+        reason = f"active 5h window ({int(round(100 - eff_5h))}% free) · {int(round(100 - eff_7d))}% 7d"
+    else:
+        reason = f"{int(round(100 - eff_5h))}% 5h · {int(round(100 - eff_7d))}% 7d headroom"
+    return 2, round(score, 4), neg_pri, reason
+
+
+def select_best_account(
+    accounts: list[dict[str, Any]],
+    usage_map: dict[str, AccountUsage],
+    *,
+    exclude: set[str] | None = None,
+    pool: list[str] | None = None,
+    policy: str = DEFAULT_ROUTING_POLICY,
+    threshold: float = DEFAULT_SWITCH_THRESHOLD,
+    now: float | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Select the optimal eligible account according to ``policy``, ``threshold``, and ``pool``."""
+    excluded = exclude or set()
+    allowed = set(pool) if pool else None
+
+    ranked: list[tuple[int, float, int, dict[str, Any], str]] = []
+    for acc in accounts:
+        name = acc["name"]
+        if name in excluded:
+            continue
+        if allowed is not None and name not in allowed:
+            continue
+        tier, score, neg_pri, reason = score_account_choice(
+            acc,
+            usage_map.get(name),
+            policy=policy,
+            threshold=threshold,
+            now=now,
+        )
+        if tier > 0:
+            ranked.append((tier, score, neg_pri, acc, reason))
+
+    if not ranked:
+        return None, ""
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    _, _, _, best_acc, reason = ranked[0]
+    return best_acc, reason
 
 
 def recommend_account(
     accounts: list[dict[str, Any]],
     usage_map: dict[str, AccountUsage],
+    *,
+    policy: str = DEFAULT_ROUTING_POLICY,
+    threshold: float = DEFAULT_SWITCH_THRESHOLD,
+    now: float | None = None,
 ) -> tuple[dict[str, Any] | None, AccountUsage | None, tuple[list[str], float] | None]:
-    """Pick the healthiest account with the most headroom, or return soonest reset if all limited.
+    """Pick the best account using the intelligent scheduler, or return soonest reset if all limited.
 
     Returns ``(best_account, best_usage, soonest_reset_tuple)``.
     """
-    healthy: list[tuple[float, int, dict[str, Any], AccountUsage]] = []
-    limited_resets: list[tuple[float, str]] = []
+    cur = time.time() if now is None else now
+    probed_accounts = [a for a in accounts if a["name"] in usage_map]
+    best_acc, _ = select_best_account(
+        probed_accounts,
+        usage_map,
+        policy=policy,
+        threshold=threshold,
+        now=cur,
+    )
+    if best_acc:
+        return best_acc, usage_map[best_acc["name"]], None
 
+    limited_resets: list[tuple[float, str]] = []
     for acc in accounts:
         u = usage_map.get(acc["name"])
-        if not u:
-            continue
-        if u.status == "OK":
-            healthy.append((u.peak_utilization, int(acc.get("priority", 99)), acc, u))
-        elif u.status == "LIMITED" and u.active_reset:
+        if u and u.status == "LIMITED" and u.active_reset:
             limited_resets.append((u.active_reset, acc["name"]))
-
-    if healthy:
-        healthy.sort(key=lambda item: (item[0], item[1]))
-        _, _, best_acc, best_u = healthy[0]
-        return best_acc, best_u, None
 
     if limited_resets:
         soonest = min(ts for ts, _ in limited_resets)

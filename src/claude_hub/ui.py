@@ -193,6 +193,129 @@ class Theme:
             return f"{self.yellow_bold(bar_filled)}{self.dim(bar_empty)} {self.yellow_bold(pct_str)}"
         return f"{self.green(bar_filled)}{self.dim(bar_empty)} {self.green(pct_str)}"
 
+    def meter_bar(
+        self,
+        pct: float | None,
+        *,
+        width: int = 32,
+        rejected: bool = False,
+        warning: bool = False,
+        tone: str = "green",
+        track: str = "·",
+        framed: bool = True,
+    ) -> str:
+        """Render a high-precision horizontal bar graph using Unicode 1/8-block glyphs."""
+        blocks = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+        if pct is None:
+            inner = self.dim(track * width)
+            return f"{self.dim('│')}{inner}{self.dim('│')}" if framed else inner
+
+        clamped = max(0.0, min(100.0, float(pct)))
+        total_eighths = int(round((clamped / 100.0) * width * 8))
+        if clamped > 0.0 and total_eighths == 0:
+            total_eighths = 1
+        full, rem = divmod(min(total_eighths, width * 8), 8)
+        fill_str = ("█" * full) + (blocks[rem] if rem else "")
+        empty_len = max(0, width - len(fill_str))
+        empty_str = track * empty_len
+
+        if rejected or clamped >= 90.0:
+            styled_fill = self.red_bold(fill_str)
+        elif warning or clamped >= 70.0:
+            styled_fill = self.yellow_bold(fill_str)
+        elif tone == "cyan":
+            styled_fill = self.cyan(fill_str)
+        else:
+            styled_fill = self.green(fill_str)
+
+        inner = f"{styled_fill}{self.dim(empty_str)}"
+        if framed:
+            return f"{self.dim('│')}{inner}{self.dim('│')}"
+        return inner
+
+    def stacked_bar(
+        self,
+        segments: list[tuple[str, float, str]],
+        *,
+        total: float,
+        width: int = 36,
+        framed: bool = True,
+    ) -> str:
+        """Render a proportional multi-segment bar (segments = [(label, value, color_name), ...])."""
+        color_fns = {
+            "green": self.green,
+            "cyan": self.cyan,
+            "blue": self.blue,
+            "magenta": self.magenta,
+            "yellow": self.yellow,
+            "red": self.red,
+        }
+        if total <= 0:
+            inner = self.dim("░" * width)
+            return f"{self.dim('│')}{inner}{self.dim('│')}" if framed else inner
+
+        parts: list[str] = []
+        used_cols = 0
+        for _, val, cname in segments:
+            if val <= 0 or used_cols >= width:
+                continue
+            cols = int(round((val / total) * width))
+            if cols == 0 and val > 0 and used_cols < width:
+                cols = 1
+            cols = min(cols, width - used_cols)
+            if cols > 0:
+                fn = color_fns.get(cname, self.green)
+                parts.append(fn("█" * cols))
+                used_cols += cols
+
+        rem = max(0, width - used_cols)
+        if rem:
+            parts.append(self.dim("░" * rem))
+        inner = "".join(parts)
+        return f"{self.dim('│')}{inner}{self.dim('│')}" if framed else inner
+
+    def sparkline(self, values: list[float], *, max_points: int = 12) -> str:
+        """Render a 0-100% normalized Unicode sparkline (▁▂▃▄▅▆▇█)."""
+        if not values:
+            return ""
+        glyphs = "▁▂▃▄▅▆▇█"
+        pts = values[-max_points:]
+        chars: list[str] = []
+        for v in pts:
+            clamped = max(0.0, min(100.0, float(v)))
+            idx = min(len(glyphs) - 1, int(round((clamped / 100.0) * (len(glyphs) - 1))))
+            ch = glyphs[idx]
+            if clamped >= 90.0:
+                chars.append(self.red_bold(ch))
+            elif clamped >= 70.0:
+                chars.append(self.yellow_bold(ch))
+            else:
+                chars.append(self.cyan(ch))
+        return "".join(chars)
+
+
+def render_scale_ruler(width: int, *, framed: bool = True) -> str:
+    """Return an aligned 0%..100% axis ruler matching ``meter_bar(width=width, framed=framed)``."""
+    total_w = width + (2 if framed else 0)
+    buf = [" "] * total_w
+    offset = 1 if framed else 0
+
+    marks = [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")]
+    if width >= 28:
+        marks = [(0.0, "0%"), (0.25, "25%"), (0.5, "50%"), (0.75, "75%"), (1.0, "100%")]
+
+    for frac, lbl in marks:
+        if frac == 0.0:
+            pos = offset
+        elif frac == 1.0:
+            pos = offset + width - len(lbl)
+        else:
+            pos = offset + int(round(frac * width)) - (len(lbl) // 2)
+        pos = max(0, min(total_w - len(lbl), pos))
+        for i, ch in enumerate(lbl):
+            buf[pos + i] = ch
+    return "".join(buf)
+
 
 @dataclass(frozen=True)
 class Column:

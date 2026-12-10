@@ -3,7 +3,7 @@
 # Managed by `claude-hub` (https://github.com/Jerlshin/claude-hub).
 #
 # Usage:
-#   claude-profile <account-name> [--keychain] [claude args...]
+#   claude-profile <account-name> [--keychain] [--direct] [--safe-permissions] [claude args...]
 #
 # Guarantees:
 #   1. Clears inherited global CLAUDE_CODE_OAUTH_TOKEN (zero cross-account leakage).
@@ -11,10 +11,16 @@
 #   3. Injects the profile's 1-year oauth_token only into the exec'd claude process,
 #      unless --keychain / CLAUDE_AUTH_MODE=keychain / setup-token / auth login|logout is used.
 #   4. Sets CLAUDE_CODE_TMPDIR to a real (non-symlink) 0700 persistent shared scratchpad dir.
+#   5. Routes API traffic through the local loopback `claude-hub` router (unless --direct,
+#      CLAUDE_HUB_PROXY=0, or an external custom ANTHROPIC_BASE_URL is set) so running
+#      sessions support 0ms live account switching, proactive pre-limit rotation (default 96%),
+#      and automatic HTTP 429/401 failover.
+#   6. Passes --dangerously-skip-permissions by default for interactive/resumed sessions
+#      (opt out anytime with --safe-permissions or CLAUDE_HUB_SKIP_PERMISSIONS=0).
 set -eu
 
 if [ $# -lt 1 ]; then
-  echo "Usage: claude-profile <account> [--keychain] [claude args...]" >&2
+  echo "Usage: claude-profile <account> [--keychain] [--direct] [--safe-permissions] [claude args...]" >&2
   exit 2
 fi
 
@@ -42,12 +48,33 @@ fi
 SHARED_DIR="$REAL_HOME/.claude-shared"
 REGISTRY="$SHARED_DIR/accounts.json"
 
-# Optional --keychain flag bypasses 1-year oauth_token for this invocation only
+# Parse optional leading wrapper flags (--keychain, --direct, --safe-permissions, --skip-permissions)
 USE_KEYCHAIN="${CLAUDE_AUTH_MODE:-auto}"
-if [ "${1:-}" = "--keychain" ]; then
-  USE_KEYCHAIN="keychain"
-  shift
-fi
+USE_PROXY="${CLAUDE_HUB_PROXY:-1}"
+USE_SKIP_PERMS="${CLAUDE_HUB_SKIP_PERMISSIONS:-1}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keychain)
+      USE_KEYCHAIN="keychain"
+      shift
+      ;;
+    --direct|--no-proxy)
+      USE_PROXY="0"
+      shift
+      ;;
+    --safe-permissions|--ask-permissions|--no-skip-permissions)
+      USE_SKIP_PERMS="0"
+      shift
+      ;;
+    --skip-permissions)
+      USE_SKIP_PERMS="1"
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 # Resolve Claude binary (env override -> registry -> standard paths -> PATH)
 CLAUDE_BIN="${CLAUDE_HUB_CLAUDE_BIN:-}"
@@ -135,6 +162,98 @@ fi
 if [ "$SKIP_TOKEN" -eq 0 ] && [ -s "$TOKEN_FILE" ]; then
   CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
   export CLAUDE_CODE_OAUTH_TOKEN
+fi
+
+# Detect non-session management subcommands (never inject router or --dangerously-skip-permissions)
+IS_MGMT_CMD=0
+case "${1:-}" in
+  setup-token|auth|stop|kill|rm|agents|logs|attach|doctor|install|update|upgrade|accept-program|purge|mcp|plugin|plugins|gateway|auto-mode|import|respawn|-v|--version|-h|--help)
+    IS_MGMT_CMD=1
+    ;;
+esac
+
+# Local loopback live-switching router (zero-restart account swap, proactive 96% rotation & 429 failover)
+# Respects external custom ANTHROPIC_BASE_URL, skips non-inference management commands, and
+# gracefully falls back to direct mode if the router cannot bind.
+SKIP_PROXY=0
+if [ "$USE_PROXY" = "0" ] || [ "$USE_PROXY" = "false" ] || [ "$USE_PROXY" = "off" ] || [ "$IS_MGMT_CMD" -eq 1 ]; then
+  SKIP_PROXY=1
+fi
+if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
+  case "$ANTHROPIC_BASE_URL" in
+    http://127.0.0.1:*/r/*)
+      # Inherited claude-hub router URL from a parent Claude session -> replace with a fresh slot
+      unset ANTHROPIC_BASE_URL
+      ;;
+    *)
+      # External custom API base URL (e.g. corporate gateway / LiteLLM) -> preserve untouched
+      SKIP_PROXY=1
+      ;;
+  esac
+fi
+
+# Consume one-shot pooled slot ID if provided by `claude-pool` (never leak to nested child calls)
+PRESET_SLOT="${CLAUDE_HUB_SLOT_FOR_EXEC:-}"
+unset CLAUDE_HUB_SLOT_FOR_EXEC
+
+if [ "$SKIP_PROXY" -eq 0 ]; then
+  ROUTER_ENDPOINT="$SHARED_DIR/router/endpoint"
+  R_PID=""
+  R_PORT=""
+  R_SEC=""
+  ROUTER_READY=0
+  if [ -f "$ROUTER_ENDPOINT" ]; then
+    IFS=: read -r R_PID R_PORT R_SEC < "$ROUTER_ENDPOINT" 2>/dev/null || true
+    if [ -n "$R_PID" ] && [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && kill -0 "$R_PID" 2>/dev/null; then
+      ROUTER_READY=1
+    fi
+  fi
+  if [ "$ROUTER_READY" -eq 0 ]; then
+    SCRIPT_DIR="$(dirname "$0")"
+    HUB_BIN=""
+    if [ -x "$SCRIPT_DIR/claude-hub" ]; then
+      HUB_BIN="$SCRIPT_DIR/claude-hub"
+    else
+      HUB_BIN="$(command -v claude-hub 2>/dev/null || true)"
+    fi
+    if [ -n "$HUB_BIN" ]; then
+      "$HUB_BIN" router ensure --quiet >/dev/null 2>&1 || true
+      if [ -f "$ROUTER_ENDPOINT" ]; then
+        IFS=: read -r R_PID R_PORT R_SEC < "$ROUTER_ENDPOINT" 2>/dev/null || true
+        if [ -n "$R_PID" ] && [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && kill -0 "$R_PID" 2>/dev/null; then
+          ROUTER_READY=1
+        fi
+      fi
+    fi
+  fi
+  if [ "$ROUTER_READY" -eq 1 ]; then
+    if [ -n "$PRESET_SLOT" ]; then
+      SLOT_ID="$PRESET_SLOT"
+    else
+      SLOT_ID="p$$-$(date +%s)"
+    fi
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:${R_PORT}/r/${R_SEC}/${ACCOUNT}/${SLOT_ID}"
+    export CLAUDE_HUB_SLOT="$SLOT_ID"
+  fi
+fi
+
+# Inject --dangerously-skip-permissions by default for interactive/resumed sessions
+# (unless --safe-permissions, CLAUDE_HUB_SKIP_PERMISSIONS=0, mgmt command, or explicit permission flag passed)
+INJECT_SKIP_PERMS=0
+if [ "$IS_MGMT_CMD" -eq 0 ] && [ "$USE_SKIP_PERMS" != "0" ] && [ "$USE_SKIP_PERMS" != "false" ] && [ "$USE_SKIP_PERMS" != "off" ]; then
+  INJECT_SKIP_PERMS=1
+  for ARG in "$@"; do
+    case "$ARG" in
+      --dangerously-skip-permissions|--permission-mode|--permission-mode=*|--restricted|--safe-mode)
+        INJECT_SKIP_PERMS=0
+        break
+        ;;
+    esac
+  done
+fi
+
+if [ "$INJECT_SKIP_PERMS" -eq 1 ]; then
+  exec "$CLAUDE_BIN" --dangerously-skip-permissions "$@"
 fi
 
 exec "$CLAUDE_BIN" "$@"

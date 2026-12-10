@@ -18,6 +18,7 @@ from claude_hub.paths import (
     short_path,
     worst_uds_socket_length,
 )
+from claude_hub.router import get_router_status, router_dir
 from claude_hub.sync import sync_all
 
 TOKEN_LEAK_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}")
@@ -185,6 +186,41 @@ def run_doctor(
             add("PASS", "mcp", f"MCP parity across {len(mcp_sets)} profiles ({len(sample)} servers: {label})")
         else:
             add("WARN", "mcp", f"MCP servers differ across profiles: {mcp_sets}")
+
+    # 6. Local live-switching router permissions & status
+    rdir = router_dir(h)
+    if rdir.exists():
+        if rdir.is_symlink() or not rdir.is_dir():
+            add("FAIL", "router", f"Router dir must be a real 0o700 directory: {short_path(str(rdir), h)}")
+        else:
+            strict, mode = is_strict_mode(rdir)
+            if not strict or mode != 0o700:
+                add("FAIL", "router", f"Loose permissions {oct(mode)} on {short_path(str(rdir), h)} (requires 0o700)")
+            for fn in ("secret", "endpoint", "routes.json", "config.json", "state.json"):
+                rf = rdir / fn
+                if rf.is_file():
+                    fstrict, fmode = is_strict_mode(rf)
+                    if not fstrict:
+                        add(
+                            "FAIL",
+                            "router",
+                            f"Loose permissions {oct(fmode)} on {short_path(str(rf), h)} (requires 0o600)",
+                        )
+    rst = get_router_status(h)
+    if rst.get("running"):
+        fo = "on" if rst.get("auto_failover") else "off"
+        add(
+            "PASS",
+            "router",
+            f"Live router active on 127.0.0.1:{rst['port']} "
+            f"(pid {rst['pid']}, auto-failover {fo}, {rst.get('active_slots', 0)} live slot(s))",
+        )
+    else:
+        add(
+            "PASS",
+            "router",
+            "Live router standby (auto-starts on next `claude` launch, or run `claude-hub router start`)",
+        )
 
     if probe:
         report.probes = probe_accounts_concurrent(reg.get("accounts", []), home=h)

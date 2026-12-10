@@ -53,12 +53,43 @@ def test_launcher_keychain_flag_and_auth_commands_bypass_1yr_token(isolated_env)
 
     st = _run_wrapper(bdir / "claude-work", ["setup-token"])
     assert st["HAS_OAUTH_TOKEN"] is False
+    assert "--dangerously-skip-permissions" not in st["args"]
 
     lg = _run_wrapper(bdir / "claude-work", ["auth", "login"])
     assert lg["HAS_OAUTH_TOKEN"] is False
 
     lo = _run_wrapper(bdir / "claude-work", ["auth", "logout"])
     assert lo["HAS_OAUTH_TOKEN"] is False
+
+
+def test_launcher_skip_permissions_default_and_opt_outs(isolated_env):
+    bdir = isolated_env["bin_dir"]
+
+    # Default interactive/session invocation injects --dangerously-skip-permissions
+    d = _run_wrapper(bdir / "claude-work", ["--hello"])
+    assert d["args"] == ["--dangerously-skip-permissions", "--hello"]
+
+    # Already passed -> never duplicated
+    dup = _run_wrapper(bdir / "claude-work", ["--dangerously-skip-permissions", "--hello"])
+    assert dup["args"].count("--dangerously-skip-permissions") == 1
+
+    # Explicit --safe-permissions flag opts out cleanly
+    safe = _run_wrapper(bdir / "claude-work", ["--safe-permissions", "--hello"])
+    assert safe["args"] == ["--hello"]
+
+    # Env override CLAUDE_HUB_SKIP_PERMISSIONS=0 opts out cleanly
+    env_off = _run_wrapper(bdir / "claude-work", ["--hello"], extra_env={"CLAUDE_HUB_SKIP_PERMISSIONS": "0"})
+    assert env_off["args"] == ["--hello"]
+
+    # Explicit --permission-mode or --restricted prevents injecting --dangerously-skip-permissions
+    pm = _run_wrapper(bdir / "claude-work", ["--permission-mode", "plan", "--hello"])
+    assert "--dangerously-skip-permissions" not in pm["args"]
+    rst = _run_wrapper(bdir / "claude-work", ["--restricted", "--hello"])
+    assert "--dangerously-skip-permissions" not in rst["args"]
+
+    # Management subcommands never receive --dangerously-skip-permissions
+    ver = _run_wrapper(bdir / "claude-work", ["--version"])
+    assert ver["args"] == ["--version"]
 
 
 def test_launcher_refuses_symlink_tmpdir(isolated_env, tmp_path: pathlib.Path):

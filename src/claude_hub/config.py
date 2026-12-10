@@ -244,6 +244,23 @@ def validate_account_name(name: str) -> str:
         raise ValueError(
             f"Invalid account name {name!r}: must start with [a-z0-9] and contain only [a-z0-9_-] (max 25 chars)."
         )
-    if clean in {"shared", "tmp", "hub", "profile", "accounts", "sessions", "handoff", "switch", "adopt"}:
+    if clean in {
+        "shared",
+        "tmp",
+        "hub",
+        "profile",
+        "accounts",
+        "sessions",
+        "handoff",
+        "switch",
+        "adopt",
+        "router",
+        "pool",
+        "station",
+        "stop",
+        "usage",
+        "quota",
+        "status",
+    }:
         raise ValueError(f"Reserved account name {clean!r}; choose a different profile name.")
     return clean

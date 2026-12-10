@@ -8,6 +8,7 @@ import os
 import pathlib
 import shutil
 import sys
+import time
 from typing import Any
 
 from claude_hub import __version__
@@ -29,11 +30,31 @@ from claude_hub.config import (
     validate_account_name,
 )
 from claude_hub.doctor import run_doctor
-from claude_hub.handoff import build_handoff_plan, execute_handoff
+from claude_hub.handoff import (
+    build_handoff_plan,
+    build_live_switch_plan,
+    build_pool_plan,
+    execute_handoff,
+    execute_live_switch,
+    execute_pool,
+)
 from claude_hub.paths import bin_dir, resolve_home, short_path
+from claude_hub.router import (
+    clamp_threshold,
+    ensure_router_running,
+    get_router_status,
+    load_router_config,
+    query_router_routes,
+    router_log_path,
+    router_request,
+    save_router_config,
+    start_router_daemon,
+    stop_router_daemon,
+)
 from claude_hub.sessions import (
     collect_sessions,
     find_recent_transcripts,
+    format_live_children_badge,
     format_tasks_plain,
     serialize_session,
 )
@@ -43,20 +64,26 @@ from claude_hub.ui import (
     Column,
     Theme,
     elide_path,
+    pad_cell,
     render_header,
     render_kv_panel,
+    render_scale_ruler,
     render_table,
     should_use_color,
     term_width,
     truncate_text,
 )
 from claude_hub.usage import (
+    VALID_ROUTING_POLICIES,
     AccountUsage,
     collect_local_usage_summary,
+    compute_fleet_summary,
     fetch_all_usage,
     format_countdown,
     get_cached_usage,
+    load_usage_history,
     recommend_account,
+    usage_trend_points,
 )
 
 
@@ -108,52 +135,92 @@ def _format_compact_quota(u: AccountUsage, theme: Theme) -> str:
 
 
 def render_help_overview(theme: Theme) -> str:
-    w = min(term_width(), 96)
-    rule = theme.dim("─" * min(w, 86))
+    w = min(term_width(), 100)
+    rule = theme.dim("─" * min(w, 90))
 
     def row(cmd: str, shortcut: str, desc: str) -> str:
-        c_col = theme.cyan_bold(cmd.ljust(18))
-        s_col = (theme.dim(shortcut.ljust(17)) if shortcut else " " * 17)
+        c_col = theme.cyan_bold(cmd.ljust(22))
+        s_col = theme.dim(shortcut.ljust(17)) if shortcut else " " * 17
         return f"  {c_col} {s_col} {desc}"
 
     lines = [
-        f"{theme.bold('claude-hub')}  {theme.dim(f'v{__version__}')}  {theme.dim('— unified multi-account control & session handoff for Claude Code')}",
+        f"{theme.bold('claude-hub')}  {theme.dim(f'v{__version__}')}  "
+        f"{theme.dim('— zero-restart multi-account switching, shared state & session handoff for Claude Code')}",
         rule,
         "",
         f"{theme.bold('USAGE')}",
         f"  {theme.cyan('claude-hub')} {theme.dim('[--color auto|always|never]')} {theme.bold('<command>')} {theme.dim('[options]')}",
         "",
-        f"{theme.bold('DAILY WORKFLOW')}",
-        row("status [--probe]", "claude-accounts", "Account overview, auth mode, live sessions & quota status"),
-        row("usage [--local]", "claude-usage", "Live 5h & 7d quota bars, exact reset times & best account"),
-        row("sessions [--all]", "claude-sessions", "Live/background/recent sessions, tasks & scratchpads"),
-        row("handoff [ID]", "claude-handoff", "Resume a session on another account (--to <acct|auto>)"),
-        row("adopt [ID]", "claude-adopt", "Push/resume into target background daemon & attach"),
-        row("stop <ID...>", "claude-stop", "Gracefully stop live BG/FG session(s) by ID (keeps state)"),
+        f"{theme.bold('DAILY WORKFLOW — UNIFIED POOL, LIVE SWITCHING & QUOTAS')}  {theme.dim('(0ms swap — monitors & shells stay alive)')}",
+        row("pool [-a a,b]", "claude-pool", "Launch unified station pooling all (or selected) accounts seamlessly"),
+        row("switch [ID] --to <X>", "claude-switch", "Hot-swap a live session's account or pool in place (0ms downtime!)"),
+        row("router [action]", "claude-router", "Local loopback router: status, failover, threshold (96%) & policy"),
+        row("usage [--watch]", "claude-usage", "Unified fleet pool, 5h & 7d quota graph, both resets & best account"),
+        row("status [--probe]", "claude-accounts", "Account overview, auth mode, live sessions, router & quota status"),
+        row("sessions [--all]", "claude-sessions", "Live/BG/recent sessions, routing (⚡), shells/monitors & scratchpads"),
+        "",
+        f"{theme.bold('SESSION HANDOFF & LIFECYCLE')}  {theme.dim('(for stopped, --direct, or cross-terminal handoffs)')}",
+        row("handoff [ID] --to <X>", "claude-handoff", "Live-switch if routed, or resume/fork on another account"),
+        row("adopt [ID] --to <X>", "claude-adopt", "Resume/move a session into target background daemon & attach"),
+        row("stop <ID...>", "claude-stop", "Gracefully stop live BG/FG session(s) (protects running shells)"),
         "",
         f"{theme.bold('ACCOUNT LIFECYCLE')}",
-        row("init", "", "Auto-discover ~/.claude* profiles & bootstrap shared state"),
-        row("add <name> [mail]", "", "Provision a new account profile, links & shell wrapper"),
+        row("init [--install-shell]", "", "Auto-discover ~/.claude* profiles & bootstrap shared state"),
+        row("add <name> [email]", "", "Provision a new account profile, shared links & shell wrapper"),
         row("remove <name>", "", "Unregister a profile (keeps ~/.claude-<name> by default)"),
-        row("priority <n> <p>", "", "Set fallback priority order for --to auto (lower = first)"),
+        row("priority <name> <n>", "", "Set fallback priority order for --to auto (lower = picked first)"),
         row("token <account>", "", "Mint or store a 0600 1-year setup-token (with dedup guard)"),
         "",
         f"{theme.bold('MAINTENANCE & DIAGNOSTICS')}",
         row("sync", "", "Reconcile 17 shared links, persistent tmpdir, wrappers & RC"),
-        row("doctor [--probe]", "", "Audit tmpdir 0700/UDS, RC secret hygiene, links & MCP parity"),
-        row("help [command]", "", "Show this guide or detailed help for any subcommand"),
+        row("doctor [--fix|--probe]", "", "Audit tmpdir 0700/UDS, router perms, RC hygiene, links & MCP parity"),
+        row("help [command]", "", "Show this guide or detailed help & examples for any subcommand"),
         "",
-        f"{theme.bold('EXAMPLES')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-usage')}                             {theme.dim('# Live 5h/7d quota bars + recommended account')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-accounts --probe')}                  {theme.dim('# Concurrent API & quota check across accounts')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-sessions')}                          {theme.dim('# See live FG/BG sessions & 27/34 task counts')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-handoff 3e9e32c0 --to auto')}        {theme.dim('# Resume on best available account automatically')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-adopt 3e9e32c0 --to work')}          {theme.dim('# Move into backup background daemon & attach')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-stop 3e9e32c0')}                     {theme.dim('# Stop a live BG/FG session (preserves tasks & state)')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-work --keychain')}                   {theme.dim('# Run using Keychain login instead of 1yr token')}",
-        f"  {theme.dim('$')} {theme.cyan('claude-hub doctor --fix --probe')}          {theme.dim('# Auto-repair links/perms & probe every profile')}",
+        f"{theme.bold('EXAMPLES — HOW TO USE THE UNIFIED POOL & SWITCH SEAMLESSLY')}",
         "",
-        theme.dim("Run `claude-hub help <command>` or `claude-hub <command> -h` for detailed options."),
+        f"  {theme.green_bold('1. Unified Pool Station — share ALL (or 2-3 chosen) accounts automatically')}",
+        f"     {theme.dim('Starts Claude Code with --dangerously-skip-permissions by default and connects to the')}",
+        f"     {theme.dim('local 127.0.0.1 router. Proactively rotates BEFORE hitting 100% (default: 96% on 5h or 7d)')}",
+        f"     {theme.dim('and prioritizes spending tokens expiring soonest (`smart` policy) — 0ms downtime:')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-pool')}                              {theme.dim('# Pool ALL healthy accounts automatically')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-pool -a work,backup')}               {theme.dim('# Interchangeably pool just work + backup')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-pool -a work,backup,team --threshold 95')}",
+        f"       {theme.dim('# Pool 3 accounts & pre-emptively rotate at 95% before hitting the limit')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-pool --resume 3e9e32c0')}            {theme.dim('# Resume an existing session inside the pool')}",
+        "",
+        f"  {theme.green_bold('2. Manual 0ms live switching (keeps monitors, background shells & scratchpad alive)')}",
+        f"     {theme.dim('Every `claude` / `claude-<acct>` / `claude-pool` session shows ⚡ in `claude-sessions`:')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-usage')}                             {theme.dim('# Unified fleet capacity + 5h/7d bar graph')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-sessions')}                          {theme.dim('# See live sessions (⚡), shells & monitors')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-switch 3e9e32c0 --to backup')}       {theme.dim('# Instant 0ms switch to backup (no restart!)')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-switch --to auto')}                  {theme.dim('# Auto-pick best expiry-aware account')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-switch 3e9e32c0 --pool work,backup')}",
+        f"       {theme.dim('# Restrict a running session to auto-rotate between work & backup live')}",
+        "",
+        f"  {theme.green_bold('3. Smart auto-rotation tuning (expiry-first policy & proactive threshold)')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-router status')}                     {theme.dim('# Inspect port, threshold, policy & live slots')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-router threshold 96')}               {theme.dim('# Pre-switch before 100% cap (50-99, default 96)')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-router policy smart')}               {theme.dim('# smart (expiry-first) | headroom | priority')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-router failover on')}                {theme.dim('# Enable proactive + 429 auto-failover (or `off`)')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-router logs')}                       {theme.dim('# View proactive switches & 429 failovers')}",
+        "",
+        f"  {theme.green_bold('4. Legacy / --direct / stopped sessions (process handoff)')}",
+        f"     {theme.dim('If a session started before the router or with `--direct`, use `claude-handoff`:')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-handoff 3e9e32c0 --to backup --fork')}",
+        f"       {theme.dim('# Keeps old window + its running shells/monitors alive; opens forked copy on backup')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-handoff 3e9e32c0 --to backup --stop-source')}",
+        f"       {theme.dim('# Saves shell/monitor commands to scratchpad, stops old window & resumes exact ID')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-adopt 3e9e32c0 --to backup')}        {theme.dim('# Resume inside target background daemon & attach')}",
+        "",
+        f"  {theme.green_bold('5. Permissions default & per-account launch flags')}",
+        f"     {theme.dim('All launchers pass `--dangerously-skip-permissions` by default (override anytime):')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-work --safe-permissions')}           {theme.dim('# Opt out & prompt for tool permissions')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-pool --safe-permissions')}           {theme.dim('# Unified pool with standard permission prompts')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-work --keychain')}                   {theme.dim('# Use Keychain login instead of 1-year token')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-work --direct')}                     {theme.dim('# Bypass local router for this invocation')}",
+        f"     {theme.dim('$')} {theme.cyan('claude-hub doctor --fix --probe')}          {theme.dim('# Auto-repair links/perms & probe every profile')}",
+        "",
+        theme.dim("Run `claude-hub help <command>` or `claude-hub <command> -h` for full options & examples."),
     ]
     return "\n".join(lines)
 
@@ -240,18 +307,61 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_usage(args: argparse.Namespace) -> int:
-    home = resolve_home()
-    reg = load_registry(home)
-    theme = _make_theme(args)
-    accounts = sorted(reg["accounts"], key=lambda a: a.get("priority", 99))
+def _format_window_reset(
+    u: AccountUsage,
+    window: str,
+    theme: Theme,
+) -> str:
+    """Format reset time and status note for a specific window (5h or 7d)."""
+    if window == "5h":
+        stat = u.five_hour_status
+        reset_ts = u.five_hour_reset
+        pct = u.five_hour_pct
+        if stat == "rejected":
+            return theme.red_bold(f"cap hit · resets {format_countdown(reset_ts)}")
+        if u.status == "LIMITED" and u.seven_day_status == "rejected":
+            return theme.dim("blocked by 7d cap")
+        if stat == "allowed_warning" or (pct is not None and pct >= 85.0):
+            cd = format_countdown(reset_ts) if reset_ts else "active"
+            return theme.yellow(f"resets {cd}")
+        if reset_ts:
+            return theme.dim(f"resets {format_countdown(reset_ts)}")
+        return theme.dim("·")
 
-    if args.account:
-        wanted = args.account.strip().lower()
-        accounts = [a for a in accounts if a["name"] == wanted]
-        if not accounts:
-            raise ValueError(f"Unknown account '{wanted}'.")
+    stat = u.seven_day_status
+    reset_ts = u.seven_day_reset
+    pct = u.seven_day_pct
+    if stat == "rejected":
+        return theme.red_bold(f"cap hit · resets {format_countdown(reset_ts)}")
+    if u.status == "LIMITED" and u.five_hour_status == "rejected":
+        cd = format_countdown(reset_ts) if reset_ts else "·"
+        return theme.dim(f"resets {cd} (5h cap active)")
+    if stat == "allowed_warning" or (pct is not None and pct >= 85.0):
+        cd = format_countdown(reset_ts) if reset_ts else "active"
+        return theme.yellow(f"resets {cd}")
+    if reset_ts:
+        return theme.dim(f"resets {format_countdown(reset_ts)}")
+    return theme.dim("·")
 
+
+def _format_pct_cell(pct: float | None, theme: Theme, *, rejected: bool = False, warning: bool = False) -> str:
+    if pct is None:
+        return theme.dim("  · ")
+    s = f"{int(round(max(0.0, min(100.0, float(pct))))):3d}%"
+    if rejected or pct >= 90.0:
+        return theme.red_bold(s)
+    if warning or pct >= 70.0:
+        return theme.yellow_bold(s)
+    return theme.bold(s)
+
+
+def _render_usage_once(
+    args: argparse.Namespace,
+    home: pathlib.Path,
+    reg: dict[str, Any],
+    accounts: list[dict[str, Any]],
+    theme: Theme,
+) -> int:
     local_summary = collect_local_usage_summary(reg) if (args.local or args.json) else None
 
     if args.local and not args.live:
@@ -289,12 +399,20 @@ def cmd_usage(args: argparse.Namespace) -> int:
         use_cache=args.cached,
         zero_cost_first=args.zero_cost,
     )
-    best_acc, best_u, soonest = recommend_account(accounts, usage_map)
+    rcfg = load_router_config(home)
+    best_acc, best_u, soonest = recommend_account(
+        accounts,
+        usage_map,
+        policy=str(rcfg.get("policy", "smart")),
+        threshold=float(rcfg.get("switch_threshold", 96.0)),
+    )
+    fleet = compute_fleet_summary(accounts, usage_map)
 
     if args.json:
         payload: dict[str, Any] = {
             "version": __version__,
             "elapsed_seconds": elapsed,
+            "fleet": fleet,
             "accounts": [usage_map[a["name"]].to_dict() for a in accounts if a["name"] in usage_map],
             "recommended": best_acc["name"] if best_acc else None,
             "next_reset": {"accounts": soonest[0], "reset_at": soonest[1]} if soonest else None,
@@ -304,9 +422,22 @@ def cmd_usage(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    n_ok = sum(1 for u in usage_map.values() if u.status == "OK")
-    n_lim = sum(1 for u in usage_map.values() if u.status == "LIMITED")
-    n_err = sum(1 for u in usage_map.values() if u.status not in ("OK", "LIMITED"))
+    # Gather lightweight local live-session & router context (no extra API calls)
+    live_sessions = collect_sessions(reg, home=home, include_children=False)
+    router_st = get_router_status(home)
+    history = load_usage_history(home)
+
+    live_by_acct: dict[str, list[dict[str, Any]]] = {}
+    for s in live_sessions:
+        if not (s.get("bg_live") or s.get("fg_live")):
+            continue
+        active_acct = s.get("routed_account") or s.get("bg_account") or s.get("account")
+        if active_acct:
+            live_by_acct.setdefault(active_acct, []).append(s)
+
+    n_ok = fleet["ready_accounts"]
+    n_lim = fleet["limited_accounts"]
+    n_err = fleet["needs_auth_accounts"]
 
     summary_parts = [f"{len(accounts)} configured"]
     if n_ok:
@@ -316,7 +447,14 @@ def cmd_usage(args: argparse.Namespace) -> int:
     if n_err:
         summary_parts.append(theme.red(f"{n_err} needs auth"))
 
-    source_note = "cached (<5m)" if (args.cached and all(u.cached for u in usage_map.values())) else f"live concurrent ({elapsed:.2f}s)"
+    source_note = (
+        "cached (<5m)"
+        if (args.cached and all(u.cached for u in usage_map.values()))
+        else f"live concurrent ({elapsed:.2f}s)"
+    )
+    if router_st.get("running"):
+        fo = f"auto @{int(round(float(router_st.get('switch_threshold', 96))))}% · {router_st.get('policy', 'smart')}" if router_st.get("auto_failover") else "failover OFF"
+        source_note += f"  {theme.dim('·')}  router {theme.green('●')} 127.0.0.1:{router_st['port']} {theme.dim(f'({fo})')}"
 
     for line in render_header(
         theme,
@@ -329,39 +467,245 @@ def cmd_usage(args: argparse.Namespace) -> int:
     ):
         print(line)
 
-    rows: list[tuple[list[str], list[str]]] = []
-    for acc in accounts:
-        name = acc["name"]
-        u = usage_map[name]
-        if u.status == "OK":
-            badge = theme.badge_ok("OK")
-        elif u.status == "LIMITED":
-            badge = theme.badge_warn("LIMITED")
-        elif u.status == "REVOKED":
-            badge = theme.badge_err("REVOKED")
-        else:
-            badge = theme.badge_err(u.status)
+    # Compact 1-line-per-account mode
+    if getattr(args, "compact", False):
+        rows: list[tuple[list[str], list[str]]] = []
+        for acc in accounts:
+            name = acc["name"]
+            u = usage_map[name]
+            if u.status == "OK":
+                badge = theme.badge_ok("OK")
+            elif u.status == "LIMITED":
+                badge = theme.badge_warn("LIMITED")
+            elif u.status == "REVOKED":
+                badge = theme.badge_err("REVOKED")
+            else:
+                badge = theme.badge_err(u.status)
 
-        bar_5h = theme.progress_bar(u.five_hour_pct, rejected=(u.five_hour_status == "rejected"))
-        bar_7d = theme.progress_bar(u.seven_day_pct, rejected=(u.seven_day_status == "rejected"))
-        reset_cell = _format_reset_cell(u, theme)
+            bar_5h = theme.progress_bar(u.five_hour_pct, rejected=(u.five_hour_status == "rejected"))
+            bar_7d = theme.progress_bar(u.seven_day_pct, rejected=(u.seven_day_status == "rejected"))
+            reset_cell = _format_reset_cell(u, theme)
 
-        name_cell = theme.bold(name)
-        if best_acc and best_acc["name"] == name:
-            name_cell = theme.green_bold(f"★ {name}")
+            name_cell = theme.bold(name)
+            if best_acc and best_acc["name"] == name:
+                name_cell = theme.green_bold(f"★ {name}")
 
-        rows.append(([name_cell, badge, bar_5h, bar_7d, reset_cell], []))
+            rows.append(([name_cell, badge, bar_5h, bar_7d, reset_cell], []))
 
-    cols = [
-        Column("ACCOUNT"),
-        Column("STATUS"),
-        Column("5H SESSION"),
-        Column("7D WEEKLY"),
-        Column("RESETS / ACTION", flex=True),
-    ]
-    for line in render_table(theme, cols, rows):
-        print(line)
+        cols = [
+            Column("ACCOUNT"),
+            Column("STATUS"),
+            Column("5H SESSION"),
+            Column("7D WEEKLY"),
+            Column("RESETS / ACTION", flex=True),
+        ]
+        for line in render_table(theme, cols, rows):
+            print(line)
+    else:
+        tw = term_width()
+        # 1. Unified Fleet Capacity Graph (when multiple accounts or authenticated accounts exist)
+        n_auth = fleet["authenticated_accounts"]
+        if n_auth > 0 and len(accounts) > 1:
+            pool_w = max(20, min(36, tw - 56))
+            eff_seats = fleet["effective_seats_free"]
+            tot_seats = fleet["total_seats"]
+            eff_pct = fleet["effective_free_pct"]
+            rule_w = min(tw, max(76, pool_w + 54))
 
+            print(
+                f"{theme.bold('UNIFIED FLEET CAPACITY')}  "
+                f"{theme.dim(f'({n_ok}/{len(accounts)} ready · {eff_seats:.2f}/{tot_seats:.2f} effective seats free · {int(round(eff_pct))}% usable)')}"
+            )
+            print(theme.dim("─" * rule_w))
+
+            u5_avg = fleet["five_hour_avg_pct"]
+            u7_avg = fleet["seven_day_avg_pct"]
+            bar_pool_5h = theme.meter_bar(u5_avg, width=pool_w, tone="green", track="░")
+            bar_pool_7d = theme.meter_bar(u7_avg, width=pool_w, tone="cyan", track="░")
+            u5_lbl = f"{int(round(u5_avg)):3d}% used" if u5_avg is not None else "  · used"
+            u7_lbl = f"{int(round(u7_avg)):3d}% used" if u7_avg is not None else "  · used"
+            u5_seats = fleet["usable_5h_seats_free"]
+            u7_seats = fleet["usable_7d_seats_free"]
+            print(
+                f"  {theme.bold('5h Session Pool')}  {bar_pool_5h}  {u5_lbl}  "
+                f"{theme.dim(f'· {u5_seats:.2f}/{tot_seats:.2f} seats usable')}"
+            )
+            print(
+                f"  {theme.bold('7d Weekly Pool ')}  {bar_pool_7d}  {u7_lbl}  "
+                f"{theme.dim(f'· {u7_seats:.2f}/{tot_seats:.2f} seats usable')}"
+            )
+
+            # Proportional stacked headroom bar across accounts
+            palette = ("green", "cyan", "blue", "magenta", "yellow")
+            segs: list[tuple[str, float, str]] = []
+            legend_parts: list[str] = []
+            color_swatches = {
+                "green": theme.green("■"),
+                "cyan": theme.cyan("■"),
+                "blue": theme.blue("■"),
+                "magenta": theme.magenta("■"),
+                "yellow": theme.yellow("■"),
+            }
+            c_idx = 0
+            for item in fleet["headroom_breakdown"]:
+                aname = item["account"]
+                ef = float(item["effective_free_pct"])
+                if ef > 0:
+                    cname = palette[c_idx % len(palette)]
+                    c_idx += 1
+                    segs.append((aname, ef, cname))
+                    legend_parts.append(f"{color_swatches[cname]} {aname} {int(round(ef))}%")
+                else:
+                    legend_parts.append(f"{theme.dim('□')} {theme.dim(f'{aname} 0%')}")
+
+            stk = theme.stacked_bar(segs, total=float(n_auth * 100), width=pool_w)
+            print(
+                f"  {theme.bold('Usable Headroom')}  {stk}  {theme.green_bold(f'{int(round(eff_pct)):3d}% free')}  "
+                f"{theme.dim(f'· {eff_seats:.2f}/{tot_seats:.2f} effective seats')}"
+            )
+            if legend_parts:
+                print(f"  {' ' * 17}{'  '.join(legend_parts)}")
+            print()
+
+        # 2. Per-Account Dual-Window Graph (both 5h Session AND 7d Weekly on shared 0..100% scale)
+        name_w = max(10, max((len(a["name"]) + 2 for a in accounts), default=10))
+        stat_w = 10  # "◐ LIMITED" is 9 chars
+        win_w = 3  # matches "WIN" header width cleanly
+        used_w = 4  # "100%"
+        reset_budget = 28
+        fixed_cols = name_w + 2 + stat_w + 2 + win_w + 2 + 2 + used_w + 2 + reset_budget
+        bar_w = max(16, min(40, tw - fixed_cols))
+        ruler = render_scale_ruler(bar_w, framed=True)
+        total_rule_w = min(tw, name_w + 2 + stat_w + 2 + win_w + 2 + (bar_w + 2) + 2 + used_w + 2 + reset_budget)
+
+        hdr = (
+            f"{theme.dim(pad_cell('ACCOUNT', name_w))}  "
+            f"{theme.dim(pad_cell('STATUS', stat_w))}  "
+            f"{theme.dim(pad_cell('WIN', win_w))}  "
+            f"{theme.dim(ruler)}  "
+            f"{theme.dim(pad_cell('USED', used_w, 'right'))}  "
+            f"{theme.dim('RESETS / DETAILS')}"
+        )
+        print(theme.bold("QUOTA GRAPH  (5h Session & 7d Weekly)"))
+        print(hdr)
+        print(theme.dim("─" * total_rule_w))
+
+        blank_left = f"{' ' * name_w}  {' ' * stat_w}  "
+
+        for idx, acc in enumerate(accounts):
+            name = acc["name"]
+            u = usage_map[name]
+            is_best = bool(best_acc and best_acc["name"] == name)
+
+            name_cell = theme.green_bold(f"★ {name}") if is_best else f"  {theme.bold(name)}"
+
+            if u.status == "OK":
+                has_warn = u.five_hour_status == "allowed_warning" or u.seven_day_status == "allowed_warning"
+                badge = theme.yellow_bold("▲ WARN") if has_warn else theme.badge_ok("OK")
+            elif u.status == "LIMITED":
+                badge = theme.badge_warn("LIMITED")
+            elif u.status == "REVOKED":
+                badge = theme.badge_err("REVOKED")
+            else:
+                badge = theme.badge_err(u.status)
+
+            acct_sessions = live_by_acct.get(name) or []
+            live_tag = ""
+            if acct_sessions:
+                n_bg = sum(1 for s in acct_sessions if s.get("bg_live"))
+                n_fg = sum(1 for s in acct_sessions if s.get("fg_live") and not s.get("bg_live"))
+                any_routed = any(s.get("routed") for s in acct_sessions)
+                tparts: list[str] = []
+                if n_bg:
+                    tparts.append(f"bg:{n_bg}")
+                if n_fg:
+                    tparts.append(f"fg:{n_fg}")
+                if any_routed:
+                    tparts.append("⚡")
+                live_tag = f"  {theme.cyan_bold('[' + ' '.join(tparts) + ']')}"
+
+            if u.status not in ("OK", "LIMITED") and u.five_hour_pct is None and u.seven_day_pct is None:
+                action_msg = (
+                    theme.red(f"re-authenticate: claude-hub token {name}")
+                    if u.status == "REVOKED"
+                    else theme.red(u.message)
+                )
+                print(
+                    f"{pad_cell(name_cell, name_w)}  "
+                    f"{pad_cell(badge, stat_w)}  "
+                    f"{pad_cell(theme.dim('──'), win_w)}  {action_msg}{live_tag}"
+                )
+                continue
+
+            # Row 1: 5-hour session window
+            b5 = theme.meter_bar(
+                u.five_hour_pct,
+                width=bar_w,
+                rejected=(u.five_hour_status == "rejected"),
+                warning=(u.five_hour_status == "allowed_warning"),
+                tone="green",
+                track="·",
+            )
+            p5 = _format_pct_cell(
+                u.five_hour_pct,
+                theme,
+                rejected=(u.five_hour_status == "rejected"),
+                warning=(u.five_hour_status == "allowed_warning"),
+            )
+            r5 = _format_window_reset(u, "5h", theme)
+            win5 = theme.red_bold("5h") if u.five_hour_status == "rejected" else theme.bold("5h")
+            print(
+                f"{pad_cell(name_cell, name_w)}  "
+                f"{pad_cell(badge, stat_w)}  "
+                f"{pad_cell(win5, win_w)}  "
+                f"{b5}  "
+                f"{pad_cell(p5, used_w, 'right')}  "
+                f"{r5}{live_tag}"
+            )
+
+            # Row 2: 7-day weekly window
+            b7 = theme.meter_bar(
+                u.seven_day_pct,
+                width=bar_w,
+                rejected=(u.seven_day_status == "rejected"),
+                warning=(u.seven_day_status == "allowed_warning"),
+                tone="cyan",
+                track="·",
+            )
+            p7 = _format_pct_cell(
+                u.seven_day_pct,
+                theme,
+                rejected=(u.seven_day_status == "rejected"),
+                warning=(u.seven_day_status == "allowed_warning"),
+            )
+            r7 = _format_window_reset(u, "7d", theme)
+            win7 = theme.red_bold("7d") if u.seven_day_status == "rejected" else theme.cyan("7d")
+            print(
+                f"{blank_left}"
+                f"{pad_cell(win7, win_w)}  "
+                f"{b7}  "
+                f"{pad_cell(p7, used_w, 'right')}  "
+                f"{r7}"
+            )
+
+            # Optional Row 3: rolling trend sparkline when multi-point history exists
+            pts5, rate5 = usage_trend_points(history, name, window="5h")
+            pts7, rate7 = usage_trend_points(history, name, window="7d")
+            if len(pts5) >= 3 or len(pts7) >= 3 or (len(pts5) >= 2 and pts5[-1] != pts5[0]):
+                tbits: list[str] = []
+                if len(pts5) >= 2:
+                    sp5 = theme.sparkline(pts5)
+                    tbits.append(f"5h {sp5}" + (f" {theme.yellow(rate5)}" if rate5 else ""))
+                if len(pts7) >= 2:
+                    sp7 = theme.sparkline(pts7)
+                    tbits.append(f"7d {sp7}" + (f" {theme.yellow(rate7)}" if rate7 else ""))
+                if tbits:
+                    print(f"{blank_left}{theme.dim('↗')}   {theme.dim('trend: ')}{'  ·  '.join(tbits)}")
+
+            if idx < len(accounts) - 1:
+                print()
+
+    # 3. Actionable Recommendation & Proactive Live Switch Hint
     print()
     if best_acc and best_u:
         h5 = f"{int(round(100 - (best_u.five_hour_pct or 0)))}% 5h" if best_u.five_hour_pct is not None else ""
@@ -372,6 +716,30 @@ def cmd_usage(args: argparse.Namespace) -> int:
             + (f"  {theme.dim(f'({headroom} headroom)')}" if headroom else "")
             + f"  {theme.dim('→')}  {theme.cyan(best_acc['command'])}"
         )
+
+        # Proactive alert if any live session is running on a high-utilization (>=80%) or LIMITED account
+        for acct_name, sess_list in live_by_acct.items():
+            if acct_name == best_acc["name"]:
+                continue
+            au = usage_map.get(acct_name)
+            if not au:
+                continue
+            if au.status == "LIMITED" or au.peak_utilization >= 80.0:
+                s0 = sess_list[0]
+                sid_s = s0["short_id"]
+                peak_i = int(round(au.peak_utilization))
+                if s0.get("routed"):
+                    cmd_hint = f"claude-switch {sid_s} --to {best_acc['name']}"
+                    print(
+                        f"  {theme.yellow_bold('⚡ Heads up:')} {theme.bold(acct_name)} is at {theme.red_bold(f'{peak_i}%')} "
+                        f"with live routed session {theme.cyan_bold(sid_s)}  {theme.dim('→')}  {theme.cyan(cmd_hint)}"
+                    )
+                else:
+                    cmd_hint = f"claude-handoff {sid_s} --to {best_acc['name']} --fork"
+                    print(
+                        f"  {theme.yellow_bold('! Heads up:')} {theme.bold(acct_name)} is at {theme.red_bold(f'{peak_i}%')} "
+                        f"with live direct session {theme.cyan_bold(sid_s)}  {theme.dim('→')}  {theme.cyan(cmd_hint)}"
+                    )
     elif soonest:
         names, reset_ts = soonest
         print(
@@ -389,15 +757,52 @@ def cmd_usage(args: argparse.Namespace) -> int:
                 f"{local_summary['scratch_files']} scratchpad files ({local_summary['scratch_mb']} MB)"
             )
         )
+
+    if not getattr(args, "watch", None):
+        print(theme.dim("\nTip: `claude-pool` (unified station) · `claude-usage --watch` · `claude-switch --to auto`"))
     return 0
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    reg = load_registry(home)
+    theme = _make_theme(args)
+    accounts = sorted(reg["accounts"], key=lambda a: a.get("priority", 99))
+
+    if args.account:
+        wanted = args.account.strip().lower()
+        accounts = [a for a in accounts if a["name"] == wanted]
+        if not accounts:
+            raise ValueError(f"Unknown account '{wanted}'.")
+
+    watch_sec = getattr(args, "watch", None)
+    if watch_sec is not None:
+        interval = max(5, int(watch_sec))
+        is_tty = sys.stdout.isatty()
+        try:
+            while True:
+                if is_tty:
+                    sys.stdout.write("\x1b[H\x1b[2J")
+                    sys.stdout.flush()
+                rc = _render_usage_once(args, home, reg, accounts, theme)
+                ts_now = time.strftime("%H:%M:%S")
+                print(theme.dim(f"\nWatching every {interval}s (updated {ts_now} · press Ctrl+C to exit)"))
+                if rc != 0:
+                    return rc
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    return _render_usage_once(args, home, reg, accounts, theme)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
     theme = _make_theme(args)
-    live_sessions = collect_sessions(reg)
+    live_sessions = collect_sessions(reg, home=home)
     accounts = sorted(reg["accounts"], key=lambda a: a.get("priority", 99))
+    router_st = get_router_status(home)
 
     live_usage: dict[str, AccountUsage] = {}
     cli_probes = {}
@@ -540,6 +945,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "version": __version__,
                     "shared_dir": reg["shared_dir"],
                     "tmpdir": reg["tmpdir"],
+                    "router": router_st,
                     "accounts": json_rows,
                 },
                 indent=2,
@@ -547,9 +953,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if router_st.get("running"):
+        fo = theme.green("failover ON") if router_st.get("auto_failover") else theme.dim("failover OFF")
+        slots_n = int(router_st.get("active_slots") or 0)
+        router_line = (
+            f"{theme.green('●')} 127.0.0.1:{router_st['port']}  "
+            f"{theme.dim('·')} {fo}  {theme.dim(f'· {slots_n} live routed')}"
+        )
+    else:
+        router_line = theme.dim("standby (auto-starts on launch; run `claude-router start`)")
+
     meta_items = [
         ("Shared state", short_path(reg["shared_dir"], home)),
         ("Scratchpad", f"{short_path(reg['tmpdir'], home)}  {theme.dim('(CLAUDE_CODE_TMPDIR)')}"),
+        ("Live router", router_line),
     ]
     if args.probe:
         meta_items.append(("Quotas", theme.green("live probed")))
@@ -586,7 +1003,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     reg = load_registry(home)
     theme = _make_theme(args)
 
-    sessions = collect_sessions(reg)
+    sessions = collect_sessions(reg, home=home)
     seen = {s["session_id"] for s in sessions}
 
     cwd_filter: str | None = None
@@ -607,6 +1024,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             s
             for s in sessions
             if s.get("account") == acct
+            or s.get("routed_account") == acct
             or acct in (s.get("bg_accounts") or set())
             or acct in (s.get("fg_accounts") or set())
         ]
@@ -622,7 +1040,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         return 0
 
     tw = term_width()
-    ws_budget = max(24, min(48, tw - 66))
+    ws_budget = max(24, min(48, tw - 70))
 
     table_rows: list[tuple[list[str], list[str]]] = []
     for s in sessions:
@@ -632,11 +1050,19 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             if extra_fg:
                 acct_str = f"{acct_str}+{extra_fg[0]}"
 
+        routed = bool(s.get("routed"))
+        routed_acct = s.get("routed_account")
+        init_acct = s.get("initial_account") or s.get("account")
+        if routed and routed_acct and init_acct and routed_acct != init_acct:
+            acct_cell = f"{theme.dim(init_acct)}{theme.dim('→')}{theme.green_bold(routed_acct)}"
+        else:
+            acct_cell = theme.bold(acct_str) if acct_str != "·" else theme.dim("·")
+
         mode = s["mode"]
         if mode == "BG-LIVE":
-            state_cell = theme.badge_info("BG")
+            state_cell = theme.badge_info("BG ⚡" if routed else "BG")
         elif mode == "FG-LIVE":
-            state_cell = theme.badge_ok("FG")
+            state_cell = theme.badge_ok("FG ⚡" if routed else "FG")
         elif mode == "BG-STOPPED":
             state_cell = theme.dim("◌ STOPPED")
         else:
@@ -665,22 +1091,55 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         detail = (s.get("detail") or "").strip()
         is_live = bool(s.get("bg_live") or s.get("fg_live"))
         in_flight = int(s.get("in_flight") or 0) if is_live else 0
+        live_children = list(s.get("live_children") or []) if is_live else []
+        child_badge = format_live_children_badge(
+            int(s.get("live_shells") or 0),
+            int(s.get("live_monitors") or 0),
+        )
 
         if detail:
             is_limit = "limit" in detail.lower()
             prefix = theme.yellow("◐ ") if is_limit else theme.dim("› ")
             line_txt = _compact_limit_msg(detail) if is_limit else detail
-            suffix = f"  {theme.cyan(f'[{in_flight} in-flight cmd]')}" if in_flight else ""
-            max_det = max(24, tw - (28 if in_flight else 10))
+            tag = child_badge or (f"{in_flight} in-flight cmd" if in_flight else "")
+            suffix = f"  {theme.cyan(f'[{tag}]')}" if tag else ""
+            max_det = max(24, tw - (32 if tag else 10))
             sublines.append(prefix + truncate_text(line_txt, max_det) + suffix)
+        elif child_badge:
+            route_hint = (
+                theme.green("live-switchable") if routed else theme.dim("direct — use --fork or --stop-source")
+            )
+            sublines.append(f"{theme.cyan(f'[{child_badge} live]')}  {route_hint}")
         elif in_flight:
             sublines.append(theme.cyan(f"[{in_flight} in-flight background command(s)]"))
+        elif is_live and routed:
+            reqs = int(s.get("route_requests") or 0)
+            req_s = f" · {reqs} reqs" if reqs else ""
+            pool_accts = s.get("pool_accounts")
+            if pool_accts:
+                pool_s = f" · pool({','.join(pool_accts)})"
+            elif s.get("pooled"):
+                pool_s = " · pool(all)"
+            else:
+                pool_s = ""
+            sublines.append(theme.dim(f"⚡ routed{pool_s}{req_s} — `claude-switch {s['short_id']} --to auto`"))
+
+        if live_children:
+            for ch in live_children[:3]:
+                k_tag = theme.yellow("mon") if ch.get("kind") == "monitor" else theme.cyan("sh ")
+                cpid = ch["pid"]
+                sublines.append(
+                    f"  {k_tag} {theme.dim(f'pid {cpid}:')} "
+                    f"{theme.dim(truncate_text(str(ch.get('summary') or ''), max(28, tw - 28)))}"
+                )
+            if len(live_children) > 3:
+                sublines.append(theme.dim(f"  … +{len(live_children) - 3} more running command(s)"))
 
         table_rows.append(
             (
                 [
                     theme.cyan_bold(s["short_id"]),
-                    theme.bold(acct_str) if acct_str != "·" else theme.dim("·"),
+                    acct_cell,
                     state_cell,
                     tasks_cell,
                     scr_cell,
@@ -704,7 +1163,12 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     for line in render_table(theme, columns, table_rows):
         print(line)
 
-    print(theme.dim("\nTip: `claude-handoff <id> --to auto` · `claude-adopt <id> --to <acct>` · `claude-stop <id>`"))
+    print(
+        theme.dim(
+            "\nTip: `claude-switch <id> --to auto` (0ms live if ⚡) · "
+            "`claude-handoff <id> --to auto` · `claude-stop <id>`"
+        )
+    )
     return 0
 
 
@@ -795,6 +1259,401 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def cmd_pool(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    reg = load_registry(home)
+    theme = _make_theme(args)
+
+    plan = build_pool_plan(
+        reg,
+        accounts_raw=args.accounts,
+        resume_query=args.resume,
+        bg=args.bg,
+        attach=args.attach,
+        safe_permissions=args.safe_permissions,
+        threshold=args.threshold,
+        policy=args.policy,
+        probe=args.probe,
+        extra=getattr(args, "extra", None),
+        home=home,
+    )
+
+    if args.json:
+        print(json.dumps(plan.to_dict(), indent=2))
+        if args.dry_run:
+            return 0
+    else:
+        pool_str = (
+            theme.green_bold("all configured accounts")
+            if plan.all_accounts_mode
+            else theme.cyan_bold(", ".join(plan.pool_accounts))
+        )
+        perms_str = (
+            theme.yellow("safe prompts (--safe-permissions)")
+            if plan.safe_permissions
+            else theme.green("--dangerously-skip-permissions (default)")
+        )
+        items = [
+            ("Pool", pool_str),
+            ("Starting", f"{theme.green_bold(plan.initial_account)}  {theme.dim(f'({plan.selection_reason})')}"),
+            ("Auto-rotate", f"at {theme.bold(f'{int(round(plan.switch_threshold))}%')}  {theme.dim(f'· policy: {plan.policy} · 0ms live swap')}"),
+            ("Permissions", perms_str),
+            ("Workspace", short_path(plan.cwd, home)),
+        ]
+        if plan.resume_session_id:
+            items.append(("Resume", f"{theme.cyan_bold(plan.resume_session_id[:8])}  {theme.dim(plan.resume_session_id)}"))
+        items.append(("Command", " ".join(plan.command)))
+
+        title = "Unified Pool Plan (dry-run)" if args.dry_run else "Starting Unified Pool Station"
+        for line in render_kv_panel(theme, title, items):
+            print(line)
+        for n in plan.notices:
+            print(f"  {theme.green('✓')} {n}")
+
+    if args.dry_run:
+        return 0
+    return execute_pool(plan, reg, home=home)
+
+
+def cmd_switch(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    reg = load_registry(home)
+    theme = _make_theme(args)
+
+    if not args.to and not args.pool and args.threshold is None and not args.policy:
+        raise ValueError("Pass `--to <account|auto>` (or `--pool a,b`, `--threshold N`, `--policy ...`).")
+
+    plan = build_live_switch_plan(
+        reg,
+        session_query=args.session,
+        to_account=args.to,
+        switch_all=args.all,
+        pool_accounts=args.pool,
+        switch_threshold=args.threshold,
+        policy=args.policy,
+        probe_target=args.probe_target,
+        home=home,
+    )
+
+    if not plan.can_live_switch and args.fallback_handoff and not args.all:
+        # Delegate to safe process handoff (--fork protects active shells/monitors automatically)
+        ho_args = argparse.Namespace(
+            color=getattr(args, "color", "auto"),
+            session=args.session,
+            to=args.to or "auto",
+            bg=False,
+            attach=False,
+            stop_source=False,
+            keep_source=False,
+            fork=False,
+            restart=True,
+            safe_permissions=False,
+            no_flags=False,
+            probe_target=args.probe_target,
+            dry_run=args.dry_run,
+            json=args.json,
+            extra=getattr(args, "extra", None),
+        )
+        return cmd_handoff(ho_args)
+
+    if args.dry_run or not plan.can_live_switch:
+        if args.json:
+            print(json.dumps(plan.to_dict(), indent=2))
+            return 0 if (args.dry_run or plan.can_live_switch) else 1
+
+        if plan.can_live_switch:
+            items = [
+                ("Session", f"{theme.cyan_bold(plan.short_id)}  {theme.dim(plan.session_id or 'all active routed')}"),
+                ("From", f"{plan.source_account or '·'}  {theme.dim(f'({plan.source_mode})')}"),
+                ("To", f"{theme.green_bold(plan.target_account)}  {theme.dim(plan.target_email)}"),
+                ("Router", f"127.0.0.1:{plan.router_port}  {theme.dim('(0ms live swap — no restart)')}"),
+            ]
+            if plan.pid:
+                items.append(("Process", f"pid {plan.pid}  {theme.dim(short_path(plan.cwd, home))}"))
+            badge = format_live_children_badge(plan.live_shells, plan.live_monitors)
+            if badge:
+                items.append(("Preserved", f"{theme.green(badge)}  {theme.dim('(untouched)')}"))
+            for line in render_kv_panel(theme, "Live Account Switch Plan (dry-run)", items):
+                print(line)
+            for n in plan.notices:
+                print(f"  {theme.green('✓')} {n}")
+            return 0
+
+        print(f"{theme.yellow_bold('!')} Cannot hot-swap {theme.cyan_bold(plan.short_id)} in place: {plan.reason}", file=sys.stderr)
+        if plan.live_children:
+            print(f"  {theme.bold('Active child processes detected:')}", file=sys.stderr)
+            for ch in plan.live_children[:6]:
+                k = "monitor" if ch.get("kind") == "monitor" else "shell"
+                print(
+                    f"    {theme.dim('├─')} [{k}] pid {ch['pid']}: {truncate_text(str(ch.get('summary') or ''), 86)}",
+                    file=sys.stderr,
+                )
+        for n in plan.notices:
+            print(f"  {theme.dim('›')} {n}", file=sys.stderr)
+        return 0 if args.dry_run else 1
+
+    res = execute_live_switch(plan, home=home)
+    if args.json:
+        print(json.dumps({"plan": plan.to_dict(), "result": res}, indent=2))
+        return 0
+
+    switched_list = res.get("switched") or []
+    badge = format_live_children_badge(plan.live_shells, plan.live_monitors)
+    kept = f" — {badge}, scratchpad & context untouched" if badge else " — process, scratchpad & context untouched"
+    if plan.switch_all:
+        print(
+            f"{theme.green_bold('✓')} Live-switched {theme.bold(str(len(switched_list)))} routed session(s) "
+            f"→ {theme.green_bold(plan.target_account)} {theme.dim('(0ms downtime — no restart)')}"
+        )
+        for sw in switched_list:
+            sid_s = (sw.get("session_id") or sw.get("slot") or "")[:8]
+            pid_s = f" · pid {sw['pid']}" if sw.get("pid") else ""
+            print(f"  {theme.dim('├─')} {theme.cyan_bold(sid_s)}  {sw.get('from_account') or '?'} → {theme.green_bold(sw['to_account'])}{theme.dim(pid_s)}")
+    else:
+        pid_s = f" (pid {plan.pid})" if plan.pid else ""
+        print(
+            f"{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}{theme.dim(pid_s)}: "
+            f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
+            f"{theme.dim(f'(0ms downtime{kept})')}"
+        )
+        print(theme.dim("  Next API call in that Claude session will automatically use the new account."))
+    return 0
+
+
+def cmd_router(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    theme = _make_theme(args)
+    action = getattr(args, "action", None) or "status"
+
+    if action == "ensure":
+        st = ensure_router_running(home)
+        if not getattr(args, "quiet", False):
+            if args.json:
+                print(json.dumps(st, indent=2))
+            else:
+                print(f"{theme.green_bold('✓')} Local router active on 127.0.0.1:{st['port']} (pid {st['pid']})")
+        return 0
+
+    if action == "start":
+        st = start_router_daemon(
+            home,
+            port=args.port,
+            auto_failover=args.auto_failover,
+            switch_threshold=args.threshold,
+            policy=args.policy,
+        )
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        fo = theme.green("ON") if st.get("auto_failover") else theme.dim("OFF")
+        addr = f"127.0.0.1:{st['port']}"
+        thresh_s = f"{int(round(float(st.get('switch_threshold', 96))))}%"
+        pol_s = str(st.get("policy", "smart"))
+        print(
+            f"{theme.green_bold('✓')} Local auth router running on {theme.cyan_bold(addr)} "
+            f"(pid {st['pid']}, failover {fo}, pre-switch {thresh_s}, policy {pol_s})"
+        )
+        print(theme.dim("  New `claude` / `claude-<acct>` / `claude-pool` sessions connect automatically."))
+        return 0
+
+    if action == "stop":
+        stopped = stop_router_daemon(home)
+        if args.json:
+            print(json.dumps({"stopped": stopped}, indent=2))
+            return 0
+        if stopped:
+            print(f"{theme.green_bold('✓')} Stopped local auth router (port, secret & routes preserved for restart).")
+        else:
+            print(f"{theme.dim('○')} Local auth router is not running.")
+        return 0
+
+    if action == "restart":
+        stop_router_daemon(home)
+        st = start_router_daemon(
+            home,
+            port=args.port,
+            auto_failover=args.auto_failover,
+            switch_threshold=args.threshold,
+            policy=args.policy,
+        )
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        addr = f"127.0.0.1:{st['port']}"
+        print(
+            f"{theme.green_bold('✓')} Restarted local auth router on {theme.cyan_bold(addr)} "
+            f"(pid {st['pid']}) — existing sessions keep their connection."
+        )
+        return 0
+
+    if action == "failover":
+        val = (getattr(args, "value", None) or "").strip().lower()
+        if val not in ("on", "off", "true", "false", "1", "0"):
+            raise ValueError("Usage: `claude-hub router failover on|off`")
+        enabled = val in ("on", "true", "1")
+        st = get_router_status(home)
+        if st.get("running"):
+            res = router_request(home, "POST", "/_hub/config", {"auto_failover": enabled})
+        else:
+            cfg = load_router_config(home)
+            cfg["auto_failover"] = enabled
+            save_router_config(cfg, home)
+            res = {"ok": True, "auto_failover": enabled}
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        state_s = theme.green_bold("ON") if enabled else theme.yellow_bold("OFF")
+        print(f"{theme.green_bold('✓')} Automatic proactive + 429/401 quota failover is now {state_s}.")
+        return 0
+
+    if action == "threshold":
+        raw_v = (getattr(args, "value", None) or "").strip().rstrip("%")
+        if not raw_v:
+            raise ValueError("Usage: `claude-hub router threshold <50-99>` (e.g. `claude-router threshold 96`)")
+        try:
+            tval = clamp_threshold(float(raw_v))
+        except ValueError as exc:
+            raise ValueError(f"Invalid threshold '{raw_v}'. Expected a number between 50 and 99.") from exc
+        st = get_router_status(home)
+        if st.get("running"):
+            res = router_request(home, "POST", "/_hub/config", {"switch_threshold": tval})
+        else:
+            cfg = load_router_config(home)
+            cfg["switch_threshold"] = tval
+            save_router_config(cfg, home)
+            res = {"ok": True, "switch_threshold": tval}
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        print(
+            f"{theme.green_bold('✓')} Proactive pre-limit switch threshold set to {theme.cyan_bold(f'{tval:g}%')} "
+            f"{theme.dim('(rotates accounts BEFORE hitting 100% on 5h or 7d)')}"
+        )
+        return 0
+
+    if action == "policy":
+        pol = (getattr(args, "value", None) or "").strip().lower()
+        if pol not in VALID_ROUTING_POLICIES:
+            raise ValueError(f"Usage: `claude-hub router policy {'|'.join(VALID_ROUTING_POLICIES)}`")
+        st = get_router_status(home)
+        if st.get("running"):
+            res = router_request(home, "POST", "/_hub/config", {"policy": pol})
+        else:
+            cfg = load_router_config(home)
+            cfg["policy"] = pol
+            save_router_config(cfg, home)
+            res = {"ok": True, "policy": pol}
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        desc_map = {
+            "smart": "expiry-first + weekly-aware (spends soon-expiring tokens first)",
+            "headroom": "lowest peak utilization across 5h & 7d",
+            "priority": "strict account priority order",
+        }
+        print(f"{theme.green_bold('✓')} Router scheduling policy set to {theme.cyan_bold(pol)} {theme.dim(f'({desc_map[pol]})')}")
+        return 0
+
+    if action == "logs":
+        lp = router_log_path(home)
+        if not lp.is_file():
+            print(theme.dim("No router logs yet."))
+            return 0
+        lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
+        tail = lines[-int(args.lines or 30) :]
+        for ln in tail:
+            print(ln)
+        return 0
+
+    # Default: `status` or `routes`
+    st = get_router_status(home)
+    snap = query_router_routes(home) if st.get("running") else None
+    if args.json:
+        print(json.dumps({"status": st, "routes": snap}, indent=2))
+        return 0
+
+    status_badge = theme.badge_ok("ACTIVE") if st.get("running") else theme.dim("○ STANDBY")
+    thresh_val = float(st.get("switch_threshold", 96.0))
+    pol_val = str(st.get("policy", "smart"))
+    fo_badge = (
+        theme.green(f"ON (proactive at {thresh_val:g}% + HTTP 429/401 retry · policy: {pol_val})")
+        if st.get("auto_failover")
+        else theme.dim("OFF (manual switch only)")
+    )
+    meta = [
+        ("Status", status_badge),
+        ("Endpoint", f"http://127.0.0.1:{st['port']}  {theme.dim('(loopback-only, 0600 secret)')}"),
+        ("Auto-rotate", fo_badge),
+    ]
+    if st.get("running"):
+        pro_s = f" ({st.get('proactive_swaps', 0)} proactive)" if st.get("proactive_swaps") else ""
+        meta.append(
+            (
+                "Daemon",
+                f"pid {st['pid']} · {st.get('total_requests', 0)} reqs · {st.get('total_swaps', 0)} swaps{pro_s}",
+            )
+        )
+    for line in render_header(theme, "claude-hub Live Auth Router", f"v{__version__}", meta=meta):
+        print(line)
+
+    slots = [sl for sl in ((snap or {}).get("slots") or {}).values() if isinstance(sl, dict) and sl.get("alive")]
+    if slots:
+        rows: list[tuple[list[str], list[str]]] = []
+        for sl in slots:
+            sid_s = (sl.get("session_id") or "")[:8] or "·"
+            init_a = str(sl.get("initial_account") or "·")
+            act_a = str(sl.get("active_account") or init_a)
+            route_cell = (
+                f"{theme.dim(init_a)}{theme.dim(' → ')}{theme.green_bold(act_a)}"
+                if act_a != init_a
+                else theme.bold(act_a)
+            )
+            p_accts = sl.get("pool_accounts")
+            if p_accts:
+                pool_cell = theme.cyan(",".join(p_accts))
+            elif sl.get("pooled"):
+                pool_cell = theme.green("all")
+            else:
+                pool_cell = theme.dim("all (auto)")
+            swaps = sl.get("swaps") or []
+            sub: list[str] = []
+            if swaps:
+                last = swaps[-1]
+                sub.append(theme.dim(f"last swap ({last.get('reason', 'manual')}): {last.get('from')} → {last.get('to')}"))
+            rows.append(
+                (
+                    [
+                        theme.cyan_bold(sid_s),
+                        theme.dim(str(sl.get("slot") or "·")),
+                        str(sl.get("pid") or "·"),
+                        route_cell,
+                        pool_cell,
+                        str(sl.get("requests") or 0),
+                        str(len(swaps)),
+                    ],
+                    sub,
+                )
+            )
+        cols = [
+            Column("SESSION"),
+            Column("SLOT"),
+            Column("PID", align="right"),
+            Column("ACTIVE ACCOUNT", flex=True),
+            Column("POOL"),
+            Column("REQS", align="right"),
+            Column("SWAPS", align="right"),
+        ]
+        for line in render_table(theme, cols, rows):
+            print(line)
+    else:
+        print(theme.dim("  No live routed sessions connected yet."))
+        if not st.get("running"):
+            print(theme.dim("  Run `claude-router start` or launch `claude-pool` / `claude` (auto-starts)."))
+        else:
+            print(theme.dim("  Launch `claude-pool` (or `claude` / `claude-<acct>`) to connect automatically."))
+    return 0
+
+
 def cmd_handoff(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
@@ -809,6 +1668,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         stop_source=args.stop_source,
         keep_source=args.keep_source,
         fork=args.fork,
+        restart=getattr(args, "restart", False),
+        safe_permissions=getattr(args, "safe_permissions", False),
         no_flags=args.no_flags,
         probe_target=args.probe_target,
         extra=getattr(args, "extra", None),
@@ -820,30 +1681,53 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         if args.dry_run:
             return 0
     else:
-        mode_str = "background + attach" if plan.attach else ("background" if plan.bg else "foreground")
+        if plan.live_switch:
+            mode_str = theme.green_bold("live hot-swap (0ms downtime — no restart)")
+        else:
+            mode_str = "background + attach" if plan.attach else ("background" if plan.bg else "foreground")
+            if plan.fork:
+                mode_str += " · forked"
         items = [
             ("Session", f"{theme.cyan_bold(plan.short_id)}  {theme.dim(plan.session_id)}"),
             ("From", f"{plan.source_account or 'shared transcript'}  {theme.dim(f'({plan.source_mode})')}"),
             ("To", f"{theme.green_bold(plan.target_account)}  {theme.dim(plan.target_email)}"),
-            ("Mode", mode_str + (" · forked" if plan.fork else "")),
+            ("Mode", mode_str),
             ("Workspace", short_path(plan.cwd, home)),
             ("Tasks", format_tasks_plain(plan.tasks)),
         ]
+        badge = format_live_children_badge(plan.live_shells, plan.live_monitors)
+        if badge:
+            items.append(("Running", theme.cyan(badge)))
         if plan.pin_task_list:
             items.append(("TaskList", f"pinned CLAUDE_CODE_TASK_LIST_ID={plan.short_id}…"))
         items.append(("Command", " ".join(plan.command)))
 
-        for line in render_kv_panel(theme, "Session Handoff Plan" if args.dry_run else "Handing Off Session", items):
+        title = "Session Handoff Plan" if args.dry_run else ("Live-Switching Session" if plan.live_switch else "Handing Off Session")
+        for line in render_kv_panel(theme, title, items):
             print(line)
         for notice in plan.notices:
             print(f"  {theme.yellow('!')} {notice}")
-        for sh_lbl in plan.in_flight_shells[:3]:
-            if not plan.stop_source and plan.in_flight:
-                print(f"    {theme.dim('├─')} {theme.dim(truncate_text(sh_lbl, 88))}")
+        if plan.live_children and not plan.live_switch:
+            for ch in plan.live_children[:4]:
+                k = "mon" if ch.get("kind") == "monitor" else "sh "
+                print(
+                    f"    {theme.dim('├─')} [{k}] pid {ch['pid']}: {theme.dim(truncate_text(str(ch.get('summary') or ''), 80))}"
+                )
+        else:
+            for sh_lbl in plan.in_flight_shells[:3]:
+                if not plan.stop_source and plan.in_flight and not plan.live_switch:
+                    print(f"    {theme.dim('├─')} {theme.dim(truncate_text(sh_lbl, 88))}")
 
     if args.dry_run:
         return 0
-    return execute_handoff(plan, reg)
+    rc = execute_handoff(plan, reg, home=home)
+    if rc == 0 and plan.live_switch and not args.json:
+        print(
+            f"\n{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}: "
+            f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
+            f"{theme.dim('(0ms downtime — monitors, shells & context untouched)')}"
+        )
+    return rc
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -1050,6 +1934,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     )
 
     def _add_sub(name: str, *, aliases: tuple[str, ...] = (), **kwargs: Any) -> argparse.ArgumentParser:
+        kwargs.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
         sp = sub.add_parser(name, aliases=list(aliases), parents=[common], **kwargs)
         sp_map[name] = sp
         for al in aliases:
@@ -1057,11 +1942,24 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         return sp
 
     # help
-    p_hl = _add_sub("help", help="Show usage guide or detailed help for a subcommand")
-    p_hl.add_argument("topic", nargs="?", default=None, help="Subcommand to inspect")
+    p_hl = _add_sub(
+        "help",
+        help="Show usage guide or detailed help for a subcommand",
+        description="Display the claude-hub workflow overview or detailed help and examples for a specific subcommand.",
+        epilog="Examples:\n  claude-hub help\n  claude-hub help switch\n  claude-hub help router\n  claude-hub help handoff",
+    )
+    p_hl.add_argument("topic", nargs="?", default=None, help="Subcommand to inspect (e.g. switch, router, handoff)")
 
     # init
-    p_in = _add_sub("init", help="Auto-discover existing ~/.claude* profiles and bootstrap claude-hub")
+    p_in = _add_sub(
+        "init",
+        help="Auto-discover existing ~/.claude* profiles and bootstrap claude-hub",
+        description=(
+            "Auto-discover ~/.claude and ~/.claude-* profiles, unify 17 shared state entries into\n"
+            "~/.claude-shared/, configure persistent CLAUDE_CODE_TMPDIR, and generate wrappers."
+        ),
+        epilog="Examples:\n  claude-hub init --install-shell\n  claude-hub init --exclude old-profile --json",
+    )
     p_in.add_argument("--force", action="store_true", help="Re-discover and overwrite accounts.json")
     p_in.add_argument("--exclude", action="append", help="Profile name(s) to skip during discovery")
     p_in.add_argument("--no-clone-tmp", action="store_true", help="Do not clone existing /tmp scratchpads")
@@ -1074,7 +1972,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_st = _add_sub(
         "status",
         aliases=("accounts",),
-        help="Show all accounts, auth methods, live sessions, and quota status",
+        help="Show all accounts, auth methods, live sessions, router, and quota status",
+        description="Display every configured Claude Code account, auth source, live session count, local router status, and cached or live 5h/7d quotas.",
+        epilog="Examples:\n  claude-accounts\n  claude-accounts --probe\n  claude-accounts --json",
     )
     p_st.add_argument("--probe", action="store_true", help="Run concurrent live API & quota check")
     p_st.add_argument("--cli-probe", action="store_true", help="Probe via Claude CLI subprocess instead of direct HTTP")
@@ -1085,21 +1985,62 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_us = _add_sub(
         "usage",
         aliases=("quota",),
-        help="Show live 5h & 7d quota progress bars, reset countdowns, and recommended account",
+        help="Unified 5h & 7d quota graph, fleet capacity pool, both reset times & best account",
+        description=(
+            "Concurrently inspect 5-hour session and 7-day weekly quota utilization across every\n"
+            "configured account and render a unified terminal dashboard:\n"
+            "  • Unified Fleet Capacity pool (5h pool, 7d pool, and proportional usable headroom bar)\n"
+            "  • High-precision dual-window bar graph (0%..100%) with BOTH 5h & 7d reset countdowns\n"
+            "  • Live session markers ([fg:1], [bg:1 ⚡]), rolling trend sparklines & switch alerts\n"
+            "  • ★ Recommended account selection ranked by peak headroom & priority"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-usage                    # Unified fleet pool + 5h/7d bar graph (~0.5s)\n"
+            "  claude-usage --compact          # Compact 1-line-per-account table\n"
+            "  claude-usage --watch            # Auto-refreshing live dashboard (every 30s)\n"
+            "  claude-usage --watch 15         # Auto-refresh every 15s\n"
+            "  claude-usage --cached           # Instant output using <5m cached data\n"
+            "  claude-usage --local            # Local session/task/scratchpad stats (0 network)\n"
+            "  claude-usage --zero-cost        # Prefer Keychain /api/oauth/usage (0 tokens)"
+        ),
+    )
+    p_us.add_argument("--compact", action="store_true", help="Use compact 1-line-per-account table instead of dual-window graph")
+    p_us.add_argument(
+        "--watch",
+        nargs="?",
+        const=30,
+        default=None,
+        type=int,
+        metavar="SECONDS",
+        help="Auto-refresh dashboard every N seconds (default: 30)",
     )
     p_us.add_argument("--cached", action="store_true", help="Use cached usage data if <5m old")
     p_us.add_argument("--local", action="store_true", help="Show local shared session/task/scratchpad telemetry (zero network unless --live)")
     p_us.add_argument("--live", action="store_true", help="Combine live API quotas with --local summary")
     p_us.add_argument("--zero-cost", action="store_true", help="Prefer macOS Keychain /api/oauth/usage (0 inference tokens) when available")
     p_us.add_argument("--account", help="Check a single account")
-    p_us.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_us.add_argument("--json", action="store_true", help="Emit machine-readable JSON (includes fleet aggregates)")
     p_us.set_defaults(func=cmd_usage)
 
     # sessions
     p_se = _add_sub(
         "sessions",
         aliases=("ps",),
-        help="Show live, background, and recent sessions across all accounts",
+        help="Show live, background, and recent sessions, live routing (⚡), shells/monitors & scratchpads",
+        description=(
+            "Unified view of all live foreground (FG), background daemon (BG), and recent sessions\n"
+            "across every account. Shows ⚡ when a session is connected to the local live router,\n"
+            "active account transitions (e.g. work→backup), running child shells & monitors,\n"
+            "task counts, and persistent scratchpad file counts."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-sessions                 # Active & tracked sessions with shells/monitors\n"
+            "  claude-sessions --all           # Include recent non-running transcripts\n"
+            "  claude-sessions --cwd           # Filter to current repository directory\n"
+            "  claude-sessions --account work  # Filter to a specific account"
+        ),
     )
     p_se.add_argument("--all", action="store_true", help="Include recent non-running transcripts")
     p_se.add_argument("--cwd", nargs="?", const="", default=None, help="Filter to current directory (or path)")
@@ -1108,15 +2049,159 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_se.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_se.set_defaults(func=cmd_sessions)
 
+    # pool (unified multi-account station!)
+    p_pl = _add_sub(
+        "pool",
+        aliases=("station",),
+        help="Launch a unified Claude Code station pooling all (or selected) accounts with auto-rotation",
+        description=(
+            "Start a unified Claude Code session backed by your entire multi-account quota pool\n"
+            "(or a specific subset of 2-3 accounts via `-a/--accounts`).\n\n"
+            "How it works:\n"
+            "  • Launches with `--dangerously-skip-permissions` by default (pass `--safe-permissions` to opt out)\n"
+            "  • Picks the optimal starting account using expiry-first (`smart`) scheduling\n"
+            "  • Pre-emptively rotates to the next account in the pool BEFORE hitting 100%\n"
+            "    (default threshold: 96% on either 5h or 7d window) — 0ms downtime, zero restart!\n"
+            "  • Also catches unexpected HTTP 429/401 bursts mid-turn and retries transparently\n"
+            "  • Running monitors, background shells, subagents & scratchpad stay 100% untouched"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-pool                                   # Pool ALL configured accounts automatically\n"
+            "  claude-pool -a work,backup                    # Interchangeably pool work + backup\n"
+            "  claude-pool -a work,backup,team --threshold 95\n"
+            "                                                # Pool 3 accounts, pre-switch at 95%\n"
+            "  claude-pool --resume 3e9e32c0                 # Resume an existing session inside the pool\n"
+            "  claude-pool --safe-permissions                # Use standard permission prompts instead\n"
+            "  claude-pool --dry-run                         # Preview chosen account & pool config\n"
+            "  claude-pool -- --model opus --effort high     # Pass any Claude Code flags through"
+        ),
+    )
+    p_pl.add_argument(
+        "-a",
+        "--accounts",
+        action="append",
+        help="Comma-separated (or repeated) account names to pool interchangeably (default: all accounts)",
+    )
+    p_pl.add_argument("-r", "--resume", default=None, help="Resume an existing session ID inside the unified pool")
+    p_pl.add_argument("--threshold", type=float, default=None, help="Proactive switch threshold %% before 100%% cap (50-99, default: 96)")
+    p_pl.add_argument(
+        "--policy",
+        choices=list(VALID_ROUTING_POLICIES),
+        default=None,
+        help="Account selection policy: smart (expiry-first, default), headroom, or priority",
+    )
+    p_pl.add_argument("--bg", action="store_true", help="Launch pooled session in background daemon")
+    p_pl.add_argument("--attach", action="store_true", help="Attach terminal to background pooled session (implies --bg)")
+    p_pl.add_argument("--safe-permissions", action="store_true", help="Opt out of default --dangerously-skip-permissions")
+    p_pl.add_argument("--probe", action="store_true", help="Fetch live usage across pool accounts before picking starting account")
+    p_pl.add_argument("--dry-run", action="store_true", help="Preview pool plan without launching Claude Code")
+    p_pl.add_argument("--json", action="store_true", help="Emit machine-readable JSON plan")
+    p_pl.set_defaults(func=cmd_pool)
+
+    # switch (zero-restart live account hot-swap!)
+    p_sw = _add_sub(
+        "switch",
+        aliases=("reroute",),
+        help="Hot-swap a running session's account or failover pool in place with ZERO restart",
+        description=(
+            "Switch a running Claude Code session to another account (or update its failover pool)\n"
+            "LIVE via the local loopback auth router — with 0ms downtime and ZERO restart.\n\n"
+            "Everything inside the running Claude session stays 100% untouched:\n"
+            "  • Running background shells & monitors keep streaming uninterrupted\n"
+            "  • Scratchpad, conversation context, thinking state & subagents stay intact\n"
+            "  • The very next API request in that window bills against the new account\n\n"
+            "Note: Works automatically for every session launched via `claude-pool`, `claude`, or\n"
+            "`claude-<acct>` (marked with ⚡ in `claude-sessions`). For older/direct sessions started\n"
+            "without the router, lists running shells/monitors and suggests safe `claude-handoff`\n"
+            "options (or pass --fallback-handoff)."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-switch --to auto                      # Switch active session to best expiry-aware account\n"
+            "  claude-switch 3e9e32c0 --to backup           # Hot-swap session 3e9e32c0 to backup (0ms!)\n"
+            "  claude-switch 3e9e32c0 --pool work,backup    # Pin session's auto-rotation pool live\n"
+            "  claude-switch --all --to backup              # Move ALL live routed sessions to backup\n"
+            "  claude-switch 3e9e32c0 --to auto --dry-run   # Preview live switch without changing routes\n"
+            "  claude-switch 3e9e32c0 --to backup --fallback-handoff\n"
+            "                                               # Hot-swap if routed, else safe fork handoff"
+        ),
+    )
+    p_sw.add_argument("session", nargs="?", default="latest", help="Session UUID, 8-char ID, slot ID, or 'latest'")
+    p_sw.add_argument("--to", default=None, help="Target account name (or 'auto' for smart expiry-aware selection)")
+    p_sw.add_argument("--pool", action="append", help="Update this session's auto-rotation pool (comma-separated, e.g. work,backup)")
+    p_sw.add_argument("--threshold", type=float, default=None, help="Update this session's proactive switch threshold %% (50-99)")
+    p_sw.add_argument("--policy", choices=list(VALID_ROUTING_POLICIES), default=None, help="Update this session's scheduling policy")
+    p_sw.add_argument("--all", action="store_true", help="Live-switch ALL currently routed sessions at once")
+    p_sw.add_argument("--probe-target", action="store_true", help="When --to auto, fetch fresh live quotas before picking")
+    p_sw.add_argument(
+        "--fallback-handoff",
+        action="store_true",
+        help="If the session is not live-routed, automatically fall back to safe `claude-handoff`",
+    )
+    p_sw.add_argument("--dry-run", action="store_true", help="Preview switch plan without modifying routes")
+    p_sw.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_sw.set_defaults(func=cmd_switch)
+
+    # router (local loopback auth-routing daemon)
+    p_rt = _add_sub(
+        "router",
+        help="Manage the local loopback auth router (status, start, stop, failover, threshold, policy, logs)",
+        description=(
+            "Manage claude-hub's local 127.0.0.1 auth-routing daemon that powers `claude-pool`,\n"
+            "zero-restart `claude-switch`, proactive pre-limit switching (default 96%), and\n"
+            "automatic HTTP 429/401 quota failover.\n\n"
+            "Scheduling Policies:\n"
+            "  • smart (default) — prioritizes spending tokens whose weekly/5h window expires soonest\n"
+            "                      while respecting weekly caps and avoiding accounts at >= threshold\n"
+            "  • headroom        — picks the account with lowest peak 5h/7d utilization\n"
+            "  • priority        — follows strict user-configured `claude-hub priority` order\n\n"
+            "Security & Reliability:\n"
+            "  • Binds strictly to 127.0.0.1 with a 0600 per-host random secret\n"
+            "  • Reuses TLS context & mtime-caches registry/tokens (<1ms overhead per request)\n"
+            "  • Persists port, secret & routes across restarts so running sessions never drop"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-router                                # Show status, threshold, policy & live slots\n"
+            "  claude-router start                          # Start local router daemon in background\n"
+            "  claude-router threshold 96                   # Pre-switch before 100% cap (50-99, default 96)\n"
+            "  claude-router policy smart                   # smart (expiry-first) | headroom | priority\n"
+            "  claude-router failover on                    # Enable proactive + HTTP 429/401 failover\n"
+            "  claude-router failover off                   # Require manual `claude-switch` only\n"
+            "  claude-router restart                        # Restart daemon on same port (sessions keep working)\n"
+            "  claude-router logs --lines 50                # Show recent switch & failover log entries"
+        ),
+    )
+    p_rt.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["status", "routes", "start", "stop", "restart", "ensure", "failover", "threshold", "policy", "logs"],
+        help="Router action (default: status)",
+    )
+    p_rt.add_argument("value", nargs="?", default=None, help="Value for `failover` (on|off), `threshold` (50-99), or `policy` (smart|headroom|priority)")
+    p_rt.add_argument("--port", type=int, default=None, help="Bind port on 127.0.0.1 (default: 17842)")
+    p_rt.add_argument("--threshold", type=float, default=None, help="Proactive pre-switch threshold %% (50-99, default: 96)")
+    p_rt.add_argument("--policy", choices=list(VALID_ROUTING_POLICIES), default=None, help="Scheduling policy (smart|headroom|priority)")
+    p_rt.add_argument("--auto-failover", dest="auto_failover", action="store_true", default=None, help="Enable proactive + HTTP 429/401 failover")
+    p_rt.add_argument("--no-auto-failover", dest="auto_failover", action="store_false", help="Disable automatic failover")
+    p_rt.add_argument("--lines", type=int, default=30, help="Number of log lines to display for `logs`")
+    p_rt.add_argument("--quiet", action="store_true", help="Suppress output (used by `router ensure`)")
+    p_rt.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_rt.set_defaults(func=cmd_router)
+
     # handoff / adopt
     def _add_handoff_flags(sp: argparse.ArgumentParser, *, default_bg: bool, default_attach: bool) -> None:
         sp.add_argument("session", nargs="?", default="latest", help="Session UUID, 8-char ID, or 'latest'")
-        sp.add_argument("--to", required=True, help="Target account name (or 'auto')")
+        sp.add_argument("--to", required=True, help="Target account name (or 'auto' for smart expiry-aware selection)")
         sp.add_argument("--bg", action="store_true", default=default_bg, help="Launch resumed session in target background daemon")
         sp.add_argument("--attach", action="store_true", default=default_attach, help="Attach terminal to target background session (implies --bg)")
-        sp.add_argument("--stop-source", action="store_true", help="Force-stop source background worker before resuming")
-        sp.add_argument("--keep-source", action="store_true", help="Never stop source background worker")
-        sp.add_argument("--fork", action="store_true", help="Fork session ID while keeping shared task list ID pinned")
+        sp.add_argument("--stop-source", action="store_true", help="Stop source BG/FG session first (saves active shell/monitor commands to scratchpad)")
+        sp.add_argument("--keep-source", action="store_true", help="Never stop source worker")
+        sp.add_argument("--fork", action="store_true", help="Fork session ID while keeping shared task list & scratchpad")
+        sp.add_argument("--restart", action="store_true", help="Force process relaunch even if the session is live-routed")
+        sp.add_argument("--safe-permissions", action="store_true", help="Opt out of default --dangerously-skip-permissions")
         sp.add_argument("--no-flags", action="store_true", help="Do not carry over model/effort/permission respawn flags")
         sp.add_argument("--probe-target", action="store_true", help="When --to auto, check candidate accounts live")
         sp.add_argument("--dry-run", action="store_true", help="Preview handoff plan without modifying state or launching")
@@ -1124,8 +2209,26 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
 
     p_ho = _add_sub(
         "handoff",
-        aliases=("switch",),
-        help="Seamlessly resume a session (tasks, plans & scratchpad) on another account",
+        help="Switch a live-routed session in place, or resume/fork a stopped/direct session on another account",
+        description=(
+            "Smart cross-account handoff:\n"
+            "  • If the session is live-routed (⚡) and no restart flags are given, performs a 0ms\n"
+            "    in-place live switch (identical to `claude-switch` — monitors & shells stay running).\n"
+            "  • For stopped or non-routed (--direct / pre-router) sessions, resumes on the target\n"
+            "    account with original CWD, shared transcript, pinned CLAUDE_CODE_TASK_LIST_ID,\n"
+            "    persistent scratchpad, and respawn flags.\n"
+            "  • Automatically protects live FG/BG sessions with running shells or monitors by\n"
+            "    forking unless `--stop-source` is passed (which saves a continuity note of every\n"
+            "    running shell/monitor command into the shared scratchpad before stopping)."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-handoff 3e9e32c0 --to backup                   # Live-switch if ⚡, else safe fork/resume\n"
+            "  claude-handoff --to auto                              # Auto-pick active session & best account\n"
+            "  claude-handoff 3e9e32c0 --to backup --fork            # Keep old window + monitors alive; fork\n"
+            "  claude-handoff 3e9e32c0 --to backup --stop-source     # Save continuity note, stop old & resume\n"
+            "  claude-handoff 3e9e32c0 --to backup --dry-run         # Preview exact plan without acting"
+        ),
     )
     _add_handoff_flags(p_ho, default_bg=False, default_attach=False)
     p_ho.set_defaults(func=cmd_handoff)
@@ -1134,6 +2237,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "adopt",
         aliases=("bg-adopt",),
         help="Hand off a session directly into target account's background daemon and attach",
+        description="Resume a session inside the target account's background daemon (`--bg --resume`) and attach your terminal immediately.",
+        epilog=(
+            "Examples:\n"
+            "  claude-adopt 3e9e32c0 --to work\n"
+            "  claude-adopt --to auto --stop-source"
+        ),
     )
     _add_handoff_flags(p_ad, default_bg=True, default_attach=True)
     p_ad.set_defaults(func=cmd_handoff)
@@ -1143,10 +2252,21 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "stop",
         aliases=("kill",),
         help="Gracefully stop live background or foreground session(s) by ID (preserves transcript, tasks & scratchpad)",
+        description=(
+            "Gracefully stop one or more live BG or FG Claude Code sessions by ID across any account.\n"
+            "Preserves conversation transcripts, tasks, plans & scratchpad, and refuses to kill\n"
+            "sessions with active background shells or monitors unless `--force` is passed."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-stop 3e9e32c0                  # Graceful stop (blocks if shells/monitors running)\n"
+            "  claude-stop 3e9e32c0 --force --rm     # Force-stop & remove from `claude agents`\n"
+            "  claude-stop 3e9e32c0 --dry-run        # Preview targets & running child commands"
+        ),
     )
     p_sp.add_argument("sessions", nargs="+", help="One or more session UUIDs or 8-char short IDs")
     p_sp.add_argument("--account", help="Only stop the session on this specific account")
-    p_sp.add_argument("-f", "--force", action="store_true", help="Stop even if background shell commands are still in flight")
+    p_sp.add_argument("-f", "--force", action="store_true", help="Stop even if background shells/monitors are still running")
     p_sp.add_argument("-k", "--kill", action="store_true", help="Escalate to SIGKILL if process does not exit gracefully")
     p_sp.add_argument("--rm", action="store_true", help="Also remove stopped background entry from `claude agents` (keeps conversation)")
     p_sp.add_argument("--dry-run", action="store_true", help="Preview stop plan without sending signals")
@@ -1189,7 +2309,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_tk.set_defaults(func=cmd_token)
 
     # doctor
-    p_dr = _add_sub("doctor", help="Audit symlinks, persistent tmpdir, secret hygiene, and MCP parity")
+    p_dr = _add_sub(
+        "doctor",
+        help="Audit symlinks, persistent tmpdir, local router perms, secret hygiene, and MCP parity",
+        epilog="Examples:\n  claude-hub doctor\n  claude-hub doctor --fix --probe",
+    )
     p_dr.add_argument("--probe", action="store_true", help="Run concurrent live API & quota probes")
     p_dr.add_argument("--fix", action="store_true", help="Auto-remediate symlinks, wrappers, and permissions first")
     p_dr.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -1217,7 +2341,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "help":
         return cmd_help(args, parser, subparsers)
 
-    if args.cmd in ("handoff", "switch", "adopt", "bg-adopt"):
+    if args.cmd in ("pool", "station", "handoff", "switch", "reroute", "adopt", "bg-adopt"):
         args.extra = unknown + passthrough
     elif unknown or passthrough:
         parser.error(f"unrecognized arguments: {' '.join(unknown + passthrough)}")

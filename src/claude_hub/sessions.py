@@ -1,4 +1,4 @@
-"""Cross-account session, task, plan, and scratchpad discovery."""
+"""Cross-account session, task, plan, live child shell/monitor, router, and scratchpad discovery."""
 
 from __future__ import annotations
 
@@ -12,11 +12,41 @@ from typing import Any
 from claude_hub.paths import (
     decode_sanitized_cwd,
     legacy_tmp_root,
+    resolve_home,
     sanitize_cwd,
     scratchpad_hash,
 )
+from claude_hub.router import query_router_routes
 
 UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+
+# Substrings identifying MCP servers & internal helper processes (excluded from user shell/monitor counts)
+_IGNORED_CHILD_MARKERS: tuple[str, ...] = (
+    "-mcp",
+    "_mcp",
+    "mcp-server",
+    " mcp",
+    "/mcp",
+    "context7",
+    "repowise",
+    "mlflow-mcp",
+    "kgx mcp",
+    "arxiv-mcp",
+    "playwright-mcp",
+    "caffeinate",
+    "osascript",
+)
+
+_MONITOR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\blogs\s+-f\b"),
+    re.compile(r"\btail\s+.*-[a-zA-Z]*[fF]\b"),
+    re.compile(r"\bwhile\s+true\b"),
+    re.compile(r"\bwatch\b"),
+    re.compile(r"--follow\b"),
+    re.compile(r"\bsleep\s+\d+.*\bdone\b"),
+)
+
+_EVAL_PAYLOAD_RE = re.compile(r"\beval\s+'(.*)'\s*(?:<\s*/dev/null|&&\s*pwd\b|$)", re.S)
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -41,6 +71,113 @@ def pid_alive(pid: int | None) -> bool:
     except Exception:
         pass
     return True
+
+
+def _extract_claude_shell_command(raw_cmd: str) -> str:
+    """Unwrap Claude Code's zsh/bash snapshot boilerplate to recover the user's real command."""
+    cmd = raw_cmd.strip()
+    m = _EVAL_PAYLOAD_RE.search(cmd)
+    if m:
+        inner = m.group(1)
+        # Unescape POSIX single-quote sequence: '"'"' -> '
+        inner = inner.replace("'\"'\"'", "'")
+        # macOS `ps` encodes literal newlines inside argv as `\012`
+        inner = inner.replace("\\012", "\n")
+        cmd = inner.strip()
+    return cmd
+
+
+def _summarize_command(cmd: str, max_len: int = 110) -> str:
+    lines = [ln.strip() for ln in cmd.splitlines() if ln.strip()]
+    # Skip leading `cd /path` when followed by the actual working command
+    if len(lines) > 1 and lines[0].startswith("cd "):
+        lines = lines[1:]
+    flat = " ; ".join(lines)
+    flat = re.sub(r"\s+", " ", flat).strip()
+    if len(flat) <= max_len:
+        return flat
+    return flat[: max_len - 1].rstrip() + "…"
+
+
+def _classify_child_kind(cmd: str) -> str:
+    for pat in _MONITOR_PATTERNS:
+        if pat.search(cmd):
+            return "monitor"
+    return "shell"
+
+
+def _is_ignored_child(raw_cmd: str) -> bool:
+    low = raw_cmd.lower()
+    if (
+        any(marker in low for marker in _IGNORED_CHILD_MARKERS)
+        and "shell-snapshots/" not in low
+        and not low.startswith(("/bin/zsh -c", "/bin/bash -c", "/bin/sh -c"))
+    ):
+        return True
+    # Skip bare `npm exec` / `uv tool uvx` MCP launchers
+    return low.startswith(("npm exec ", "/opt/homebrew/bin/uv tool uvx ", "uv tool uvx ", "npx "))
+
+
+def detect_session_children(parent_pids: set[int]) -> dict[int, list[dict[str, Any]]]:
+    """Inspect active user background shells and monitors spawned by live Claude Code PIDs.
+
+    Executes a single lightweight ``ps`` call across all PIDs.
+    """
+    if not parent_pids:
+        return {}
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid=,pgid=,stat=,command="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except Exception:
+        return {}
+
+    result: dict[int, list[dict[str, Any]]] = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        if ppid not in parent_pids:
+            continue
+        stat_s = parts[3]
+        if stat_s.startswith("Z"):
+            continue
+        raw_cmd = parts[4]
+        if _is_ignored_child(raw_cmd):
+            continue
+        # Only treat actual shell/script/worker children as live session commands
+        cleaned = _extract_claude_shell_command(raw_cmd)
+        if not cleaned:
+            continue
+        kind = _classify_child_kind(cleaned)
+        result.setdefault(ppid, []).append(
+            {
+                "pid": pid,
+                "pgid": pgid,
+                "kind": kind,
+                "command": cleaned,
+                "summary": _summarize_command(cleaned),
+            }
+        )
+    return result
+
+
+def format_live_children_badge(shells: int, monitors: int) -> str:
+    parts: list[str] = []
+    if shells:
+        parts.append(f"{shells} shell" + ("s" if shells != 1 else ""))
+    if monitors:
+        parts.append(f"{monitors} monitor" + ("s" if monitors != 1 else ""))
+    return " · ".join(parts)
 
 
 def task_summary(shared: pathlib.Path, session_id: str) -> dict[str, int] | None:
@@ -159,8 +296,14 @@ def _infer_cwd_from_job_dir(job_dir: pathlib.Path, state: dict[str, Any]) -> str
     return ""
 
 
-def collect_sessions(reg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Aggregate live foreground, live background, and job-tracked sessions across all accounts."""
+def collect_sessions(
+    reg: dict[str, Any],
+    *,
+    home: pathlib.Path | None = None,
+    include_children: bool = True,
+) -> list[dict[str, Any]]:
+    """Aggregate live foreground, live background, router-linked, and job-tracked sessions across all accounts."""
+    h = home or resolve_home()
     shared = pathlib.Path(reg["shared_dir"])
     tmpdir = pathlib.Path(reg["tmpdir"])
     records: dict[str, dict[str, Any]] = {}
@@ -179,6 +322,17 @@ def collect_sessions(reg: dict[str, Any]) -> list[dict[str, Any]]:
                 "detail": "",
                 "in_flight": 0,
                 "in_flight_shells": [],
+                "live_children": [],
+                "live_shells": 0,
+                "live_monitors": 0,
+                "routed": False,
+                "route_slot": None,
+                "initial_account": None,
+                "routed_account": None,
+                "route_requests": 0,
+                "route_swaps": [],
+                "pooled": False,
+                "pool_accounts": None,
                 "respawn_flags": [],
                 "updated_at": 0.0,
                 "bg_live": False,
@@ -307,7 +461,84 @@ def collect_sessions(reg: dict[str, Any]) -> list[dict[str, Any]]:
                 if not rec["cwd"]:
                     rec["cwd"] = _infer_cwd_from_job_dir(sub, st)
 
-    # Enrich missing cwds from shared projects, plus task & scratchpad counts
+    # 4. Inspect active child shells/monitors on all live Claude PIDs in one `ps` call
+    if include_children:
+        live_pids: set[int] = set()
+        for rec in records.values():
+            if not (rec["bg_live"] or rec["fg_live"]):
+                continue
+            for p in rec["bg_pids"].values():
+                if isinstance(p, int) and p != os.getpid():
+                    live_pids.add(p)
+            for plist in rec["fg_pids"].values():
+                for p in plist:
+                    if isinstance(p, int) and p != os.getpid():
+                        live_pids.add(p)
+        children_by_pid = detect_session_children(live_pids)
+        for rec in records.values():
+            if not (rec["bg_live"] or rec["fg_live"]):
+                continue
+            sess_pids: list[int] = list(rec["bg_pids"].values())
+            for plist in rec["fg_pids"].values():
+                sess_pids.extend(plist)
+            found_children: list[dict[str, Any]] = []
+            seen_cpids: set[int] = set()
+            for p in sess_pids:
+                for ch in children_by_pid.get(p, []):
+                    if ch["pid"] not in seen_cpids:
+                        seen_cpids.add(ch["pid"])
+                        found_children.append(ch)
+            if found_children:
+                rec["live_children"] = found_children
+                rec["live_shells"] = sum(1 for c in found_children if c["kind"] == "shell")
+                rec["live_monitors"] = sum(1 for c in found_children if c["kind"] == "monitor")
+                rec["in_flight"] = max(int(rec["in_flight"] or 0), len(found_children))
+                if not rec["in_flight_shells"]:
+                    rec["in_flight_shells"] = [c["summary"] for c in found_children]
+
+    # 5. Merge live local auth-router slot & session routing state (non-failing)
+    router_snap = query_router_routes(h)
+    if router_snap:
+        s_routes = router_snap.get("session_routes") or {}
+        slots = router_snap.get("slots") or {}
+        alive_slots = [sl for sl in slots.values() if isinstance(sl, dict) and sl.get("alive")]
+
+        # Index alive slots by session_id and by PID
+        slot_by_sid: dict[str, dict[str, Any]] = {}
+        slot_by_pid: dict[int, dict[str, Any]] = {}
+        for sl in alive_slots:
+            if sl.get("pid"):
+                slot_by_pid[int(sl["pid"])] = sl
+            for sl_sid in sl.get("session_ids") or []:
+                slot_by_sid[sl_sid] = sl
+            if sl.get("session_id"):
+                slot_by_sid[sl["session_id"]] = sl
+
+        for sid, rec in records.items():
+            matched_slot = slot_by_sid.get(sid)
+            if not matched_slot and (rec["bg_live"] or rec["fg_live"]):
+                cand_pids: list[int] = list(rec["bg_pids"].values())
+                for plist in rec["fg_pids"].values():
+                    cand_pids.extend(plist)
+                for p in cand_pids:
+                    if p in slot_by_pid:
+                        matched_slot = slot_by_pid[p]
+                        break
+            if matched_slot:
+                rec["routed"] = True
+                rec["route_slot"] = matched_slot.get("slot")
+                rec["initial_account"] = matched_slot.get("initial_account") or rec["account"]
+                rec["routed_account"] = s_routes.get(sid) or matched_slot.get("active_account") or rec["initial_account"]
+                rec["route_requests"] = int(matched_slot.get("requests") or 0)
+                rec["route_swaps"] = list(matched_slot.get("swaps") or [])
+                rec["pooled"] = bool(matched_slot.get("pooled"))
+                rec["pool_accounts"] = matched_slot.get("pool_accounts")
+            elif sid in s_routes and (rec["bg_live"] or rec["fg_live"]):
+                rec["routed"] = True
+                rec["initial_account"] = rec["account"]
+                rec["routed_account"] = s_routes[sid]
+
+    # 6. Enrich missing cwds from shared projects, plus task & scratchpad counts
     proj_root = shared / "projects"
     for sid, rec in records.items():
         if not rec["cwd"] and len(sid) >= 8 and proj_root.is_dir():
@@ -369,6 +600,17 @@ def find_recent_transcripts(
                 "detail": "",
                 "in_flight": 0,
                 "in_flight_shells": [],
+                "live_children": [],
+                "live_shells": 0,
+                "live_monitors": 0,
+                "routed": False,
+                "route_slot": None,
+                "initial_account": None,
+                "routed_account": None,
+                "route_requests": 0,
+                "route_swaps": [],
+                "pooled": False,
+                "pool_accounts": None,
                 "respawn_flags": [],
                 "updated_at": mtime,
                 "bg_live": False,
@@ -376,6 +618,8 @@ def find_recent_transcripts(
                 "bg_account": None,
                 "bg_accounts": set(),
                 "fg_accounts": set(),
+                "bg_pids": {},
+                "fg_pids": {},
                 "tasks": task_summary(shared, sid),
                 "scratch_shared": s_cnt,
                 "scratch_legacy": l_cnt,
