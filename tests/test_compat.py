@@ -35,6 +35,7 @@ from claude_hub.paths import (
     looks_absolute,
     short_path,
 )
+from tests.conftest import BASE_PYTHON
 
 
 def test_pid_alive_handles_garbage_and_self():
@@ -50,7 +51,7 @@ def test_terminate_process_refuses_dangerous_pids():
 
 
 def test_process_table_sees_children_and_terminate_works():
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    child = subprocess.Popen([BASE_PYTHON, "-c", "import time; time.sleep(60)"])
     try:
         table = {p.pid: p for p in process_table(use_cache=False)}
         assert child.pid in table

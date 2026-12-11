@@ -6,11 +6,11 @@ import json
 import os
 import pathlib
 import subprocess
-import sys
 import time
 
 from claude_hub.cli import main
 from claude_hub.stop import build_stop_plan, execute_stop
+from tests.conftest import BASE_PYTHON
 
 
 def _seed_bg(home: pathlib.Path, account: str, sid: str, pid: int, cwd: pathlib.Path, *, in_flight: int = 0):
@@ -79,11 +79,8 @@ def test_stop_executes_bg_stop_and_rm_via_profile_wrapper(isolated_env, tmp_path
     ws = tmp_path / "ws2"
     ws.mkdir()
 
-    # Spawn a short-lived dummy subprocess to act as a real stoppable worker PID. On Windows a venv's
-    # python.exe is a redirector that runs the base interpreter as a *child* process, which would
-    # (correctly) count as an in-flight command; use the base interpreter so the worker has no children.
-    py = getattr(sys, "_base_executable", None) or sys.executable
-    child = subprocess.Popen([py, "-c", "import time; time.sleep(30)"])
+    # Spawn a short-lived dummy subprocess to act as a real stoppable worker PID (see BASE_PYTHON)
+    child = subprocess.Popen([BASE_PYTHON, "-c", "import time; time.sleep(30)"])
     try:
         # Replace fake claude binary behavior for `stop` so it actually terminates `child`
         log_file = tmp_path / "stop_calls.log"
@@ -130,7 +127,7 @@ def test_stop_gracefully_terminates_verified_foreground_process(isolated_env, tm
     # Spawn a dummy foreground process whose argv includes `claude` so _verify_pid_is_claude passes
     dummy_script = tmp_path / "mock-claude-fg.py"
     dummy_script.write_text("import time; time.sleep(30)\n", encoding="utf-8")
-    child = subprocess.Popen([sys.executable, str(dummy_script)])
+    child = subprocess.Popen([BASE_PYTHON, str(dummy_script)])
     try:
         sf = home / f".claude/sessions/{child.pid}.json"
         sf.parent.mkdir(parents=True, exist_ok=True)

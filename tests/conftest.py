@@ -22,6 +22,11 @@ from claude_hub.sync import sync_all
 
 POSIX_ONLY = pytest.mark.skipif(IS_WINDOWS, reason="POSIX-only behavior")
 
+# Interpreter for spawning stand-in worker processes. On Windows a venv's python.exe is a redirector
+# that runs the base interpreter as a *child* process; that child would be seen as a live in-flight
+# command of the fake worker, so tests that inspect a process's children must use the base interpreter.
+BASE_PYTHON = getattr(sys, "_base_executable", None) or sys.executable
+
 
 def _shebang() -> str:
     exe = sys.executable
