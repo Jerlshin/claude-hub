@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+import gzip
 import hmac
 import http.client
 import http.server
@@ -45,10 +45,19 @@ import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from typing import Any
 
 from claude_hub import __version__
 from claude_hub.auth import token_fingerprint
+from claude_hub.compat import (
+    IS_WINDOWS,
+    detached_popen_kwargs,
+    file_lock,
+    pid_alive,
+    secure_chmod,
+    terminate_process,
+)
 from claude_hub.config import account_map, load_registry, registry_path
 from claude_hub.paths import atomic_write_text, ensure_private_real_dir, resolve_home, shared_dir
 from claude_hub.usage import (
@@ -61,16 +70,17 @@ from claude_hub.usage import (
     _read_macos_keychain_token,
     account_needs_proactive_switch,
     get_cached_usage,
-    load_usage_cache,
     record_usage_history,
-    save_usage_cache,
     select_best_account,
+    update_usage_cache,
 )
 
 DEFAULT_ROUTER_PORT = 17842
 PORT_SCAN_RANGE = 100
 MAX_LOG_BYTES = 1_048_576  # 1 MB log rotation cap
+MAX_CONTROL_BODY_BYTES = 1_048_576  # control-plane JSON payload cap
 PID_SLOT_RE = re.compile(r"^p(\d+)(?:-|$)")
+ALIVE_CACHE_TTL = 5.0
 
 HOP_BY_HOP_REQ_HEADERS = frozenset(
     {
@@ -82,6 +92,7 @@ HOP_BY_HOP_REQ_HEADERS = frozenset(
         "te",
         "trailers",
         "upgrade",
+        "expect",
     }
 )
 HOP_BY_HOP_RESP_HEADERS = frozenset(
@@ -129,27 +140,79 @@ def router_lock_path(home: pathlib.Path | None = None) -> pathlib.Path:
     return router_dir(home) / "router.lock"
 
 
-def _pid_alive_fast(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return False
+def _pid_alive_fast(pid: Any) -> bool:
+    """Backward-compatible alias for :func:`claude_hub.compat.pid_alive`."""
+    return pid_alive(pid)
+
+
+class BadRequest(ValueError):
+    """Raised for malformed client requests (mapped to HTTP 400)."""
+
+
+def _secret_matches(candidate: str, secret: str) -> bool:
+    """Constant-time secret comparison that never raises on non-ASCII input."""
+    return hmac.compare_digest(candidate.encode("utf-8", "surrogateescape"), secret.encode("utf-8"))
+
+
+def _opt_threshold(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise BadRequest("switch_threshold must be a number between 50 and 99")
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        return clamp_threshold(float(raw))
+    except (TypeError, ValueError) as exc:
+        raise BadRequest("switch_threshold must be a number between 50 and 99") from exc
+
+
+def _opt_policy(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    pol = str(raw).strip().lower()
+    if pol not in VALID_ROUTING_POLICIES:
+        raise BadRequest(f"Invalid policy '{pol}'. Choose: {', '.join(VALID_ROUTING_POLICIES)}")
+    return pol
+
+
+def _opt_pid(raw: Any) -> int | None:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
     try:
-        st = subprocess.check_output(
-            ["ps", "-p", str(pid), "-o", "state="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        ).strip()
-        if not st or st.startswith("Z"):
-            return False
-    except Exception:
-        pass
-    return True
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise BadRequest("pid must be an integer") from exc
+    return val if val > 0 else None
+
+
+def _opt_account_list(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise BadRequest("pool_accounts must be a list of account names")
+    out: list[str] = []
+    for item in raw:
+        for part in str(item).split(","):
+            name = part.strip().lower()
+            if name and name not in out:
+                out.append(name)
+    return out
+
+
+def _decode_for_inspection(raw: bytes, headers: dict[str, str]) -> str:
+    """Decode a (possibly gzip/deflate-compressed) error body for keyword inspection only."""
+    enc = ""
+    for k, v in headers.items():
+        if k.lower() == "content-encoding":
+            enc = v.lower()
+    data = raw
+    with contextlib.suppress(Exception):
+        if "gzip" in enc:
+            data = gzip.decompress(raw)
+        elif "deflate" in enc:
+            data = zlib.decompress(raw)
+    return data.decode("utf-8", errors="replace")
 
 
 def ensure_router_secret(home: pathlib.Path | None = None) -> str:
@@ -160,7 +223,7 @@ def ensure_router_secret(home: pathlib.Path | None = None) -> str:
     if sp.is_file():
         sec = sp.read_text(encoding="utf-8", errors="ignore").strip()
         if len(sec) >= 16 and re.fullmatch(r"[0-9a-fA-F]+", sec):
-            os.chmod(sp, 0o600)
+            secure_chmod(sp, 0o600)
             return sec
     sec = secrets.token_hex(16)
     atomic_write_text(sp, sec + "\n", mode=0o600)
@@ -195,7 +258,18 @@ def load_router_config(home: pathlib.Path | None = None) -> dict[str, Any]:
         cfg["upstream"] = env_up
     if cfg.get("policy") not in VALID_ROUTING_POLICIES:
         cfg["policy"] = DEFAULT_ROUTING_POLICY
-    cfg["switch_threshold"] = clamp_threshold(float(cfg.get("switch_threshold", DEFAULT_SWITCH_THRESHOLD)))
+    try:
+        cfg["switch_threshold"] = clamp_threshold(float(cfg.get("switch_threshold", DEFAULT_SWITCH_THRESHOLD)))
+    except (TypeError, ValueError):
+        cfg["switch_threshold"] = DEFAULT_SWITCH_THRESHOLD
+    try:
+        port_v = int(cfg.get("port", DEFAULT_ROUTER_PORT))
+        cfg["port"] = port_v if 0 <= port_v <= 65535 else DEFAULT_ROUTER_PORT
+    except (TypeError, ValueError):
+        cfg["port"] = DEFAULT_ROUTER_PORT
+    if not isinstance(cfg.get("upstream"), str) or not cfg["upstream"].startswith(("http://", "https://")):
+        cfg["upstream"] = DEFAULT_API_BASE
+    cfg["auto_failover"] = bool(cfg.get("auto_failover", True))
     return cfg
 
 
@@ -204,9 +278,24 @@ def save_router_config(cfg: dict[str, Any], home: pathlib.Path | None = None) ->
     atomic_write_text(router_config_path(home), json.dumps(cfg, indent=2) + "\n", mode=0o600)
 
 
+def _harden_listen_socket(sock: socket.socket) -> None:
+    """Apply safe address-reuse semantics: SO_REUSEADDR on POSIX, SO_EXCLUSIVEADDRUSE on Windows.
+
+    On Windows SO_REUSEADDR lets a second process bind the *same* port (silently splitting or
+    hijacking traffic), so it must never be used there.
+    """
+    if IS_WINDOWS:
+        excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if excl is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, excl, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
 def _port_is_available(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _harden_listen_socket(s)
         try:
             s.bind(("127.0.0.1", port))
             return True
@@ -256,19 +345,31 @@ def _is_inference_path(path_with_query: str) -> bool:
     return any(path_only == p or path_only.startswith(p + "/") for p in INFERENCE_PATHS)
 
 
-def _read_request_body(rfile: Any, headers: Any) -> bytes:
-    """Read HTTP request body supporting both Content-Length and chunked transfer encoding."""
+def _read_request_body(rfile: Any, headers: Any, *, max_bytes: int | None = None) -> bytes:
+    """Read HTTP request body supporting both Content-Length and chunked transfer encoding.
+
+    Raises :class:`BadRequest` on malformed framing or when ``max_bytes`` is exceeded.
+    """
     te = (headers.get("Transfer-Encoding") or "").lower()
     if "chunked" in te:
         chunks: list[bytes] = []
+        total = 0
         while True:
-            size_line = rfile.readline()
+            size_line = rfile.readline(65537)
             if not size_line:
                 break
             size_str = size_line.split(b";", 1)[0].strip()
             if not size_str:
                 continue
-            chunk_len = int(size_str, 16)
+            try:
+                chunk_len = int(size_str, 16)
+            except ValueError as exc:
+                raise BadRequest("malformed chunked request body") from exc
+            if chunk_len < 0:
+                raise BadRequest("malformed chunked request body")
+            total += chunk_len
+            if max_bytes is not None and total > max_bytes:
+                raise BadRequest("request body too large")
             if chunk_len == 0:
                 while True:
                     trailer = rfile.readline()
@@ -284,8 +385,12 @@ def _read_request_body(rfile: Any, headers: Any) -> bytes:
         return b""
     try:
         cl = int(cl_raw)
-    except ValueError:
-        return b""
+    except ValueError as exc:
+        raise BadRequest("invalid Content-Length") from exc
+    if cl < 0:
+        raise BadRequest("invalid Content-Length")
+    if max_bytes is not None and cl > max_bytes:
+        raise BadRequest("request body too large")
     return rfile.read(cl) if cl > 0 else b""
 
 
@@ -319,6 +424,7 @@ class RouterState:
         self.session_routes: dict[str, str] = {}
         self.slots: dict[str, dict[str, Any]] = {}
         self.ssl_context = ssl.create_default_context()
+        self._alive_cache: dict[int, tuple[float, bool]] = {}
 
         # Lightweight mtime-validated caches to avoid disk churn on every request
         self._reg_cache: tuple[tuple[int, int] | None, dict[str, Any] | None] = (None, None)
@@ -364,6 +470,20 @@ class RouterState:
                 pass
         return _read_macos_keychain_token(acc)
 
+    def pid_alive_cached(self, pid: Any) -> bool:
+        """PID liveness with a short TTL cache so health/route snapshots stay fast with many slots."""
+        try:
+            key = int(pid)
+        except (TypeError, ValueError):
+            return False
+        now = time.monotonic()
+        hit = self._alive_cache.get(key)
+        if hit is not None and now - hit[0] < ALIVE_CACHE_TTL:
+            return hit[1]
+        alive = pid_alive(key)
+        self._alive_cache[key] = (now, alive)
+        return alive
+
     def _log(self, event: str, **fields: Any) -> None:
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         parts = [f"{ts} [{event}]"]
@@ -378,10 +498,10 @@ class RouterState:
                 rot = lp.with_suffix(".log.1")
                 with contextlib.suppress(OSError):
                     os.replace(lp, rot)
-                    os.chmod(rot, 0o600)
+                    secure_chmod(rot, 0o600)
             with lp.open("a", encoding="utf-8") as fh:
                 fh.write(line)
-            os.chmod(lp, 0o600)
+            secure_chmod(lp, 0o600)
         except OSError:
             pass
 
@@ -586,7 +706,7 @@ class RouterState:
                         self.session_routes[sid_k] = to_account
                 for sl_id, entry in self.slots.items():
                     pid = entry.get("pid")
-                    if pid and not _pid_alive_fast(pid):
+                    if pid and not self.pid_alive_cached(pid):
                         continue
                     prev = str(entry.get("active_account") or entry.get("initial_account") or "")
                     if norm_pool is not None:
@@ -761,10 +881,8 @@ class RouterState:
             parsed = _parse_unified_headers(account, status_code, headers, body_text, token_fp=fp)
             with self.usage_lock:
                 self._usage_mem[account] = parsed
-                cache = load_usage_cache(self.home)
-                cache[account] = parsed.to_dict()
-                save_usage_cache(cache, self.home)
-                record_usage_history([parsed], home=self.home)
+            update_usage_cache({account: parsed.to_dict()}, home=self.home)
+            record_usage_history([parsed], home=self.home)
             return parsed
         except Exception:
             return None
@@ -828,7 +946,7 @@ class RouterState:
             stale: list[str] = []
             for sl_id, entry in self.slots.items():
                 pid = entry.get("pid")
-                alive = _pid_alive_fast(pid) if pid else ((now - float(entry.get("last_seen") or 0)) < 3600)
+                alive = self.pid_alive_cached(pid) if pid else ((now - float(entry.get("last_seen") or 0)) < 3600)
                 if not alive and (now - float(entry.get("last_seen") or 0)) > 600:
                     stale.append(sl_id)
                     continue
@@ -857,7 +975,8 @@ class RouterState:
 
 
 class AuthRouterServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+    # Address reuse is applied manually in server_bind (SO_EXCLUSIVEADDRUSE on Windows).
+    allow_reuse_address = False
     daemon_threads = True
     request_queue_size = 128
 
@@ -867,6 +986,7 @@ class AuthRouterServer(http.server.ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         """Bind loopback socket directly without blocking on reverse DNS (socket.getfqdn)."""
+        _harden_listen_socket(self.socket)
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = str(host)
@@ -893,7 +1013,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
 
     def _check_control_auth(self) -> bool:
         hdr = (self.headers.get("X-Claude-Hub-Secret") or "").strip()
-        if not hdr or not hmac.compare_digest(hdr, self.server.state.secret):
+        if not hdr or not _secret_matches(hdr, self.server.state.secret):
             self._send_json(403, {"error": "forbidden"})
             return False
         return True
@@ -901,6 +1021,13 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
     def _handle_control(self) -> None:
         if not self._check_control_auth():
             return
+        try:
+            self._handle_control_authed()
+        except BadRequest as exc:
+            with contextlib.suppress(OSError):
+                self._send_json(400, {"error": str(exc)})
+
+    def _handle_control_authed(self) -> None:
         st = self.server.state
         path = self.path.partition("?")[0]
 
@@ -931,11 +1058,14 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, st.snapshot_routes())
             return
 
-        body_bytes = _read_request_body(self.rfile, self.headers)
+        body_bytes = _read_request_body(self.rfile, self.headers, max_bytes=MAX_CONTROL_BODY_BYTES)
         try:
             body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
         except Exception:
             self._send_json(400, {"error": "invalid json"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "JSON object expected"})
             return
 
         if self.command == "POST" and path == "/_hub/register":
@@ -947,12 +1077,12 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             entry = st.register_slot(
                 slot_id,
                 init_acct,
-                pid=body.get("pid"),
+                pid=_opt_pid(body.get("pid")),
                 cwd=str(body.get("cwd") or ""),
                 session_id=str(body.get("session_id") or ""),
-                pool_accounts=body.get("pool_accounts"),
-                switch_threshold=body.get("switch_threshold"),
-                policy=body.get("policy"),
+                pool_accounts=_opt_account_list(body.get("pool_accounts")),
+                switch_threshold=_opt_threshold(body.get("switch_threshold")),
+                policy=_opt_policy(body.get("policy")),
                 pooled=bool(body.get("pooled")),
             )
             self._send_json(200, {"ok": True, "slot": entry})
@@ -961,8 +1091,10 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         if self.command == "POST" and path == "/_hub/switch":
             to_acct_raw = body.get("to_account")
             to_acct = str(to_acct_raw).strip().lower() if to_acct_raw else None
-            pool_raw = body.get("pool_accounts")
-            if not to_acct and pool_raw is None and "switch_threshold" not in body and "policy" not in body:
+            pool_raw = _opt_account_list(body.get("pool_accounts"))
+            sw_threshold = _opt_threshold(body.get("switch_threshold"))
+            sw_policy = _opt_policy(body.get("policy"))
+            if not to_acct and pool_raw is None and sw_threshold is None and sw_policy is None:
                 self._send_json(400, {"error": "to_account or pool/threshold/policy update required"})
                 return
             try:
@@ -981,21 +1113,23 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                         {"error": f"Account '{to_acct}' has no oauth_token or active Keychain token"},
                     )
                     return
-            if isinstance(pool_raw, list):
+            if pool_raw is not None:
                 bad = [a for a in pool_raw if a not in amap]
                 if bad:
                     self._send_json(400, {"error": f"Unknown pool account(s): {', '.join(bad)}"})
                     return
 
+            sess_raw = body.get("session_id")
+            slot_raw = body.get("slot")
             switched = st.record_switch(
                 to_account=to_acct,
-                session_id=body.get("session_id"),
-                slot_id=body.get("slot"),
+                session_id=str(sess_raw) if sess_raw else None,
+                slot_id=str(slot_raw) if slot_raw else None,
                 switch_all=bool(body.get("all")),
-                pool_accounts=pool_raw if isinstance(pool_raw, list) else None,
-                switch_threshold=body.get("switch_threshold"),
-                policy=body.get("policy"),
-                reason=str(body.get("reason") or "manual"),
+                pool_accounts=pool_raw,
+                switch_threshold=sw_threshold,
+                policy=sw_policy,
+                reason=str(body.get("reason") or "manual")[:80],
             )
             self._send_json(200, {"ok": True, "to_account": to_acct, "switched": switched})
             return
@@ -1005,15 +1139,13 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             if "auto_failover" in body:
                 st.auto_failover = bool(body["auto_failover"])
                 cfg["auto_failover"] = st.auto_failover
-            if "switch_threshold" in body:
-                st.switch_threshold = clamp_threshold(float(body["switch_threshold"]))
+            new_thresh = _opt_threshold(body.get("switch_threshold"))
+            new_pol = _opt_policy(body.get("policy"))
+            if new_thresh is not None:
+                st.switch_threshold = new_thresh
                 cfg["switch_threshold"] = st.switch_threshold
-            if "policy" in body:
-                pol = str(body["policy"]).strip().lower()
-                if pol not in VALID_ROUTING_POLICIES:
-                    self._send_json(400, {"error": f"Invalid policy '{pol}'. Choose: {', '.join(VALID_ROUTING_POLICIES)}"})
-                    return
-                st.policy = pol
+            if new_pol is not None:
+                st.policy = new_pol
                 cfg["policy"] = st.policy
             cfg["port"] = st.port
             cfg["upstream"] = st.upstream
@@ -1059,7 +1191,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         if len(parts) < 4 or parts[0] != "r":
             self._send_json(404, {"error": "not found"})
             return
-        if not hmac.compare_digest(parts[1], st.secret):
+        if not _secret_matches(parts[1], st.secret):
             self._send_json(403, {"error": "forbidden"})
             return
 
@@ -1072,7 +1204,12 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         if sep:
             upstream_path = f"{upstream_path}?{query}"
 
-        body = _read_request_body(self.rfile, self.headers)
+        try:
+            body = _read_request_body(self.rfile, self.headers)
+        except BadRequest as exc:
+            with contextlib.suppress(OSError):
+                self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+            return
         session_id = (self.headers.get("X-Claude-Code-Session-Id") or "").strip()
         target_account = st.resolve_route(slot_id, initial_account, session_id=session_id)
         slot_pool, slot_threshold, slot_policy = st.get_slot_routing_opts(slot_id)
@@ -1139,6 +1276,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 pass
 
         tried: set[str] = set()
+        headers_sent = False
         while True:
             tried.add(current_account)
             fwd_headers = dict(base_headers)
@@ -1163,7 +1301,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 buffered_err_body: bytes | None = None
                 if st.auto_failover and is_inference and in_auth_is_bearer and resp.status in (429, 401):
                     buffered_err_body = resp.read()
-                    err_text = buffered_err_body.decode("utf-8", errors="replace")
+                    err_text = _decode_for_inspection(buffered_err_body, hdr_dict)
                     st.update_usage_from_response(current_account, resp.status, hdr_dict, err_text)
                     if resp.status == 429 or (resp.status == 401 and "revoked" in err_text.lower()):
                         should_failover = True
@@ -1205,6 +1343,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                     parsed_usage = st.update_usage_from_response(current_account, resp.status, hdr_dict)
 
                 # Stream response back to Claude Code with zero buffering lag
+                headers_sent = True
                 self.send_response(resp.status, resp.reason)
                 if buffered_err_body is not None:
                     for k, v in resp_hdrs:
@@ -1277,12 +1416,17 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                                 reason=f"proactive({sw_why})",
                             )
                 return
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
             except Exception as exc:
                 st._log("UPSTREAM_ERROR", slot=slot_id, acct=current_account, err=type(exc).__name__)
+                if headers_sent:
+                    # The response is already streaming: a second status line would corrupt it.
+                    # Drop the connection so the client sees a clean transport error and retries.
+                    self.close_connection = True
+                    return
                 with contextlib.suppress(OSError):
-                    self._send_json(502, {"error": {"type": "router_upstream_error", "message": str(exc)}})
+                    self._send_json(502, {"error": {"type": "api_error", "message": f"claude-hub router: {exc}"}})
                 return
             finally:
                 with contextlib.suppress(Exception):
@@ -1315,8 +1459,10 @@ def _read_endpoint(home: pathlib.Path | None = None) -> tuple[int, int, str] | N
     try:
         line = ep.read_text(encoding="utf-8", errors="ignore").strip()
         pid_s, port_s, sec = line.split(":", 2)
+        if not sec:
+            return None
         return int(pid_s), int(port_s), sec
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -1332,7 +1478,7 @@ def router_request(
     if not ep:
         raise RuntimeError("claude-hub router is not running. Start it with `claude-hub router start`.")
     pid, port, secret = ep
-    if not _pid_alive_fast(pid):
+    if not pid_alive(pid):
         raise RuntimeError("claude-hub router is not running (stale endpoint). Run `claude-hub router start`.")
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
@@ -1371,13 +1517,14 @@ def get_router_status(home: pathlib.Path | None = None) -> dict[str, Any]:
     ep = _read_endpoint(h)
     if ep:
         pid, port, _ = ep
-        if _pid_alive_fast(pid):
-            try:
-                health = router_request(h, "GET", "/_hub/health", timeout=1.2)
-                health["running"] = True
-                return health
-            except Exception:
-                pass
+        if pid_alive(pid):
+            for attempt_timeout in (1.5, 3.0):
+                try:
+                    health = router_request(h, "GET", "/_hub/health", timeout=attempt_timeout)
+                    health["running"] = True
+                    return health
+                except Exception:
+                    continue
     return {
         "running": False,
         "pid": None,
@@ -1418,71 +1565,70 @@ def start_router_daemon(
     ensure_router_secret(h)
 
     lock_f = router_lock_path(h)
-    with lock_f.open("a+", encoding="utf-8") as lfh:
-        os.chmod(lock_f, 0o600)
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            cur = get_router_status(h)
-            if cur.get("running"):
-                return cur
+    with file_lock(lock_f, timeout=max(15.0, wait_timeout * 3)):
+        cur = get_router_status(h)
+        if cur.get("running"):
+            return cur
 
-            cfg = load_router_config(h)
-            if port is not None:
-                cfg["port"] = port
-            if auto_failover is not None:
-                cfg["auto_failover"] = auto_failover
-            if switch_threshold is not None:
-                cfg["switch_threshold"] = clamp_threshold(switch_threshold)
-            if policy is not None and policy in VALID_ROUTING_POLICIES:
-                cfg["policy"] = policy
-            if upstream is not None:
-                cfg["upstream"] = upstream
-            raw_port = cfg.get("port")
-            preferred = DEFAULT_ROUTER_PORT if raw_port is None else int(raw_port)
-            chosen_port = pick_router_port(preferred)
-            cfg["port"] = chosen_port
-            save_router_config(cfg, h)
+        cfg = load_router_config(h)
+        if port is not None:
+            cfg["port"] = port
+        if auto_failover is not None:
+            cfg["auto_failover"] = auto_failover
+        if switch_threshold is not None:
+            cfg["switch_threshold"] = clamp_threshold(switch_threshold)
+        if policy is not None and policy in VALID_ROUTING_POLICIES:
+            cfg["policy"] = policy
+        if upstream is not None:
+            cfg["upstream"] = upstream
+        raw_port = cfg.get("port")
+        preferred = DEFAULT_ROUTER_PORT if raw_port is None else int(raw_port)
+        chosen_port = pick_router_port(preferred)
+        cfg["port"] = chosen_port
+        save_router_config(cfg, h)
 
-            cmd = [
-                sys.executable,
-                "-m",
-                "claude_hub.router",
-                "--home",
-                str(h),
-                "--port",
-                str(chosen_port),
-                "--upstream",
-                str(cfg.get("upstream") or DEFAULT_API_BASE),
-                "--threshold",
-                str(cfg.get("switch_threshold", DEFAULT_SWITCH_THRESHOLD)),
-                "--policy",
-                str(cfg.get("policy", DEFAULT_ROUTING_POLICY)),
-                "--auto-failover" if cfg.get("auto_failover", True) else "--no-auto-failover",
-            ]
-            env = os.environ.copy()
-            env["CLAUDE_HUB_HOME"] = str(h)
-            lp = router_log_path(h)
-            with lp.open("a", encoding="utf-8") as log_fh:
-                os.chmod(lp, 0o600)
-                subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=log_fh,
-                    env=env,
-                    start_new_session=True,
+        cmd = [
+            sys.executable,
+            "-m",
+            "claude_hub.router",
+            "--home",
+            str(h),
+            "--port",
+            str(chosen_port),
+            "--upstream",
+            str(cfg.get("upstream") or DEFAULT_API_BASE),
+            "--threshold",
+            str(cfg.get("switch_threshold", DEFAULT_SWITCH_THRESHOLD)),
+            "--policy",
+            str(cfg.get("policy", DEFAULT_ROUTING_POLICY)),
+            "--auto-failover" if cfg.get("auto_failover", True) else "--no-auto-failover",
+        ]
+        env = os.environ.copy()
+        env["CLAUDE_HUB_HOME"] = str(h)
+        lp = router_log_path(h)
+        with lp.open("a", encoding="utf-8") as log_fh:
+            secure_chmod(lp, 0o600)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+                env=env,
+                **detached_popen_kwargs(),
+            )
+
+        deadline = time.monotonic() + wait_timeout
+        while time.monotonic() < deadline:
+            st = get_router_status(h)
+            if st.get("running"):
+                return st
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"claude-hub router exited during startup (code {proc.returncode}). Check {lp}"
                 )
+            time.sleep(0.08)
 
-            deadline = time.monotonic() + wait_timeout
-            while time.monotonic() < deadline:
-                st = get_router_status(h)
-                if st.get("running"):
-                    return st
-                time.sleep(0.08)
-
-            raise RuntimeError(f"Timed out waiting for claude-hub router on 127.0.0.1:{chosen_port}. Check {lp}")
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        raise RuntimeError(f"Timed out waiting for claude-hub router on 127.0.0.1:{chosen_port}. Check {lp}")
 
 
 def ensure_router_running(home: pathlib.Path | None = None) -> dict[str, Any]:
@@ -1500,18 +1646,18 @@ def stop_router_daemon(home: pathlib.Path | None = None) -> bool:
     if not ep:
         return False
     pid, _, _ = ep
-    was_running = _pid_alive_fast(pid)
+    was_running = pid_alive(pid)
     if was_running:
         with contextlib.suppress(Exception):
             router_request(h, "POST", "/_hub/shutdown", {}, timeout=1.5)
         deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and _pid_alive_fast(pid):
+        while time.monotonic() < deadline and pid_alive(pid):
             time.sleep(0.08)
-        if _pid_alive_fast(pid):
+        if pid_alive(pid):
             with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
+                terminate_process(pid)
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and _pid_alive_fast(pid):
+            while time.monotonic() < deadline and pid_alive(pid):
                 time.sleep(0.08)
     router_endpoint_path(h).unlink(missing_ok=True)
     router_state_path(h).unlink(missing_ok=True)
@@ -1538,7 +1684,11 @@ def serve_forever(
         switch_threshold=switch_threshold,
         policy=policy,
     )
-    server = AuthRouterServer(("127.0.0.1", port), state)
+    try:
+        server = AuthRouterServer(("127.0.0.1", port), state)
+    except OSError:
+        # Preferred port was taken between selection and bind: fall back to the next free one.
+        server = AuthRouterServer(("127.0.0.1", pick_router_port(port + 1 if port else 0)), state)
     state.port = int(server.server_address[1])
     state._persist_state()
     state._log(
@@ -1554,8 +1704,11 @@ def serve_forever(
     def _on_signal(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
+    for sig_name in ("SIGTERM", "SIGINT", "SIGBREAK", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                signal.signal(sig, _on_signal)
 
     try:
         server.serve_forever(poll_interval=0.25)

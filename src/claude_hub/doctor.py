@@ -5,24 +5,43 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
+from claude_hub import __version__
 from claude_hub.auth import ProbeResult, probe_accounts_concurrent
+from claude_hub.compat import (
+    IS_WINDOWS,
+    current_uid,
+    file_link_ok,
+    is_executable_file,
+    is_link,
+    link_points_to,
+    os_label,
+    same_path,
+)
+from claude_hub.config import detect_hub_command
 from claude_hub.paths import (
-    MACOS_UDS_MAX_BYTES,
+    account_wrapper_path,
     bin_dir,
     is_strict_mode,
     resolve_home,
     short_path,
+    uds_max_bytes,
     worst_uds_socket_length,
 )
 from claude_hub.router import get_router_status, router_dir
-from claude_hub.sync import sync_all
+from claude_hub.sync import powershell_profile_paths, sync_all
 
 TOKEN_LEAK_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}")
-GLOBAL_EXPORT_RE = re.compile(r"^\s*(export\s+|set\s+-gx\s+)CLAUDE_CODE_OAUTH_TOKEN\b", re.M)
+GLOBAL_EXPORT_RE = re.compile(
+    r"^\s*(export\s+|set\s+-gx\s+|\$env:|setx\s+|\[Environment\]::SetEnvironmentVariable\(\s*['\"])"
+    r"CLAUDE_CODE_OAUTH_TOKEN\b",
+    re.M | re.I,
+)
 
 
 @dataclass
@@ -71,39 +90,57 @@ def run_doctor(
     report = DoctorReport()
 
     if fix:
-        sync_all(reg, home=h)
+        fix_report = sync_all(reg, home=h)
+        for warning in fix_report.warnings:
+            report.checks.append(CheckResult(level="WARN", category="sync", message=warning))
 
     def add(level: str, category: str, message: str) -> None:
         report.checks.append(CheckResult(level=level, category=category, message=message))
 
+    # 0. Platform summary
+    add(
+        "PASS",
+        "platform",
+        f"claude-hub {__version__} on {os_label()} ({platform.machine() or 'unknown'}), "
+        f"Python {platform.python_version()} ({short_path(sys.executable, h)})",
+    )
+
     # 1. Claude binary check
-    cbin = pathlib.Path(reg.get("claude_bin", ""))
-    if cbin.is_file() and os.access(cbin, os.X_OK):
-        add("PASS", "binary", f"Claude binary executable at {cbin}")
+    cbin_raw = str(reg.get("claude_bin") or "")
+    if cbin_raw and is_executable_file(cbin_raw):
+        add("PASS", "binary", f"Claude binary executable at {cbin_raw}")
     else:
-        add("FAIL", "binary", f"Claude binary not executable: {cbin}")
+        add(
+            "FAIL",
+            "binary",
+            f"Claude binary not executable: {cbin_raw or '(unset)'} "
+            "(install Claude Code, then `claude-hub init --force` or set CLAUDE_HUB_CLAUDE_BIN)",
+        )
 
     # 2. Persistent CLAUDE_CODE_TMPDIR check
-    if not tmpdir.exists() or tmpdir.is_symlink() or not tmpdir.is_dir():
-        add("FAIL", "tmpdir", f"Persistent tmpdir missing or symlink: {tmpdir}")
+    if not tmpdir.exists() or is_link(tmpdir) or not tmpdir.is_dir():
+        add("FAIL", "tmpdir", f"Persistent tmpdir missing or a link: {tmpdir}")
+    elif IS_WINDOWS:
+        add("PASS", "tmpdir", f"Persistent tmpdir {short_path(str(tmpdir), h)} (real directory, user-profile ACL)")
     else:
         strict, mode = is_strict_mode(tmpdir)
         st = os.lstat(tmpdir)
-        if st.st_uid != os.getuid() or not strict or mode != 0o700:
+        uds_cap = uds_max_bytes() or 0
+        if st.st_uid != current_uid() or not strict or mode != 0o700:
             add("FAIL", "tmpdir", f"{tmpdir} has uid={st.st_uid} mode={oct(mode)} (requires owner 0o700)")
         else:
             uds_len = worst_uds_socket_length(tmpdir)
-            if uds_len >= MACOS_UDS_MAX_BYTES:
+            if uds_cap and uds_len >= uds_cap:
                 add(
                     "FAIL",
                     "tmpdir",
-                    f"Socket path length {uds_len} >= {MACOS_UDS_MAX_BYTES} bytes; set a shorter tmpdir (e.g. ~/.claude-tmp)",
+                    f"Socket path length {uds_len} >= {uds_cap} bytes; set a shorter tmpdir (e.g. ~/.claude-tmp)",
                 )
             else:
                 add(
                     "PASS",
                     "tmpdir",
-                    f"Persistent tmpdir {short_path(str(tmpdir), h)} (real dir, 0o700, max UDS {uds_len}/{MACOS_UDS_MAX_BYTES}B)",
+                    f"Persistent tmpdir {short_path(str(tmpdir), h)} (real dir, 0o700, max UDS {uds_len}/{uds_cap}B)",
                 )
 
     # 3. Shell RC secret & global lock-in hygiene
@@ -111,14 +148,29 @@ def run_doctor(
         h / ".config/fish/config.fish",
         h / ".zshrc",
         h / ".bashrc",
+        h / ".bash_profile",
+        h / ".profile",
         shared / "shell/claude.fish",
         shared / "shell/claude.zsh",
         shared / "shell/claude.bash",
+        shared / "shell/claude.ps1",
     ]
+    if IS_WINDOWS:
+        rc_files += [
+            h / "Documents/PowerShell/profile.ps1",
+            h / "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+            h / "Documents/WindowsPowerShell/profile.ps1",
+            h / "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+        ]
+    else:
+        rc_files += [h / ".config/powershell/profile.ps1", h / ".config/powershell/Microsoft.PowerShell_profile.ps1"]
     for rc in rc_files:
         if not rc.is_file():
             continue
-        txt = rc.read_text(encoding="utf-8", errors="replace")
+        try:
+            txt = rc.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
         sp = short_path(str(rc), h)
         if TOKEN_LEAK_RE.search(txt):
             add("FAIL", "secrets", f"Hardcoded Anthropic token detected in {sp}")
@@ -134,11 +186,25 @@ def run_doctor(
         if not strict:
             add("WARN", "perms", f"Loose permissions {oct(mode)} on {short_path(str(reg_file), h)} (run `claude-hub doctor --fix`)")
 
-    launcher = bdir / "claude-profile"
-    if launcher.is_file() and os.access(launcher, os.X_OK):
+    launcher = bdir / ("claude-profile.cmd" if IS_WINDOWS else "claude-profile")
+    if is_executable_file(launcher):
         add("PASS", "launcher", f"Core launcher ready at {short_path(str(launcher), h)}")
     else:
         add("FAIL", "launcher", f"Missing core launcher {short_path(str(launcher), h)} (run `claude-hub sync`)")
+
+    hub_cmd = detect_hub_command(h)
+    add("PASS", "launcher", f"claude-hub entry point: {' '.join(short_path(a, h) for a in hub_cmd)}")
+
+    path_entries = [e.strip('"') for e in os.environ.get("PATH", "").split(os.pathsep) if e]
+    if any(same_path(e, bdir) for e in path_entries):
+        add("PASS", "path", f"{short_path(str(bdir), h)} is on PATH")
+    else:
+        hint = (
+            "re-open the terminal or add it to your user PATH"
+            if IS_WINDOWS
+            else "source the generated loader or add it to PATH in your shell RC"
+        )
+        add("WARN", "path", f"{short_path(str(bdir), h)} is not on PATH ({hint})")
 
     # 5. Per-profile shared symlinks, wrappers, permissions, MCP parity
     mcp_sets: dict[str, list[str]] = {}
@@ -148,20 +214,18 @@ def run_doctor(
         cdir = pathlib.Path(acc["config_dir"])
         bad: list[str] = []
         for sub in reg["shared_subdirs"]:
-            lp = cdir / sub
-            if not lp.is_symlink() or pathlib.Path(os.readlink(lp)) != shared / sub:
+            if not link_points_to(cdir / sub, shared / sub):
                 bad.append(sub)
         for fn in reg.get("shared_files", []):
-            lp = cdir / fn
-            if not lp.is_symlink() or pathlib.Path(os.readlink(lp)) != shared / fn:
+            if not file_link_ok(cdir / fn, shared / fn):
                 bad.append(fn)
         if bad:
-            add("FAIL", "symlinks", f"{name}: unlinked/broken entries ({', '.join(bad)})")
+            add("FAIL", "symlinks", f"{name}: unlinked/broken entries ({', '.join(bad)}) — run `claude-hub sync`")
         else:
             add("PASS", "symlinks", f"{name}: all {expected_total}/{expected_total} shared links intact")
 
-        wp = bdir / acc["wrapper"]
-        if not (wp.is_file() and os.access(wp, os.X_OK)):
+        wp = account_wrapper_path(bdir, acc["wrapper"])
+        if not is_executable_file(wp):
             add("FAIL", "wrappers", f"{name}: wrapper missing or not executable ({short_path(str(wp), h)})")
 
         tf = cdir / "oauth_token"
@@ -190,11 +254,11 @@ def run_doctor(
     # 6. Local live-switching router permissions & status
     rdir = router_dir(h)
     if rdir.exists():
-        if rdir.is_symlink() or not rdir.is_dir():
+        if is_link(rdir) or not rdir.is_dir():
             add("FAIL", "router", f"Router dir must be a real 0o700 directory: {short_path(str(rdir), h)}")
         else:
             strict, mode = is_strict_mode(rdir)
-            if not strict or mode != 0o700:
+            if not strict or (not IS_WINDOWS and mode != 0o700):
                 add("FAIL", "router", f"Loose permissions {oct(mode)} on {short_path(str(rdir), h)} (requires 0o700)")
             for fn in ("secret", "endpoint", "routes.json", "config.json", "state.json"):
                 rf = rdir / fn
@@ -221,6 +285,24 @@ def run_doctor(
             "router",
             "Live router standby (auto-starts on next `claude` launch, or run `claude-hub router start`)",
         )
+
+    if IS_WINDOWS:
+        loader = shared / "shell/claude.ps1"
+        hooked = False
+        for prof in powershell_profile_paths(h):
+            try:
+                if prof.is_file() and "claude.ps1" in prof.read_text(encoding="utf-8", errors="replace"):
+                    hooked = True
+            except OSError:
+                continue
+        if loader.is_file() and hooked:
+            add("PASS", "shell", "PowerShell profile loads the claude-hub functions")
+        elif loader.is_file():
+            add(
+                "WARN",
+                "shell",
+                "PowerShell profile not hooked (run `claude-hub init --shell powershell`; the .cmd wrappers work regardless)",
+            )
 
     if probe:
         report.probes = probe_accounts_concurrent(reg.get("accounts", []), home=h)

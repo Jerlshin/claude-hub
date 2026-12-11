@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,10 +16,17 @@ from claude_hub.auth import (
     is_quota_block_likely_stale,
     probe_account,
 )
-from claude_hub.config import account_map
+from claude_hub.compat import (
+    IS_WINDOWS,
+    exec_replace,
+    process_command,
+    terminate_process,
+    wait_for_exit,
+)
+from claude_hub.config import account_command, account_has_credentials, account_map
 from claude_hub.paths import (
     atomic_write_text,
-    bin_dir,
+    claude_tmp_roots,
     resolve_home,
     scratchpad_hash,
     sync_legacy_session_tmp,
@@ -92,6 +99,7 @@ class PoolPlan:
     command: list[str]
     env_overrides: dict[str, str]
     notices: list[str] = field(default_factory=list)
+    target_launcher: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -194,6 +202,8 @@ class HandoffPlan:
     live_children: list[dict[str, Any]] = field(default_factory=list)
     live_shells: int = 0
     live_monitors: int = 0
+    target_launcher: list[str] = field(default_factory=list)
+    source_launcher: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -351,7 +361,7 @@ def pick_auto_target(
         if allowed is not None and name not in allowed:
             continue
         cdir = pathlib.Path(acc["config_dir"])
-        if not (cdir / "oauth_token").is_file() and not (cdir / ".claude.json").is_file():
+        if not account_has_credentials(acc, h):
             continue
 
         usage_cached = get_cached_usage(name, cdir, home=h)
@@ -426,9 +436,8 @@ def write_handoff_continuity_note(
     """Save active shell/monitor commands into the shared scratchpad before a process-restart handoff."""
     if not live_children:
         return None
-    uid = os.getuid()
     hid = scratchpad_hash(session_id)
-    sp_dir = tmpdir / f"claude-{uid}" / "s" / hid / "scratchpad"
+    sp_dir = claude_tmp_roots(tmpdir)[0] / "s" / hid / "scratchpad"
     sp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     note_path = sp_dir / f"handoff-continuity-{session_id[:8]}.md"
 
@@ -439,8 +448,8 @@ def write_handoff_continuity_note(
         f"- Switched at: `{ts}`",
         f"- From account: `{source_account or 'unknown'}` -> To account: `{target_account}`",
         "- Note: Background shells and monitors below were active on the previous Claude process.",
-        "  Check whether long-running jobs are still alive by PID (`ps -p <pid>`) and re-launch any",
-        "  monitors or shells you still need.",
+        "  Check whether long-running jobs are still alive by PID (`ps -p <pid>` on macOS/Linux,",
+        "  `tasklist /FI \"PID eq <pid>\"` on Windows) and re-launch any monitors or shells you still need.",
         "",
         "## Active Shells & Monitors Captured Before Handoff",
         "",
@@ -707,7 +716,6 @@ def build_pool_plan(
 ) -> PoolPlan:
     """Build a launch plan for a unified multi-account pooled Claude Code session."""
     h = home or resolve_home()
-    bdir = bin_dir(h)
     amap = account_map(reg)
     if not amap:
         raise RuntimeError("No accounts configured. Run `claude-hub init` first.")
@@ -736,7 +744,7 @@ def build_pool_plan(
     for acc in pool_accs:
         name = acc["name"]
         cdir = pathlib.Path(acc["config_dir"])
-        if not (cdir / "oauth_token").is_file() and not (cdir / ".claude.json").is_file():
+        if not account_has_credentials(acc, h):
             continue
         u = get_cached_usage(name, cdir, home=h)
         if probe:
@@ -763,7 +771,8 @@ def build_pool_plan(
         sel_reason = "fallback (all pool accounts currently limited/unauthenticated)"
 
     init_name = str(chosen["name"])
-    target_wrapper = str(bdir / chosen["wrapper"])
+    target_launcher = account_command(chosen, h)
+    target_wrapper = target_launcher[0] if len(target_launcher) == 1 else f"claude-hub launch {init_name}"
 
     sess_cwd = cwd or os.getcwd()
     resume_sid: str | None = None
@@ -775,7 +784,7 @@ def build_pool_plan(
         sess_cwd = sess.get("cwd") or sess_cwd
         pin_task_list = bool(sess.get("tasks"))
 
-    cmd: list[str] = [target_wrapper]
+    cmd: list[str] = list(target_launcher)
     if safe_permissions:
         cmd.append("--safe-permissions")
     if bg:
@@ -822,7 +831,33 @@ def build_pool_plan(
         command=cmd,
         env_overrides=env_overrides,
         notices=notices,
+        target_launcher=target_launcher,
     )
+
+
+def _launch_account_process(
+    command: list[str],
+    launcher: list[str],
+    account: str,
+    env: dict[str, str],
+    home: pathlib.Path,
+) -> int:
+    """Hand the terminal to Claude Code for ``account`` (exec on POSIX, in-process launcher on Windows)."""
+    if IS_WINDOWS:
+        from claude_hub.launcher import launch
+
+        args = command[len(launcher) :] if command[: len(launcher)] == launcher else command[1:]
+        return launch(account, args, env=env, home=home)
+    return exec_replace(command, env)
+
+
+def _run_bg(command: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command, env=env, text=True, encoding="utf-8", errors="replace", capture_output=True
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(command, 127, "", f"could not launch {command[0]}: {exc}")
 
 
 def execute_pool(plan: PoolPlan, reg: dict[str, Any], *, home: pathlib.Path | None = None) -> int:
@@ -861,23 +896,25 @@ def execute_pool(plan: PoolPlan, reg: dict[str, Any], *, home: pathlib.Path | No
         env["CLAUDE_HUB_SKIP_PERMISSIONS"] = "0"
 
     os.chdir(target_cwd)
+    launcher = plan.target_launcher or [plan.target_wrapper]
     if plan.bg:
-        proc = subprocess.run(plan.command, env=env, text=True, capture_output=True)
+        proc = _run_bg(plan.command, env)
         if proc.stdout:
             print(proc.stdout.strip())
         if proc.stderr:
-            print(proc.stderr.strip(), file=os.sys.stderr)
+            print(proc.stderr.strip(), file=sys.stderr)
         if proc.returncode != 0:
             return proc.returncode
         if plan.attach:
             m = re.search(r"\b([0-9a-f]{8})\b", proc.stdout or "")
             bg_id = m.group(1) if m else (plan.resume_session_id[:8] if plan.resume_session_id else "")
             if bg_id:
-                os.execvpe(plan.target_wrapper, [plan.target_wrapper, "attach", bg_id], env)
+                return _launch_account_process(
+                    [*launcher, "attach", bg_id], launcher, plan.initial_account, env, h
+                )
         return 0
 
-    os.execvpe(plan.target_wrapper, plan.command, env)
-    return 0
+    return _launch_account_process(plan.command, launcher, plan.initial_account, env, h)
 
 
 def build_handoff_plan(
@@ -899,7 +936,6 @@ def build_handoff_plan(
     cwd: str | None = None,
 ) -> HandoffPlan:
     h = home or resolve_home()
-    bdir = bin_dir(h)
     amap = account_map(reg)
     live_sessions = collect_sessions(reg, home=h)
     sess = resolve_session(reg, session_query, live_sessions, cwd=cwd)
@@ -921,9 +957,15 @@ def build_handoff_plan(
             raise ValueError(f"Unknown target account '{target_name}'. Available: {', '.join(amap)}")
 
     target = amap[target_name]
-    target_wrapper = str(bdir / target["wrapper"])
+    target_launcher = account_command(target, h)
+    target_wrapper = target_launcher[0] if len(target_launcher) == 1 else f"claude-hub launch {target_name}"
+    src_launcher = (
+        account_command(amap[orig_profile_acc], h) if (orig_profile_acc and orig_profile_acc in amap) else None
+    )
     src_wrapper = (
-        str(bdir / amap[orig_profile_acc]["wrapper"]) if (orig_profile_acc and orig_profile_acc in amap) else None
+        (src_launcher[0] if len(src_launcher) == 1 else f"claude-hub launch {orig_profile_acc}")
+        if src_launcher
+        else None
     )
 
     notices: list[str] = []
@@ -973,6 +1015,8 @@ def build_handoff_plan(
             live_children=live_children,
             live_shells=live_shells,
             live_monitors=live_monitors,
+            target_launcher=target_launcher,
+            source_launcher=src_launcher,
         )
 
     if sess.get("bg_live") and orig_profile_acc and src_wrapper:
@@ -1020,7 +1064,7 @@ def build_handoff_plan(
                     f"(exit the old window or pass --stop-source to resume the exact session ID)."
                 )
 
-    cmd: list[str] = [target_wrapper]
+    cmd: list[str] = list(target_launcher)
     if safe_permissions:
         cmd.append("--safe-permissions")
     if bg:
@@ -1070,26 +1114,22 @@ def build_handoff_plan(
         live_children=live_children,
         live_shells=live_shells,
         live_monitors=live_monitors,
+        target_launcher=target_launcher,
+        source_launcher=src_launcher,
     )
 
 
 def _stop_verified_fg_pids(pids: list[int]) -> None:
+    """Gracefully stop foreground Claude processes, re-verifying each PID first (no recycled-PID kills)."""
     for pid in pids:
         if not pid_alive(pid):
             continue
+        cmd = (process_command(pid) or "").lower()
+        if "claude" not in cmd and "mock-bin" not in cmd:
+            continue
         try:
-            out = subprocess.check_output(
-                ["ps", "-p", str(pid), "-o", "command="],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-            ).lower()
-            if "claude" not in out and "mock-bin" not in out:
-                continue
-            os.kill(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and pid_alive(pid):
-                time.sleep(0.15)
+            terminate_process(pid)
+            wait_for_exit(pid, 5.0, interval=0.15)
         except OSError:
             pass
 
@@ -1124,8 +1164,12 @@ def execute_handoff(plan: HandoffPlan, reg: dict[str, Any], *, home: pathlib.Pat
             )
             if note:
                 print(f"Saved active shell/monitor continuity note -> {note}")
-        if plan.source_mode.startswith("BG") and plan.source_wrapper:
-            subprocess.run([plan.source_wrapper, "stop", plan.short_id], check=False)
+        src_launcher = plan.source_launcher or ([plan.source_wrapper] if plan.source_wrapper else None)
+        if plan.source_mode.startswith("BG") and src_launcher:
+            try:
+                subprocess.run([*src_launcher, "stop", plan.short_id], check=False, timeout=30)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"Warning: could not stop source worker {plan.short_id}: {exc}", file=sys.stderr)
             time.sleep(0.5)
         elif plan.source_fg_pids:
             _stop_verified_fg_pids(plan.source_fg_pids)
@@ -1135,20 +1179,20 @@ def execute_handoff(plan: HandoffPlan, reg: dict[str, Any], *, home: pathlib.Pat
 
     target_cwd = plan.cwd if os.path.isdir(plan.cwd) else os.getcwd()
     os.chdir(target_cwd)
+    launcher = plan.target_launcher or [plan.target_wrapper]
 
     if plan.bg:
-        proc = subprocess.run(plan.command, env=env, text=True, capture_output=True)
+        proc = _run_bg(plan.command, env)
         if proc.stdout:
             print(proc.stdout.strip())
         if proc.stderr:
-            print(proc.stderr.strip(), file=os.sys.stderr)
+            print(proc.stderr.strip(), file=sys.stderr)
         if proc.returncode != 0:
             return proc.returncode
         if plan.attach:
             m = re.search(r"\b([0-9a-f]{8})\b", proc.stdout or "")
             bg_id = m.group(1) if m else plan.short_id
-            os.execvpe(plan.target_wrapper, [plan.target_wrapper, "attach", bg_id], env)
+            return _launch_account_process([*launcher, "attach", bg_id], launcher, plan.target_account, env, h)
         return 0
 
-    os.execvpe(plan.target_wrapper, plan.command, env)
-    return 0
+    return _launch_account_process(plan.command, launcher, plan.target_account, env, h)

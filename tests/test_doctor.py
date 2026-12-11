@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 
+from claude_hub.compat import IS_WINDOWS, remove_link
 from claude_hub.doctor import run_doctor
+from claude_hub.paths import uds_max_bytes
+from tests.conftest import POSIX_ONLY
 
 
 def test_doctor_passes_clean_setup_with_concurrent_probe(isolated_env):
@@ -37,19 +40,21 @@ def test_doctor_detects_broken_symlink_and_loose_perms_and_fixes_them(isolated_e
     reg = isolated_env["reg"]
 
     # Break a shared symlink and loosen oauth_token permissions
-    (home / ".claude-work/tasks").unlink()
+    remove_link(home / ".claude-work/tasks")
     os.chmod(home / ".claude-work/oauth_token", 0o644)
 
     rep = run_doctor(reg, home=home)
-    assert rep.failures >= 2
     assert any(c.category == "symlinks" and c.level == "FAIL" for c in rep.checks)
-    assert any(c.category == "perms" and c.level == "FAIL" for c in rep.checks)
+    if not IS_WINDOWS:  # NTFS has no POSIX mode bits; ACLs protect the profile instead
+        assert rep.failures >= 2
+        assert any(c.category == "perms" and c.level == "FAIL" for c in rep.checks)
 
     # --fix must repair both automatically
     fixed = run_doctor(reg, home=home, fix=True)
     assert fixed.failures == 0
 
 
+@POSIX_ONLY
 def test_doctor_flags_overlong_uds_tmpdir(isolated_env, tmp_path):
     long_dir = tmp_path / ("very_long_directory_segment_" * 3) / "tmp"
     long_dir.mkdir(mode=0o700, parents=True)
@@ -58,4 +63,5 @@ def test_doctor_flags_overlong_uds_tmpdir(isolated_env, tmp_path):
     reg["tmpdir"] = str(long_dir)
 
     rep = run_doctor(reg, home=isolated_env["home"])
-    assert any(c.category == "tmpdir" and c.level == "FAIL" and "104" in c.message for c in rep.checks)
+    cap = str(uds_max_bytes())
+    assert any(c.category == "tmpdir" and c.level == "FAIL" and cap in c.message for c in rep.checks)

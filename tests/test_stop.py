@@ -84,7 +84,7 @@ def test_stop_executes_bg_stop_and_rm_via_profile_wrapper(isolated_env, tmp_path
     try:
         # Replace fake claude binary behavior for `stop` so it actually terminates `child`
         log_file = tmp_path / "stop_calls.log"
-        cbin = isolated_env["claude_bin"]
+        cbin = isolated_env["claude_script"]
         cbin.write_text(
             f"""#!/usr/bin/env python3
 import os, signal, sys

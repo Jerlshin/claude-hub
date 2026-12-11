@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import time
 from typing import Any
@@ -21,6 +23,7 @@ from claude_hub.auth import (
     probe_accounts_concurrent,
     save_account_token,
 )
+from claude_hub.compat import IS_WINDOWS, prepare_console, safe_rmtree, same_path
 from claude_hub.config import (
     account_map,
     build_default_registry,
@@ -38,7 +41,7 @@ from claude_hub.handoff import (
     execute_live_switch,
     execute_pool,
 )
-from claude_hub.paths import bin_dir, resolve_home, short_path
+from claude_hub.paths import account_wrapper_path, bin_dir, resolve_home, shared_dir, short_path
 from claude_hub.router import (
     clamp_threshold,
     ensure_router_running,
@@ -172,7 +175,8 @@ def render_help_overview(theme: Theme) -> str:
         row("token <account>", "", "Mint or store a 0600 1-year setup-token (with dedup guard)"),
         "",
         f"{theme.bold('MAINTENANCE & DIAGNOSTICS')}",
-        row("sync", "", "Reconcile 17 shared links, persistent tmpdir, wrappers & RC"),
+        row("sync", "", "Reconcile shared links, persistent tmpdir, wrappers & shell loaders"),
+        row("launch <acct> [args]", "claude-<acct>", "Run Claude Code as an account (portable launcher; args pass through)"),
         row("doctor [--fix|--probe]", "", "Audit tmpdir 0700/UDS, router perms, RC hygiene, links & MCP parity"),
         row("help [command]", "", "Show this guide or detailed help & examples for any subcommand"),
         "",
@@ -301,10 +305,26 @@ def cmd_init(args: argparse.Namespace) -> int:
     else:
         print()
         print(theme.dim("  Shell integration (add once to your shell config, or re-run with --install-shell):"))
-        print(f"    Fish : source {short_path(reg['shared_dir'], home)}/shell/claude.fish")
-        print(f"    Zsh  : source {short_path(reg['shared_dir'], home)}/shell/claude.zsh")
-        print(f"    Bash : source {short_path(reg['shared_dir'], home)}/shell/claude.bash")
+        sh_dir = short_path(str(pathlib.Path(reg["shared_dir"]) / "shell"), home)
+        sep = "\\" if IS_WINDOWS else "/"
+        if IS_WINDOWS:
+            print(f"    PowerShell : . {sh_dir}{sep}claude.ps1   (or: claude-hub init --install-shell --shell powershell)")
+            print(f"    Git Bash   : source {sh_dir}{sep}claude.bash")
+            print(theme.dim(f"    cmd.exe    : add {short_path(str(bin_dir(home)), home)} to PATH to use the .cmd wrappers"))
+        else:
+            print(f"    Fish : source {sh_dir}/claude.fish")
+            print(f"    Zsh  : source {sh_dir}/claude.zsh")
+            print(f"    Bash : source {sh_dir}/claude.bash")
+            print(f"    pwsh : . {sh_dir}/claude.ps1")
+    for warning in report.warnings:
+        print(f"  {theme.yellow_bold('!')} {warning}")
     return 0
+
+
+def _shell_reload_hint() -> str:
+    if IS_WINDOWS:
+        return ". $PROFILE  # PowerShell (cmd.exe: open a new window)"
+    return "source ~/.config/fish/config.fish  # or ~/.zshrc / ~/.bashrc"
 
 
 def _format_window_reset(
@@ -897,9 +917,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         elif auth_kind == "1yr-token":
             status_code = "READY"
             status_cell = theme.badge_muted("1yr ready")
+        elif auth_kind == "none":
+            status_code = "NO_AUTH"
+            status_cell = theme.badge_warn("no login")
+            status_note = f"run: claude-hub token {name}  (or `{acc['command']} auth login`)"
         else:
-            status_code = "KEYCHAIN"
-            status_cell = theme.badge_muted("keychain")
+            status_code = "KEYCHAIN" if auth_kind == "keychain" else "LOGIN"
+            status_cell = theme.badge_muted(auth_kind)
 
         if status_note:
             color_fn = theme.red if status_code in ("REVOKED", "ERROR") else theme.yellow
@@ -1017,7 +1041,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
                 seen.add(t["session_id"])
 
     if cwd_filter:
-        sessions = [s for s in sessions if s["cwd"] == cwd_filter]
+        sessions = [s for s in sessions if s.get("cwd") and same_path(s["cwd"], cwd_filter)]
     if args.account:
         acct = args.account.strip().lower()
         sessions = [
@@ -1797,8 +1821,20 @@ def cmd_add(args: argparse.Namespace) -> int:
     print("  Next steps:")
     print(f"    1. Set 1-year token : {theme.cyan(f'claude-hub token {name}')}")
     print(f"       (or Keychain)    : {theme.cyan(f'claude-{name} auth login')}")
-    print("    2. Reload shell     : source ~/.config/fish/config.fish  # or ~/.zshrc / ~/.bashrc")
+    print(f"    2. Reload shell     : {_shell_reload_hint()}")
     return 0
+
+
+def _assert_deletable_profile_dir(cdir: pathlib.Path, home: pathlib.Path) -> None:
+    """Guard `remove --delete-dir` against a corrupted registry pointing at precious directories."""
+    protected = [home, shared_dir(home), home / ".claude", bin_dir(home)]
+    if not cdir.is_absolute() or any(same_path(cdir, p) for p in protected) or same_path(cdir, cdir.anchor):
+        raise ValueError(f"Refusing to delete protected directory {cdir}.")
+    try:
+        home.resolve().relative_to(cdir.resolve())
+    except ValueError:
+        return  # home is not inside cdir: safe
+    raise ValueError(f"Refusing to delete {cdir}: it contains your home directory.")
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
@@ -1814,16 +1850,19 @@ def cmd_remove(args: argparse.Namespace) -> int:
         raise ValueError(f"Unknown account '{name}'.")
 
     acc = amap[name]
+    cdir = pathlib.Path(acc["config_dir"])
+    if args.delete_dir:
+        _assert_deletable_profile_dir(cdir, home)
+
     reg["accounts"] = [a for a in reg["accounts"] if a["name"] != name]
     save_registry(reg, home=home)
 
-    wp = bin_dir(home) / acc["wrapper"]
-    wp.unlink(missing_ok=True)
+    account_wrapper_path(bin_dir(home), acc["wrapper"]).unlink(missing_ok=True)
     sync_all(reg, home=home)
 
-    cdir = pathlib.Path(acc["config_dir"])
     if args.delete_dir and cdir.is_dir():
-        shutil.rmtree(cdir)
+        # Never follow the shared-state links/junctions inside the profile into ~/.claude-shared
+        safe_rmtree(cdir)
         print(f"{theme.green_bold('✓')} Removed account {theme.bold(name)} and deleted {short_path(str(cdir), home)}")
     else:
         print(f"{theme.green_bold('✓')} Unregistered account {theme.bold(name)} (kept {short_path(str(cdir), home)}; pass --delete-dir to remove it)")
@@ -1964,7 +2003,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_in.add_argument("--exclude", action="append", help="Profile name(s) to skip during discovery")
     p_in.add_argument("--no-clone-tmp", action="store_true", help="Do not clone existing /tmp scratchpads")
     p_in.add_argument("--install-shell", action="store_true", help="Append loader source hook to shell RC files")
-    p_in.add_argument("--shell", action="append", choices=["fish", "zsh", "bash"], help="Target shell(s) for --install-shell")
+    p_in.add_argument(
+        "--shell",
+        action="append",
+        choices=["fish", "zsh", "bash", "powershell", "pwsh"],
+        help="Target shell(s) for --install-shell",
+    )
     p_in.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_in.set_defaults(func=cmd_init)
 
@@ -2323,8 +2367,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser, subparsers = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
+
+    # `claude-hub launch <account> [claude args...]` forwards every argument verbatim to Claude Code,
+    # so it must bypass argparse entirely (flags like `-p`/`--resume` belong to Claude, not us).
+    if raw and raw[0] in ("launch", "exec"):
+        from claude_hub.launcher import main as launch_main
+
+        return launch_main(raw[1:])
+
+    prepare_console()
+    parser, subparsers = build_parser()
     passthrough: list[str] = []
     if "--" in raw:
         idx = raw.index("--")
@@ -2351,12 +2404,29 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return int(args.func(args))
-    except (FileNotFoundError, LookupError, ValueError, KeyError, RuntimeError, PermissionError) as exc:
-        theme = _make_theme(args)
-        print(f"{theme.red_bold('error:')} {exc}", file=sys.stderr)
-        return 1
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:
+        # Output piped into a closed reader (e.g. `claude-hub sessions | head`): exit quietly.
+        with contextlib.suppress(OSError):
+            sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - silence the interpreter's flush
+        return 0
+    except (
+        LookupError,
+        ValueError,
+        RuntimeError,
+        OSError,
+        subprocess.SubprocessError,
+        json.JSONDecodeError,
+    ) as exc:
+        if os.environ.get("CLAUDE_HUB_DEBUG"):
+            raise
+        theme = _make_theme(args)
+        msg = str(exc) or type(exc).__name__
+        print(f"{theme.red_bold('error:')} {msg}", file=sys.stderr)
+        if isinstance(exc, OSError) and not isinstance(exc, (FileNotFoundError, PermissionError)):
+            print(theme.dim("  (set CLAUDE_HUB_DEBUG=1 for a full traceback)"), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

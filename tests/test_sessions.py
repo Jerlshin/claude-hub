@@ -7,7 +7,7 @@ import os
 import pathlib
 import time
 
-from claude_hub.paths import sanitize_cwd, scratchpad_hash
+from claude_hub.paths import claude_tmp_dirname, sanitize_cwd, scratchpad_hash
 from claude_hub.sessions import collect_sessions, format_tasks_plain, task_summary
 
 
@@ -76,11 +76,11 @@ def test_collect_sessions_tracks_live_bg_and_fg_and_scratchpad(isolated_env, tmp
     )
 
     # Seed 2 scratchpad files under persistent tmpdir (both layouts!)
-    uid = os.getuid()
-    s1 = home / f".claude-shared/tmp/claude-{uid}/s/{scratchpad_hash(sid)}/scratchpad"
+    tmp_root = home / ".claude-shared/tmp" / claude_tmp_dirname()
+    s1 = tmp_root / f"s/{scratchpad_hash(sid)}/scratchpad"
     s1.mkdir(parents=True)
     (s1 / "a.txt").write_text("hello", encoding="utf-8")
-    s2 = home / f".claude-shared/tmp/claude-{uid}/{sanitize_cwd(str(proj_cwd))}/{sid}/scratchpad"
+    s2 = tmp_root / f"{sanitize_cwd(str(proj_cwd))}/{sid}/scratchpad"
     s2.mkdir(parents=True)
     (s2 / "b.txt").write_text("world", encoding="utf-8")
 

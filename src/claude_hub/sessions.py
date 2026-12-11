@@ -6,12 +6,15 @@ import json
 import os
 import pathlib
 import re
-import subprocess
 from typing import Any
 
+from claude_hub.compat import pid_alive as _compat_pid_alive
+from claude_hub.compat import process_table
 from claude_hub.paths import (
+    claude_tmp_roots,
     decode_sanitized_cwd,
     legacy_tmp_root,
+    looks_absolute,
     resolve_home,
     sanitize_cwd,
     scratchpad_hash,
@@ -49,28 +52,9 @@ _MONITOR_PATTERNS: tuple[re.Pattern[str], ...] = (
 _EVAL_PAYLOAD_RE = re.compile(r"\beval\s+'(.*)'\s*(?:<\s*/dev/null|&&\s*pwd\b|$)", re.S)
 
 
-def pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    # Treat unreaped zombie processes ('Z' state) as exited, not alive.
-    try:
-        st = subprocess.check_output(
-            ["ps", "-p", str(pid), "-o", "state="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        ).strip()
-        if not st or st.startswith("Z"):
-            return False
-    except Exception:
-        pass
-    return True
+def pid_alive(pid: Any) -> bool:
+    """True if ``pid`` is a running, non-zombie process (cross-platform)."""
+    return _compat_pid_alive(pid)
 
 
 def _extract_claude_shell_command(raw_cmd: str) -> str:
@@ -110,11 +94,13 @@ def _is_ignored_child(raw_cmd: str) -> bool:
     low = raw_cmd.lower()
     if (
         any(marker in low for marker in _IGNORED_CHILD_MARKERS)
-        and "shell-snapshots/" not in low
+        and "shell-snapshots" not in low
         and not low.startswith(("/bin/zsh -c", "/bin/bash -c", "/bin/sh -c"))
     ):
         return True
-    # Skip bare `npm exec` / `uv tool uvx` MCP launchers
+    # Skip conhost helpers on Windows and bare `npm exec` / `uvx` MCP launchers everywhere
+    if "conhost.exe" in low:
+        return True
     return low.startswith(("npm exec ", "/opt/homebrew/bin/uv tool uvx ", "uv tool uvx ", "npx "))
 
 
@@ -125,33 +111,15 @@ def detect_session_children(parent_pids: set[int]) -> dict[int, list[dict[str, A
     """
     if not parent_pids:
         return {}
-    try:
-        out = subprocess.check_output(
-            ["ps", "-eo", "pid=,ppid=,pgid=,stat=,command="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        )
-    except Exception:
-        return {}
 
     result: dict[int, list[dict[str, Any]]] = {}
-    for line in out.splitlines():
-        parts = line.strip().split(None, 4)
-        if len(parts) < 5:
-            continue
-        try:
-            pid = int(parts[0])
-            ppid = int(parts[1])
-            pgid = int(parts[2])
-        except ValueError:
-            continue
+    for proc in process_table():
+        pid, ppid, pgid = proc.pid, proc.ppid, proc.pgid
         if ppid not in parent_pids:
             continue
-        stat_s = parts[3]
-        if stat_s.startswith("Z"):
+        if proc.state.startswith("Z"):
             continue
-        raw_cmd = parts[4]
+        raw_cmd = proc.command
         if _is_ignored_child(raw_cmd):
             continue
         # Only treat actual shell/script/worker children as live session commands
@@ -220,24 +188,29 @@ def format_tasks_plain(ts: dict[str, int] | None) -> str:
 
 def scratchpad_counts(tmpdir: pathlib.Path, session_id: str, cwd: str = "") -> tuple[int, int]:
     """Return (persistent_file_count, legacy_tmp_file_count) across both scratchpad layouts."""
-    uid = os.getuid()
     hid = scratchpad_hash(session_id)
-    shared_root = tmpdir / f"claude-{uid}"
-    legacy_root = legacy_tmp_root()
+    shared_roots = claude_tmp_roots(tmpdir)
+    legacy_root: pathlib.Path | None = legacy_tmp_root()
+    if any(legacy_root == r for r in shared_roots):
+        legacy_root = None  # CLAUDE_CODE_TMPDIR already points at the default temp root
 
     rels = [pathlib.Path("s") / hid / "scratchpad"]
     if cwd:
         rels.append(pathlib.Path(sanitize_cwd(cwd)) / session_id / "scratchpad")
 
+    def _count(d: pathlib.Path) -> int:
+        try:
+            return sum(1 for _ in d.iterdir()) if d.is_dir() else 0
+        except OSError:
+            return 0
+
     s_cnt = 0
     l_cnt = 0
     for rel in rels:
-        sp = shared_root / rel
-        if sp.is_dir():
-            s_cnt += sum(1 for _ in sp.iterdir())
-        lp = legacy_root / rel
-        if lp.is_dir():
-            l_cnt += sum(1 for _ in lp.iterdir())
+        for root in shared_roots:
+            s_cnt += _count(root / rel)
+        if legacy_root is not None:
+            l_cnt += _count(legacy_root / rel)
     return s_cnt, l_cnt
 
 
@@ -253,7 +226,7 @@ def infer_cwd_from_transcript(jsonl_path: pathlib.Path) -> str | None:
                     continue
                 obj = json.loads(line)
                 cwd = obj.get("cwd")
-                if isinstance(cwd, str) and cwd.startswith("/"):
+                if isinstance(cwd, str) and looks_absolute(cwd):
                     return cwd
     except Exception:
         pass
@@ -264,7 +237,7 @@ def infer_cwd_from_transcript(jsonl_path: pathlib.Path) -> str | None:
 def _infer_cwd_from_job_dir(job_dir: pathlib.Path, state: dict[str, Any]) -> str:
     for key in ("cwd", "projectPath", "workdir"):
         val = state.get(key)
-        if isinstance(val, str) and val.startswith("/"):
+        if isinstance(val, str) and looks_absolute(val):
             return val
 
     lp = state.get("linkScanPath") or ""
@@ -289,11 +262,18 @@ def _infer_cwd_from_job_dir(job_dir: pathlib.Path, state: dict[str, Any]) -> str
                         continue
                     obj = json.loads(line)
                     cwd = obj.get("cwd")
-                    if isinstance(cwd, str) and cwd.startswith("/"):
+                    if isinstance(cwd, str) and looks_absolute(cwd):
                         return cwd
         except Exception:
             pass
     return ""
+
+
+def _ms_to_s(val: Any) -> float:
+    try:
+        return float(val or 0) / 1000.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def collect_sessions(
@@ -365,7 +345,7 @@ def collect_sessions(
                     if aname not in rec["accounts_seen"]:
                         rec["accounts_seen"].append(aname)
                     rec["cwd"] = w.get("cwd") or rec["cwd"]
-                    ts = (w.get("startedAt") or 0) / 1000.0
+                    ts = _ms_to_s(w.get("startedAt"))
                     if alive:
                         rec["bg_live"] = True
                         rec["bg_account"] = aname
@@ -398,7 +378,7 @@ def collect_sessions(
                     if aname not in rec["accounts_seen"]:
                         rec["accounts_seen"].append(aname)
                     rec["cwd"] = s.get("cwd") or rec["cwd"]
-                    ts = (s.get("startedAt") or 0) / 1000.0
+                    ts = _ms_to_s(s.get("startedAt"))
                     if alive:
                         if aname not in rec["bg_accounts"]:
                             rec["fg_live"] = True
@@ -417,8 +397,12 @@ def collect_sessions(
 
         # 3. jobs/<short>/state.json
         jdir = cdir / "jobs"
-        if jdir.is_dir():
-            for sub in jdir.iterdir():
+        try:
+            job_dirs = list(jdir.iterdir()) if jdir.is_dir() else []
+        except OSError:
+            job_dirs = []
+        if job_dirs:
+            for sub in job_dirs:
                 if not sub.is_dir():
                     continue
                 sf = sub / "state.json"
@@ -427,6 +411,8 @@ def collect_sessions(
                 try:
                     st = json.loads(sf.read_text(encoding="utf-8"))
                 except Exception:
+                    continue
+                if not isinstance(st, dict):
                     continue
                 short = sub.name
                 matched_sid = next((k for k in records if k.startswith(short)), None)
@@ -440,8 +426,11 @@ def collect_sessions(
                         matched_sid = jf.stem
                         break
                 sid = matched_sid or short
+                try:
+                    mtime = sf.stat().st_mtime
+                except OSError:
+                    continue
                 rec = ensure(sid)
-                mtime = sf.stat().st_mtime
                 if aname not in rec["accounts_seen"]:
                     rec["accounts_seen"].append(aname)
                 if mtime >= rec["updated_at"] or rec["account"] == aname or not rec["account"]:
@@ -449,11 +438,14 @@ def collect_sessions(
                     rec["status"] = st.get("state") or rec["status"]
                     rec["detail"] = st.get("detail") or rec["detail"]
                     inf = st.get("inFlight") or {}
-                    rec["in_flight"] = int(inf.get("tasks") or 0)
+                    try:
+                        rec["in_flight"] = int((inf.get("tasks") if isinstance(inf, dict) else 0) or 0)
+                    except (TypeError, ValueError):
+                        rec["in_flight"] = 0
                     rec["in_flight_shells"] = [
                         str(f.get("label", ""))[:100]
                         for f in (st.get("fan") or [])
-                        if f.get("kind") == "shell" and not f.get("doneAt")
+                        if isinstance(f, dict) and f.get("kind") == "shell" and not f.get("doneAt")
                     ]
                     if st.get("respawnFlags"):
                         rec["respawn_flags"] = list(st["respawnFlags"])
@@ -570,10 +562,14 @@ def find_recent_transcripts(
 
     files: list[tuple[float, pathlib.Path]] = []
     target_dir_name = sanitize_cwd(cwd_filter) if cwd_filter else None
-    for pdir in proj_root.iterdir():
+    try:
+        proj_dirs = list(proj_root.iterdir())
+    except OSError:
+        proj_dirs = []
+    for pdir in proj_dirs:
         if not pdir.is_dir():
             continue
-        if target_dir_name and pdir.name != target_dir_name:
+        if target_dir_name and pdir.name.lower() != target_dir_name.lower():
             continue
         for jf in pdir.glob("*.jsonl"):
             try:

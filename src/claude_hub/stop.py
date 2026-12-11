@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import os
 import pathlib
-import signal
 import subprocess
-import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from claude_hub.config import account_map
+from claude_hub.compat import pid_alive, process_command, terminate_process, wait_for_exit
+from claude_hub.config import account_command, account_map
 from claude_hub.handoff import resolve_session
-from claude_hub.paths import bin_dir, resolve_home, sync_legacy_session_tmp
-from claude_hub.sessions import collect_sessions, pid_alive
+from claude_hub.paths import resolve_home, sync_legacy_session_tmp
+from claude_hub.sessions import collect_sessions
+
+SUBPROCESS_TIMEOUT = 20
 
 
 @dataclass
@@ -22,6 +22,13 @@ class StopTarget:
     kind: str  # bg | fg | bg-stopped
     pid: int | None
     wrapper: str | None
+    command: list[str] | None = None
+
+    def launcher(self) -> list[str] | None:
+        """argv prefix that runs Claude Code as this target's account."""
+        if self.command:
+            return list(self.command)
+        return [self.wrapper] if self.wrapper else None
 
     def to_dict(self) -> dict[str, Any]:
         return {"account": self.account, "kind": self.kind, "pid": self.pid}
@@ -81,28 +88,33 @@ class StopOutcome:
 
 def _verify_pid_is_claude(pid: int) -> bool:
     """Confirm ``pid`` is still a Claude Code process (never signal a recycled unrelated PID)."""
-    if not pid_alive(pid):
+    cmd = process_command(pid)
+    if not cmd:
         return False
-    try:
-        out = subprocess.check_output(
-            ["ps", "-p", str(pid), "-o", "command="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        ).strip()
-        low = out.lower()
-        return "claude" in low or "mock-bin" in low
-    except Exception:
-        return False
+    low = cmd.lower()
+    return "claude" in low or "mock-bin" in low
 
 
 def _wait_for_pid_exit(pid: int, timeout: float = 5.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        time.sleep(0.15)
-    return not pid_alive(pid)
+    return wait_for_exit(pid, timeout, interval=0.15)
+
+
+def _run_account_cmd(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run a short Claude Code management command, converting launch failures into a result."""
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", f"timed out after {SUBPROCESS_TIMEOUT}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
 
 def build_stop_plan(
@@ -116,7 +128,6 @@ def build_stop_plan(
     home: pathlib.Path | None = None,
 ) -> StopPlan:
     h = home or resolve_home()
-    bdir = bin_dir(h)
     amap = account_map(reg)
     sessions = collect_sessions(reg, home=h)
     sess = resolve_session(reg, session_query, sessions)
@@ -127,35 +138,35 @@ def build_stop_plan(
     if acct_f and acct_f not in amap:
         raise ValueError(f"Unknown account '{acct_f}'. Available: {', '.join(amap)}")
 
+    def _launcher(aname: str) -> tuple[str | None, list[str] | None]:
+        if aname not in amap:
+            return None, None
+        argv = account_command(amap[aname], h)
+        return argv[0], argv
+
     targets: list[StopTarget] = []
     # 1. Live background daemon workers
     for aname in sorted(sess.get("bg_accounts") or set()):
         if acct_f and aname != acct_f:
             continue
-        wp = str(bdir / amap[aname]["wrapper"]) if aname in amap else None
+        wp, argv = _launcher(aname)
         pid = (sess.get("bg_pids") or {}).get(aname)
-        targets.append(StopTarget(account=aname, kind="bg", pid=pid, wrapper=wp))
+        targets.append(StopTarget(account=aname, kind="bg", pid=pid, wrapper=wp, command=argv))
 
     # 2. Live foreground processes
     for aname in sorted(sess.get("fg_accounts") or set()):
         if acct_f and aname != acct_f:
             continue
-        wp = str(bdir / amap[aname]["wrapper"]) if aname in amap else None
+        wp, argv = _launcher(aname)
         for pid in (sess.get("fg_pids") or {}).get(aname, []):
-            targets.append(StopTarget(account=aname, kind="fg", pid=pid, wrapper=wp))
+            targets.append(StopTarget(account=aname, kind="fg", pid=pid, wrapper=wp, command=argv))
 
     # 3. Stopped background worker if --rm requested
     if not targets and remove_bg and sess.get("mode") == "BG-STOPPED":
         aname = sess.get("account")
         if aname and (not acct_f or aname == acct_f) and aname in amap:
-            targets.append(
-                StopTarget(
-                    account=aname,
-                    kind="bg-stopped",
-                    pid=None,
-                    wrapper=str(bdir / amap[aname]["wrapper"]),
-                )
-            )
+            wp, argv = _launcher(aname)
+            targets.append(StopTarget(account=aname, kind="bg-stopped", pid=None, wrapper=wp, command=argv))
 
     in_flight = int(sess.get("in_flight") or 0) if (sess.get("bg_live") or sess.get("fg_live")) else 0
     in_flight_shells = list(sess.get("in_flight_shells") or [])
@@ -214,18 +225,19 @@ def execute_stop(plan: StopPlan, reg: dict[str, Any]) -> StopOutcome:
     errors: list[str] = []
 
     for tgt in plan.targets:
+        launcher = tgt.launcher()
         if tgt.kind == "bg":
-            if not tgt.wrapper:
-                errors.append(f"{tgt.account}: missing wrapper binary")
+            if not launcher:
+                errors.append(f"{tgt.account}: missing wrapper binary (run `claude-hub sync`)")
                 continue
-            proc = subprocess.run([tgt.wrapper, "stop", plan.short_id], capture_output=True, text=True, timeout=15)
+            proc = _run_account_cmd([*launcher, "stop", plan.short_id])
             exited = _wait_for_pid_exit(tgt.pid, timeout=5.0) if tgt.pid else (proc.returncode == 0)
             if not exited and plan.kill and tgt.pid and _verify_pid_is_claude(tgt.pid):
                 try:
-                    os.kill(tgt.pid, signal.SIGTERM)
+                    terminate_process(tgt.pid)
                     exited = _wait_for_pid_exit(tgt.pid, timeout=3.0)
                     if not exited and pid_alive(tgt.pid):
-                        os.kill(tgt.pid, signal.SIGKILL)
+                        terminate_process(tgt.pid, force=True)
                         exited = _wait_for_pid_exit(tgt.pid, timeout=2.0)
                 except OSError as exc:
                     errors.append(f"{tgt.account} pid {tgt.pid}: {exc}")
@@ -234,12 +246,12 @@ def execute_stop(plan: StopPlan, reg: dict[str, Any]) -> StopOutcome:
                 errors.append(f"{tgt.account} bg stop failed: {err_msg}")
                 continue
             if plan.remove_bg:
-                subprocess.run([tgt.wrapper, "rm", plan.short_id], capture_output=True, text=True, timeout=15)
+                _run_account_cmd([*launcher, "rm", plan.short_id])
             stopped.append({"account": tgt.account, "kind": "bg", "pid": tgt.pid, "removed": plan.remove_bg})
 
         elif tgt.kind == "bg-stopped":
-            if tgt.wrapper and plan.remove_bg:
-                proc = subprocess.run([tgt.wrapper, "rm", plan.short_id], capture_output=True, text=True, timeout=15)
+            if launcher and plan.remove_bg:
+                proc = _run_account_cmd([*launcher, "rm", plan.short_id])
                 if proc.returncode == 0:
                     stopped.append({"account": tgt.account, "kind": "bg-stopped", "pid": None, "removed": True})
                 else:
@@ -252,10 +264,10 @@ def execute_stop(plan: StopPlan, reg: dict[str, Any]) -> StopOutcome:
                 notices.append(f"Skipped pid {tgt.pid} on {tgt.account} (already exited or not a Claude process).")
                 continue
             try:
-                os.kill(tgt.pid, signal.SIGTERM)
+                terminate_process(tgt.pid)
                 exited = _wait_for_pid_exit(tgt.pid, timeout=5.0)
                 if not exited and plan.kill and pid_alive(tgt.pid):
-                    os.kill(tgt.pid, signal.SIGKILL)
+                    terminate_process(tgt.pid, force=True)
                     exited = _wait_for_pid_exit(tgt.pid, timeout=2.0)
                 if exited:
                     stopped.append({"account": tgt.account, "kind": "fg", "pid": tgt.pid, "removed": False})

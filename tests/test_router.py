@@ -43,6 +43,7 @@ from claude_hub.usage import (
     get_cached_usage,
     select_best_account,
 )
+from tests.conftest import wrapper
 
 
 def _start_mock_anthropic_server():
@@ -335,7 +336,7 @@ def test_launcher_auto_routes_respects_direct_and_external_base_url(isolated_env
         env_on = os.environ.copy()
         env_on["CLAUDE_HUB_PROXY"] = "1"
         env_on["CLAUDE_HUB_ROUTER_PORT"] = "0"
-        proc1 = subprocess.run([str(bdir / "claude-work"), "--hello"], env=env_on, capture_output=True, text=True, check=True)
+        proc1 = subprocess.run([str(wrapper(bdir, "claude-work")), "--hello"], env=env_on, capture_output=True, text=True, check=True)
         out1 = json.loads(proc1.stdout)
         assert out1["ANTHROPIC_BASE_URL"] is not None
         assert "/r/" in out1["ANTHROPIC_BASE_URL"]
@@ -343,7 +344,7 @@ def test_launcher_auto_routes_respects_direct_and_external_base_url(isolated_env
         assert out1["CLAUDE_HUB_SLOT"].startswith("p")
 
         # 2. --direct skips router even while router is running (and still injects skip-permissions)
-        proc2 = subprocess.run([str(bdir / "claude-work"), "--direct", "--hello"], env=env_on, capture_output=True, text=True, check=True)
+        proc2 = subprocess.run([str(wrapper(bdir, "claude-work")), "--direct", "--hello"], env=env_on, capture_output=True, text=True, check=True)
         out2 = json.loads(proc2.stdout)
         assert out2["ANTHROPIC_BASE_URL"] is None
         assert out2["args"] == ["--dangerously-skip-permissions", "--hello"]
@@ -351,14 +352,14 @@ def test_launcher_auto_routes_respects_direct_and_external_base_url(isolated_env
         # 3. External custom ANTHROPIC_BASE_URL is preserved untouched
         env_ext = dict(env_on)
         env_ext["ANTHROPIC_BASE_URL"] = "https://gateway.internal.example/anthropic"
-        proc3 = subprocess.run([str(bdir / "claude-work"), "--hello"], env=env_ext, capture_output=True, text=True, check=True)
+        proc3 = subprocess.run([str(wrapper(bdir, "claude-work")), "--hello"], env=env_ext, capture_output=True, text=True, check=True)
         out3 = json.loads(proc3.stdout)
         assert out3["ANTHROPIC_BASE_URL"] == "https://gateway.internal.example/anthropic"
 
         # 4. Inherited claude-hub router URL from parent shell is replaced with child's own account slot
         env_nested = dict(env_on)
         env_nested["ANTHROPIC_BASE_URL"] = out1["ANTHROPIC_BASE_URL"]
-        proc4 = subprocess.run([str(bdir / "claude-default"), "--hello"], env=env_nested, capture_output=True, text=True, check=True)
+        proc4 = subprocess.run([str(wrapper(bdir, "claude-default")), "--hello"], env=env_nested, capture_output=True, text=True, check=True)
         out4 = json.loads(proc4.stdout)
         assert "/default/" in out4["ANTHROPIC_BASE_URL"]
         assert out4["ANTHROPIC_BASE_URL"] != out1["ANTHROPIC_BASE_URL"]
@@ -658,7 +659,7 @@ def test_proactive_96_switch_restricted_pool_and_claude_pool_cli(isolated_env, c
         env_p = os.environ.copy()
         env_p["CLAUDE_HUB_PROXY"] = "1"
         env_p["CLAUDE_HUB_SLOT_FOR_EXEC"] = "p99999-pool-one"
-        proc = subprocess.run([str(bdir / "claude-work"), "--hello"], env=env_p, capture_output=True, text=True, check=True)
+        proc = subprocess.run([str(wrapper(bdir, "claude-work")), "--hello"], env=env_p, capture_output=True, text=True, check=True)
         jproc = json.loads(proc.stdout)
         assert jproc["CLAUDE_HUB_SLOT"] == "p99999-pool-one"
         assert "/p99999-pool-one" in jproc["ANTHROPIC_BASE_URL"]

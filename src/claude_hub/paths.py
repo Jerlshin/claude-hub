@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import pathlib
-import platform
-import pwd
 import re
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
+from collections.abc import Iterator
+
+from claude_hub.compat import (
+    IS_MACOS,
+    IS_WINDOWS,
+    current_uid,
+    file_lock,
+    is_link,
+    secure_chmod,
+)
 
 SHARED_SUBDIRS: tuple[str, ...] = (
     "projects",
@@ -59,6 +69,7 @@ ISOLATED_ENTRIES: tuple[str, ...] = (
     "shell-snapshots",
     "telemetry",
     "debug",
+    ".credentials.json",
 )
 
 # Directories under $HOME matching .claude-* that are tool-managed and should not be auto-imported.
@@ -72,6 +83,15 @@ IGNORED_PROFILE_DIRS: frozenset[str] = frozenset(
 
 # macOS UNIX domain socket path hard limit (struct sockaddr_un.sun_path = 104 bytes).
 MACOS_UDS_MAX_BYTES = 104
+# Linux UNIX domain socket path hard limit (struct sockaddr_un.sun_path = 108 bytes).
+LINUX_UDS_MAX_BYTES = 108
+
+
+def uds_max_bytes() -> int | None:
+    """Return the platform's UNIX domain socket path cap (None when not applicable, e.g. Windows)."""
+    if IS_WINDOWS:
+        return None
+    return MACOS_UDS_MAX_BYTES if IS_MACOS else LINUX_UDS_MAX_BYTES
 
 
 def resolve_home() -> pathlib.Path:
@@ -85,13 +105,20 @@ def resolve_home() -> pathlib.Path:
     if override:
         return pathlib.Path(override).expanduser().resolve()
 
+    if IS_WINDOWS:
+        # USERPROFILE is authoritative on Windows (HOME is often set by Git Bash / MSYS to a POSIX path).
+        profile = os.environ.get("USERPROFILE")
+        return pathlib.Path(profile) if profile else pathlib.Path.home()
+
     env_home = os.environ.get("HOME", "")
     if env_home and not env_home.rstrip("/").endswith("/.agy2"):
         return pathlib.Path(env_home).expanduser()
 
     try:
+        import pwd
+
         return pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except KeyError:
+    except (ImportError, KeyError):
         return pathlib.Path.home()
 
 
@@ -106,10 +133,36 @@ def bin_dir(home: pathlib.Path | None = None) -> pathlib.Path:
     return (home or resolve_home()) / ".local/bin"
 
 
+def account_wrapper_path(bdir: pathlib.Path, wrapper: str) -> pathlib.Path:
+    """Return the on-disk launcher for an account wrapper (``claude-work`` / ``claude-work.cmd``)."""
+    return bdir / (f"{wrapper}.cmd" if IS_WINDOWS else wrapper)
+
+
+def claude_tmp_dirname() -> str:
+    """Name of the per-user directory Claude Code creates under its temp root."""
+    return "claude" if IS_WINDOWS else f"claude-{current_uid()}"
+
+
+def claude_tmp_roots(base: pathlib.Path) -> list[pathlib.Path]:
+    """Candidate per-user Claude Code temp roots under ``base`` (``claude-<uid>`` on POSIX).
+
+    Windows has no POSIX uid, so every existing ``claude*`` directory is considered, with
+    ``claude`` as the default when nothing exists yet.
+    """
+    if not IS_WINDOWS:
+        return [base / claude_tmp_dirname()]
+    found: list[pathlib.Path] = []
+    with contextlib.suppress(OSError):
+        found = sorted(p for p in base.glob("claude*") if p.is_dir() and not is_link(p))
+    return found or [base / claude_tmp_dirname()]
+
+
 def legacy_tmp_root() -> pathlib.Path:
     """Return the platform's default Claude Code temporary root (/private/tmp on macOS)."""
-    uid = os.getuid()
-    if platform.system() == "Darwin" and pathlib.Path("/private/tmp").is_dir():
+    if IS_WINDOWS:
+        return claude_tmp_roots(pathlib.Path(tempfile.gettempdir()))[0]
+    uid = current_uid()
+    if IS_MACOS and pathlib.Path("/private/tmp").is_dir():
         return pathlib.Path(f"/private/tmp/claude-{uid}")
     return pathlib.Path(f"/tmp/claude-{uid}")
 
@@ -129,16 +182,32 @@ def sanitize_cwd(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "-", cwd)
 
 
+def looks_absolute(path_str: str) -> bool:
+    """True for absolute POSIX paths and Windows drive/UNC paths, regardless of host OS."""
+    if not path_str:
+        return False
+    return path_str.startswith(("/", "\\\\")) or bool(re.match(r"^[A-Za-z]:[\\/]", path_str))
+
+
 def decode_sanitized_cwd(sanitized: str) -> str | None:
     """Best-effort recovery of a real filesystem path from Claude's sanitized project dir name.
 
     Handles hyphenated directory names (e.g. ``docs-agentic-pipeline`` -> ``docs/agentic-pipeline``)
-    by greedily matching existing filesystem entries from root ``/``.
+    by greedily matching existing filesystem entries from root ``/`` (or a Windows drive root
+    such as ``C--Users-me-repo`` -> ``C:\\Users\\me\\repo``).
     """
-    if not sanitized or not sanitized.startswith("-"):
+    if not sanitized:
         return None
-    tokens = sanitized.lstrip("-").split("-")
-    if not tokens:
+    drive = re.match(r"^([A-Za-z])--(.*)$", sanitized)
+    if drive and IS_WINDOWS:
+        root = pathlib.Path(f"{drive.group(1).upper()}:\\")
+        tokens = drive.group(2).split("-")
+    elif sanitized.startswith("-"):
+        root = pathlib.Path("/")
+        tokens = sanitized.lstrip("-").split("-")
+    else:
+        return None
+    if not tokens or tokens == [""]:
         return None
 
     def _walk(cur: pathlib.Path, idx: int) -> pathlib.Path | None:
@@ -163,57 +232,95 @@ def decode_sanitized_cwd(sanitized: str) -> str | None:
                             return res
         return None
 
-    matched = _walk(pathlib.Path("/"), 0)
+    try:
+        matched = _walk(root, 0)
+    except (OSError, RecursionError):
+        return None
     return str(matched) if matched else None
 
 
 def short_path(path_str: str, home: pathlib.Path | None = None) -> str:
     if not path_str:
         return ""
-    h = str(home or resolve_home())
-    if path_str == h:
+    h = str(home or resolve_home()).rstrip("/\\")
+    cmp_path, cmp_home = (path_str.lower(), h.lower()) if IS_WINDOWS else (path_str, h)
+    if cmp_path == cmp_home:
         return "~"
-    if path_str.startswith(h + "/"):
-        return "~/" + path_str[len(h) + 1 :]
+    for sep in ("/", "\\"):
+        if cmp_path.startswith(cmp_home + sep):
+            return "~" + sep + path_str[len(h) + 1 :]
     return path_str
 
 
-def atomic_write_text(path: pathlib.Path, content: str, mode: int | None = None) -> None:
+def _replace_with_retry(src: pathlib.Path, dst: pathlib.Path, attempts: int = 20) -> None:
+    """``os.replace`` that tolerates transient Windows sharing violations (file briefly open)."""
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not IS_WINDOWS or i == attempts - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
+
+
+def atomic_write_text(
+    path: pathlib.Path,
+    content: str,
+    mode: int | None = None,
+    *,
+    newline: str | None = None,
+) -> None:
     """Write text atomically via temp file + rename in the target directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = pathlib.Path(tmp_name)
     try:
-        if mode is not None:
+        if mode is not None and hasattr(os, "fchmod") and not IS_WINDOWS:
             os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         if mode is not None:
-            os.chmod(path, mode)
-    except Exception:
+            secure_chmod(path, mode)
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
+@contextlib.contextmanager
+def locked(path: pathlib.Path, *, timeout: float = 15.0) -> Iterator[None]:
+    """Hold a cross-process lock guarding read-modify-write of ``path`` (sidecar ``.lock`` file)."""
+    with file_lock(path.with_name(path.name + ".lock"), timeout=timeout):
+        yield
+
+
 def ensure_private_real_dir(path: pathlib.Path) -> None:
-    """Ensure ``path`` exists as a real (non-symlink) 0o700 directory owned by current user."""
-    if path.is_symlink():
+    """Ensure ``path`` exists as a real (non-symlink) 0o700 directory owned by current user.
+
+    On Windows (no POSIX mode bits) the directory lives under the user profile, whose ACL
+    already restricts it to the owner; only the non-link invariant is enforced.
+    """
+    if is_link(path):
         raise ValueError(f"Refusing symlink directory for CLAUDE_CODE_TMPDIR: {path}")
     if path.exists() and not path.is_dir():
         raise ValueError(f"Expected directory but found non-directory: {path}")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if IS_WINDOWS:
+        return
     os.chmod(path, 0o700)
     st = os.lstat(path)
-    if st.st_uid != os.getuid():
-        raise PermissionError(f"Directory {path} owned by uid {st.st_uid}, expected {os.getuid()}")
+    if st.st_uid != current_uid():
+        raise PermissionError(f"Directory {path} owned by uid {st.st_uid}, expected {current_uid()}")
 
 
 def is_strict_mode(path: pathlib.Path) -> tuple[bool, int]:
-    """Return (is_owner_only, actual_mode) using lstat."""
+    """Return (is_owner_only, actual_mode) using lstat (always owner-only on Windows)."""
     mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if IS_WINDOWS:
+        return True, mode
     return (mode & 0o077) == 0, mode
 
 
@@ -229,7 +336,7 @@ def copy_tree_cow(src: pathlib.Path, dst: pathlib.Path) -> int:
 
     # Fast path: whole-tree APFS clone when dst does not exist yet on macOS same device
     if (
-        platform.system() == "Darwin"
+        IS_MACOS
         and not dst.exists()
         and os.stat(src).st_dev == os.stat(dst.parent).st_dev
     ):
@@ -263,11 +370,15 @@ def sync_legacy_session_tmp(tmpdir: pathlib.Path, session_id: str, cwd: str) -> 
     legacy_root = legacy_tmp_root()
     if not legacy_root.is_dir():
         return 0
+    try:
+        if legacy_root.resolve() == tmpdir.resolve() or tmpdir.resolve() in legacy_root.resolve().parents:
+            return 0
+    except OSError:
+        return 0
 
-    uid = os.getuid()
-    shared_root = tmpdir / f"claude-{uid}"
+    shared_root = claude_tmp_roots(tmpdir)[0]
     shared_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(shared_root, 0o700)
+    secure_chmod(shared_root, 0o700)
 
     copied = 0
     hid = scratchpad_hash(session_id)
@@ -278,11 +389,14 @@ def sync_legacy_session_tmp(tmpdir: pathlib.Path, session_id: str, cwd: str) -> 
 
     for src, dst in pairs:
         if src.is_dir():
-            copied += copy_tree_cow(src, dst)
+            try:
+                copied += copy_tree_cow(src, dst)
+            except OSError:
+                continue
     return copied
 
 
 def worst_uds_socket_length(tmpdir: pathlib.Path) -> int:
     """Estimate the longest Unix domain socket path Claude Code creates under tmpdir."""
-    sample = f"{tmpdir}/cc-daemon-{os.getuid()}/12345678/spare/12345678.claim.sock"
+    sample = f"{tmpdir}/cc-daemon-{current_uid()}/12345678/spare/12345678.claim.sock"
     return len(sample.encode("utf-8"))

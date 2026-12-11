@@ -25,7 +25,16 @@ def should_use_color(mode: str = "auto", stream: object | None = None) -> bool:
         return False
     target = stream if stream is not None else sys.stdout
     isatty = getattr(target, "isatty", None)
-    return bool(isatty and isatty())
+    try:
+        tty = bool(isatty and isatty())
+    except (ValueError, OSError):  # closed/detached stream
+        return False
+    if tty and os.name == "nt":
+        # Legacy Windows consoles need virtual-terminal processing enabled for ANSI colors.
+        from claude_hub.compat import enable_windows_vt_mode
+
+        return enable_windows_vt_mode()
+    return tty
 
 
 def strip_ansi(text: str) -> str:
@@ -79,21 +88,23 @@ def elide_path(path_str: str, max_width: int) -> str:
     if max_width < 8:
         return truncate_text(path_str, max_width, word_boundary=False)
 
-    parts = path_str.split("/")
+    # Windows paths use backslashes (``C:\\Users\\me\\repo``); keep the native separator.
+    sep = "\\" if ("\\" in path_str and "/" not in path_str) else "/"
+    parts = path_str.split(sep)
     if len(parts) <= 2:
         return truncate_text(path_str, max_width, word_boundary=False)
 
     prefix = parts[0] if parts[0] else ""
     tail_parts: list[str] = []
     for seg in reversed(parts[1:]):
-        trial = f"{prefix}/…/{'/'.join(reversed([*tail_parts, seg]))}"
+        trial = f"{prefix}{sep}…{sep}{sep.join(reversed([*tail_parts, seg]))}"
         if display_width(trial) <= max_width:
             tail_parts.append(seg)
         else:
             break
     if tail_parts:
-        return f"{prefix}/…/{'/'.join(reversed(tail_parts))}"
-    return truncate_text(f"{prefix}/…/{parts[-1]}", max_width, word_boundary=False)
+        return f"{prefix}{sep}…{sep}{sep.join(reversed(tail_parts))}"
+    return truncate_text(f"{prefix}{sep}…{sep}{parts[-1]}", max_width, word_boundary=False)
 
 
 def pad_cell(text: str, width: int, align: str = "left") -> str:

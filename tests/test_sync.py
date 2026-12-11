@@ -8,6 +8,7 @@ import pathlib
 
 import pytest
 
+from claude_hub.compat import is_link, link_points_to, remove_link
 from claude_hub.paths import SHARED_SUBDIRS, is_strict_mode
 from claude_hub.sync import install_shell_rc_hooks, sync_all
 
@@ -20,8 +21,8 @@ def test_sync_merges_tasks_and_links_all_profiles(isolated_env):
     for pdir in (home / ".claude", home / ".claude-work", home / ".claude-backup"):
         for sub in SHARED_SUBDIRS:
             link = pdir / sub
-            assert link.is_symlink(), f"{link} should be a symlink"
-            assert pathlib.Path(os.readlink(link)) == home / ".claude-shared" / sub
+            assert is_link(link), f"{link} should be a symlink/junction"
+            assert link_points_to(link, home / ".claude-shared" / sub)
         tdir = pdir / "tasks" / sid
         assert len(list(tdir.glob("*.json"))) == 3
 
@@ -82,7 +83,7 @@ def test_merge_preserves_newer_file_on_conflict(isolated_env):
     reg = isolated_env["reg"]
     # Replace backup's plans symlink with a real dir containing a newer plan file
     plans_link = home / ".claude-backup/plans"
-    plans_link.unlink()
+    remove_link(plans_link)
     plans_link.mkdir()
     (home / ".claude-shared/plans/plan.md").write_text("old", encoding="utf-8")
     os.utime(home / ".claude-shared/plans/plan.md", (1000, 1000))
@@ -91,5 +92,5 @@ def test_merge_preserves_newer_file_on_conflict(isolated_env):
 
     rep = sync_all(reg, home=home)
     assert rep.files_merged == 1
-    assert plans_link.is_symlink()
+    assert is_link(plans_link)
     assert (home / ".claude-shared/plans/plan.md").read_text(encoding="utf-8") == "new"

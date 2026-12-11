@@ -6,6 +6,8 @@ import io
 import json
 
 from claude_hub.cli import main
+from claude_hub.compat import is_link
+from tests.conftest import wrapper
 
 
 def test_cli_status_and_sessions_json_and_pretty(isolated_env, capsys):
@@ -30,8 +32,8 @@ def test_cli_add_priority_token_remove_lifecycle(isolated_env, monkeypatch, caps
     home = isolated_env["home"]
 
     assert main(["add", "team2", "team2@example.com", "--priority", "10"]) == 0
-    assert (home / ".claude-team2/tasks").is_symlink()
-    assert (isolated_env["bin_dir"] / "claude-team2").is_file()
+    assert is_link(home / ".claude-team2/tasks")
+    assert wrapper(isolated_env["bin_dir"], "claude-team2").is_file()
 
     # Save valid unique token via stdin
     tok = "sk-ant-oat01-test-team2-" + "Z" * 84
@@ -56,7 +58,7 @@ def test_cli_add_priority_token_remove_lifecycle(isolated_env, monkeypatch, caps
     # Remove account (keeping dir by default)
     assert main(["remove", "team2"]) == 0
     assert (home / ".claude-team2").is_dir()
-    assert not (isolated_env["bin_dir"] / "claude-team2").exists()
+    assert not wrapper(isolated_env["bin_dir"], "claude-team2").exists()
 
 
 def test_cli_init_on_fresh_home(tmp_path, fake_claude_bin, monkeypatch, capsys):

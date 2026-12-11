@@ -3,13 +3,15 @@
 # Managed by `claude-hub` (https://github.com/Jerlshin/claude-hub).
 #
 # Usage:
-#   claude-profile <account-name> [--keychain] [--direct] [--safe-permissions] [claude args...]
+#   claude-profile <account-name> [--keychain|--login] [--direct] [--safe-permissions] [claude args...]
+#
+# Windows uses the equivalent pure-Python launcher (`claude-hub launch <account>`).
 #
 # Guarantees:
 #   1. Clears inherited global CLAUDE_CODE_OAUTH_TOKEN (zero cross-account leakage).
 #   2. Isolates CLAUDE_CONFIG_DIR per profile (unset for 'default' so ~/.claude.json works).
 #   3. Injects the profile's 1-year oauth_token only into the exec'd claude process,
-#      unless --keychain / CLAUDE_AUTH_MODE=keychain / setup-token / auth login|logout is used.
+#      unless --keychain/--login, CLAUDE_AUTH_MODE=keychain, setup-token or auth login|logout is used.
 #   4. Sets CLAUDE_CODE_TMPDIR to a real (non-symlink) 0700 persistent shared scratchpad dir.
 #   5. Routes API traffic through the local loopback `claude-hub` router (unless --direct,
 #      CLAUDE_HUB_PROXY=0, or an external custom ANTHROPIC_BASE_URL is set) so running
@@ -20,12 +22,24 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-  echo "Usage: claude-profile <account> [--keychain] [--direct] [--safe-permissions] [claude args...]" >&2
+  echo "Usage: claude-profile <account> [--keychain|--login] [--direct] [--safe-permissions] [claude args...]" >&2
   exit 2
 fi
 
 ACCOUNT="$1"
 shift
+
+case "$ACCOUNT" in
+  ""|*/*|.*|*" "*)
+    echo "claude-profile: invalid account name '$ACCOUNT'" >&2
+    exit 2
+    ;;
+esac
+
+# Internal hints exported by generated wrappers (never leak them into Claude Code itself)
+HUB_EXE_HINT="${CLAUDE_HUB_EXE:-}"
+HUB_PYTHON_HINT="${CLAUDE_HUB_PYTHON:-}"
+unset CLAUDE_HUB_EXE CLAUDE_HUB_PYTHON
 
 # Resolve real user home (respect CLAUDE_HUB_HOME for tests/custom setups; guard macOS ~/.agy2)
 if [ -n "${CLAUDE_HUB_HOME:-}" ]; then
@@ -54,7 +68,7 @@ USE_PROXY="${CLAUDE_HUB_PROXY:-1}"
 USE_SKIP_PERMS="${CLAUDE_HUB_SKIP_PERMISSIONS:-1}"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --keychain)
+    --keychain|--login)
       USE_KEYCHAIN="keychain"
       shift
       ;;
@@ -83,7 +97,7 @@ if [ -z "$CLAUDE_BIN" ] && [ -f "$REGISTRY" ]; then
 fi
 if [ -z "$CLAUDE_BIN" ] || [ ! -x "$CLAUDE_BIN" ]; then
   CLAUDE_BIN=""
-  for CAND in /opt/homebrew/bin/claude /usr/local/bin/claude "$REAL_HOME/.claude/local/claude" /usr/bin/claude; do
+  for CAND in /opt/homebrew/bin/claude /usr/local/bin/claude "$REAL_HOME/.claude/local/claude" "$REAL_HOME/.local/bin/claude" /usr/bin/claude; do
     if [ -x "$CAND" ]; then
       CLAUDE_BIN="$CAND"
       break
@@ -151,7 +165,7 @@ unset CLAUDE_CODE_OAUTH_TOKEN
 # Inject profile's 1-year oauth_token unless Keychain or auth-management command requested
 TOKEN_FILE="$PROFILE_DIR/oauth_token"
 SKIP_TOKEN=0
-if [ "$USE_KEYCHAIN" = "keychain" ]; then
+if [ "$USE_KEYCHAIN" = "keychain" ] || [ "$USE_KEYCHAIN" = "login" ]; then
   SKIP_TOKEN=1
 elif [ "${1:-}" = "setup-token" ]; then
   SKIP_TOKEN=1
@@ -176,7 +190,7 @@ esac
 # Respects external custom ANTHROPIC_BASE_URL, skips non-inference management commands, and
 # gracefully falls back to direct mode if the router cannot bind.
 SKIP_PROXY=0
-if [ "$USE_PROXY" = "0" ] || [ "$USE_PROXY" = "false" ] || [ "$USE_PROXY" = "off" ] || [ "$IS_MGMT_CMD" -eq 1 ]; then
+if [ "$USE_PROXY" = "0" ] || [ "$USE_PROXY" = "false" ] || [ "$USE_PROXY" = "off" ] || [ "$USE_PROXY" = "no" ] || [ "$IS_MGMT_CMD" -eq 1 ]; then
   SKIP_PROXY=1
 fi
 if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
@@ -209,15 +223,23 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
     fi
   fi
   if [ "$ROUTER_READY" -eq 0 ]; then
+    # Locate claude-hub for any install method (uv tool, pipx, pip --user, python -m)
     SCRIPT_DIR="$(dirname "$0")"
-    HUB_BIN=""
-    if [ -x "$SCRIPT_DIR/claude-hub" ]; then
-      HUB_BIN="$SCRIPT_DIR/claude-hub"
-    else
-      HUB_BIN="$(command -v claude-hub 2>/dev/null || true)"
+    ENSURED=0
+    if [ -n "$HUB_EXE_HINT" ] && [ -x "$HUB_EXE_HINT" ]; then
+      "$HUB_EXE_HINT" router ensure --quiet >/dev/null 2>&1 || true
+      ENSURED=1
+    elif [ -x "$SCRIPT_DIR/claude-hub" ]; then
+      "$SCRIPT_DIR/claude-hub" router ensure --quiet >/dev/null 2>&1 || true
+      ENSURED=1
+    elif command -v claude-hub >/dev/null 2>&1; then
+      claude-hub router ensure --quiet >/dev/null 2>&1 || true
+      ENSURED=1
+    elif [ -n "$HUB_PYTHON_HINT" ] && [ -x "$HUB_PYTHON_HINT" ]; then
+      "$HUB_PYTHON_HINT" -m claude_hub router ensure --quiet >/dev/null 2>&1 || true
+      ENSURED=1
     fi
-    if [ -n "$HUB_BIN" ]; then
-      "$HUB_BIN" router ensure --quiet >/dev/null 2>&1 || true
+    if [ "$ENSURED" -eq 1 ]; then
       if [ -f "$ROUTER_ENDPOINT" ]; then
         IFS=: read -r R_PID R_PORT R_SEC < "$ROUTER_ENDPOINT" 2>/dev/null || true
         if [ -n "$R_PID" ] && [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && kill -0 "$R_PID" 2>/dev/null; then
@@ -240,7 +262,7 @@ fi
 # Inject --dangerously-skip-permissions by default for interactive/resumed sessions
 # (unless --safe-permissions, CLAUDE_HUB_SKIP_PERMISSIONS=0, mgmt command, or explicit permission flag passed)
 INJECT_SKIP_PERMS=0
-if [ "$IS_MGMT_CMD" -eq 0 ] && [ "$USE_SKIP_PERMS" != "0" ] && [ "$USE_SKIP_PERMS" != "false" ] && [ "$USE_SKIP_PERMS" != "off" ]; then
+if [ "$IS_MGMT_CMD" -eq 0 ] && [ "$USE_SKIP_PERMS" != "0" ] && [ "$USE_SKIP_PERMS" != "false" ] && [ "$USE_SKIP_PERMS" != "off" ] && [ "$USE_SKIP_PERMS" != "no" ]; then
   INJECT_SKIP_PERMS=1
   for ARG in "$@"; do
     case "$ARG" in

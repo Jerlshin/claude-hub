@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import pathlib
-import platform
 import subprocess
 import time
 import urllib.error
@@ -18,7 +17,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from claude_hub.auth import token_fingerprint
-from claude_hub.paths import atomic_write_text, shared_dir
+from claude_hub.compat import IS_MACOS
+from claude_hub.paths import atomic_write_text, locked, shared_dir
 
 DEFAULT_API_BASE = "https://api.anthropic.com"
 DEFAULT_USAGE_MODEL = "claude-haiku-4-5-20251001"
@@ -29,6 +29,18 @@ USAGE_HISTORY_MIN_INTERVAL = 120.0  # 2 minutes unless utilization changed >= 1%
 DEFAULT_SWITCH_THRESHOLD = 96.0  # Proactively switch before hitting 100% quota cap
 DEFAULT_ROUTING_POLICY = "smart"  # smart (expiry-first + weekly-aware) | headroom | priority
 VALID_ROUTING_POLICIES: tuple[str, ...] = ("smart", "headroom", "priority")
+# Keep the historical client identifier the OAuth usage/headers probes were validated with;
+# override with CLAUDE_HUB_USER_AGENT if Anthropic ever requires something different.
+HTTP_USER_AGENT = os.environ.get("CLAUDE_HUB_USER_AGENT") or "claude-code/2.1.337"
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -73,17 +85,17 @@ class AccountUsage:
         return cls(
             account=str(data.get("account", "")),
             status=str(data.get("status", "ERROR")),
-            five_hour_pct=data.get("five_hour_pct"),
-            five_hour_reset=data.get("five_hour_reset"),
+            five_hour_pct=_opt_float(data.get("five_hour_pct")),
+            five_hour_reset=_opt_float(data.get("five_hour_reset")),
             five_hour_status=data.get("five_hour_status"),
-            seven_day_pct=data.get("seven_day_pct"),
-            seven_day_reset=data.get("seven_day_reset"),
+            seven_day_pct=_opt_float(data.get("seven_day_pct")),
+            seven_day_reset=_opt_float(data.get("seven_day_reset")),
             seven_day_status=data.get("seven_day_status"),
             representative_claim=data.get("representative_claim"),
             overage_status=data.get("overage_status"),
             source=str(data.get("source", "cache")),
             message=str(data.get("message", "")),
-            checked_at=float(data.get("checked_at") or 0.0),
+            checked_at=_opt_float(data.get("checked_at")) or 0.0,
             token_fp=str(data.get("token_fp", "")),
             cached=cached,
         )
@@ -136,6 +148,15 @@ def record_usage_history(
     ]
     if not valid:
         return
+    hp = usage_history_path(home)
+    try:
+        with locked(hp):
+            _record_usage_history_locked(valid, home)
+    except (OSError, TimeoutError):
+        pass
+
+
+def _record_usage_history_locked(valid: list[AccountUsage], home: pathlib.Path | None) -> None:
     hist = load_usage_history(home)
     changed = False
     for r in valid:
@@ -291,11 +312,29 @@ def save_usage_cache(cache: dict[str, dict[str, Any]], home: pathlib.Path | None
     atomic_write_text(usage_cache_path(home), json.dumps(cache, indent=2) + "\n", mode=0o600)
 
 
-def invalidate_usage_cache(account: str, home: pathlib.Path | None = None) -> None:
-    cache = load_usage_cache(home)
-    if account in cache:
-        del cache[account]
+def update_usage_cache(
+    updates: dict[str, dict[str, Any]] | None = None,
+    *,
+    remove: list[str] | None = None,
+    home: pathlib.Path | None = None,
+) -> None:
+    """Atomically merge/remove usage-cache entries under a cross-process lock.
+
+    Both the CLI and the background router write this file, so read-modify-write must be
+    serialized or concurrent refreshes silently drop each other's accounts.
+    """
+    cp = usage_cache_path(home)
+    with locked(cp):
+        cache = load_usage_cache(home)
+        for name in remove or []:
+            cache.pop(name, None)
+        cache.update(updates or {})
         save_usage_cache(cache, home)
+
+
+def invalidate_usage_cache(account: str, home: pathlib.Path | None = None) -> None:
+    if account in load_usage_cache(home):
+        update_usage_cache(remove=[account], home=home)
 
 
 def get_cached_usage(
@@ -363,31 +402,63 @@ def format_countdown(reset_epoch: float | None, *, now: float | None = None) -> 
     return f"in {rel} ({when})"
 
 
-def _read_macos_keychain_token(acc: dict[str, Any]) -> str | None:
-    """Read Claude Code's macOS Keychain access token (never logged or returned to callers)."""
-    if platform.system() != "Darwin":
+def _extract_oauth_access_token(obj: Any) -> str | None:
+    """Return a non-expired ``claudeAiOauth.accessToken`` from Claude Code's credential JSON."""
+    if not isinstance(obj, dict):
         return None
-    if not acc.get("export_config_dir", True):
-        svc = "Claude Code-credentials"
-    else:
-        h8 = hashlib.sha256(str(acc["config_dir"]).encode("utf-8")).hexdigest()[:8]
-        svc = f"Claude Code-credentials-{h8}"
+    oauth = obj.get("claudeAiOauth") or {}
+    if not isinstance(oauth, dict):
+        return None
+    tok = oauth.get("accessToken") or ""
+    exp = oauth.get("expiresAt") or 0
     try:
-        raw = subprocess.check_output(
-            ["security", "find-generic-password", "-s", svc, "-w"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).strip()
-        obj = json.loads(raw)
-        oauth = obj.get("claudeAiOauth") or {}
-        tok = oauth.get("accessToken") or ""
-        exp = oauth.get("expiresAt") or 0
-        if tok and (not exp or (exp / 1000.0 if exp > 1e12 else exp) > time.time()):
-            return str(tok)
-    except Exception:
-        return None
+        exp_f = float(exp)
+    except (TypeError, ValueError):
+        exp_f = 0.0
+    if tok and (not exp_f or (exp_f / 1000.0 if exp_f > 1e12 else exp_f) > time.time()):
+        return str(tok)
     return None
+
+
+def _read_credentials_file_token(acc: dict[str, Any]) -> str | None:
+    """Read Claude Code's plaintext ``.credentials.json`` login (Linux & Windows storage)."""
+    cred = pathlib.Path(acc["config_dir"]) / ".credentials.json"
+    if not cred.is_file():
+        return None
+    try:
+        return _extract_oauth_access_token(json.loads(cred.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_macos_keychain_token(acc: dict[str, Any]) -> str | None:
+    """Read Claude Code's stored interactive OAuth login token (never logged or returned to callers).
+
+    Despite the historical name this is cross-platform: macOS Keychain first, then the
+    ``.credentials.json`` file Claude Code uses on Linux and Windows.
+    """
+    if IS_MACOS:
+        if not acc.get("export_config_dir", True):
+            svc = "Claude Code-credentials"
+        else:
+            h8 = hashlib.sha256(str(acc["config_dir"]).encode("utf-8")).hexdigest()[:8]
+            svc = f"Claude Code-credentials-{h8}"
+        try:
+            raw = subprocess.check_output(
+                ["security", "find-generic-password", "-s", svc, "-w"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            ).strip()
+            tok = _extract_oauth_access_token(json.loads(raw))
+            if tok:
+                return tok
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return _read_credentials_file_token(acc)
+
+
+read_login_token = _read_macos_keychain_token
 
 
 def _fetch_oauth_usage_endpoint(
@@ -404,7 +475,7 @@ def _fetch_oauth_usage_endpoint(
         headers={
             "Authorization": f"Bearer {token}",
             "anthropic-beta": "oauth-2025-04-20",
-            "User-Agent": "claude-code/2.1.337",
+            "User-Agent": HTTP_USER_AGENT,
             "Accept": "application/json",
         },
     )
@@ -572,21 +643,28 @@ def fetch_account_usage(
     now = time.time()
 
     tf = cdir / "oauth_token"
-    file_token = tf.read_text(encoding="utf-8", errors="ignore").strip() if tf.is_file() else ""
+    try:
+        file_token = tf.read_text(encoding="utf-8", errors="ignore").strip() if tf.is_file() else ""
+    except OSError:
+        file_token = ""
 
-    # Optional zero-cost path: try Keychain `/api/oauth/usage` first when no 1yr token or requested
+    # Optional zero-cost path: try the stored OAuth login's `/api/oauth/usage` first when there is
+    # no 1yr token (or when explicitly requested).
     if zero_cost_first or not file_token:
         kc_tok = _read_macos_keychain_token(acc)
         if kc_tok:
             res = _fetch_oauth_usage_endpoint(name, kc_tok, api_base=base, token_fp=fp, timeout=timeout)
             if res is not None:
                 return res
+            if not file_token:
+                # Usage endpoint unavailable (scope/network): fall back to header telemetry with the login token
+                file_token = kc_tok
         if not file_token:
             return AccountUsage(
                 account=name,
                 status="KEYCHAIN_MISSING",
                 source="oauth-usage",
-                message=f"No active token — run `claude-hub token {name}` or `{acc['command']} auth login`",
+                message=f"No active login — run `claude-hub token {name}` or `{acc['command']} auth login`",
                 checked_at=now,
                 token_fp=fp,
             )
@@ -609,7 +687,7 @@ def fetch_account_usage(
             "anthropic-version": "2023-06-01",
             "anthropic-beta": "oauth-2025-04-20",
             "Content-Type": "application/json",
-            "User-Agent": "claude-code/2.1.337",
+            "User-Agent": HTTP_USER_AGENT,
         },
     )
 
@@ -620,7 +698,10 @@ def fetch_account_usage(
             return _parse_unified_headers(name, resp.status, hdrs, body, token_fp=fp)
     except urllib.error.HTTPError as exc:
         hdrs = dict(exc.headers.items()) if exc.headers else {}
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        except OSError:
+            body = ""
         return _parse_unified_headers(name, exc.code, hdrs, body, token_fp=fp)
     except TimeoutError:
         return AccountUsage(
@@ -683,17 +764,21 @@ def fetch_all_usage(
                 for acc in to_fetch
             }
             for fut in concurrent.futures.as_completed(futs):
-                rec = fut.result()
+                acc_name = futs[fut]
+                try:
+                    rec = fut.result()
+                except Exception as exc:  # one broken profile must never abort the dashboard
+                    rec = AccountUsage(
+                        account=acc_name,
+                        status="ERROR",
+                        message=str(exc)[:120],
+                        checked_at=time.time(),
+                    )
                 results[rec.account] = rec
 
-        cache = load_usage_cache(home)
-        fetched_records: list[AccountUsage] = []
-        for acc in to_fetch:
-            rec = results.get(acc["name"])
-            if rec:
-                cache[rec.account] = rec.to_dict()
-                fetched_records.append(rec)
-        save_usage_cache(cache, home)
+        fetched_records = [results[a["name"]] for a in to_fetch if a["name"] in results]
+        with contextlib.suppress(OSError, TimeoutError):
+            update_usage_cache({r.account: r.to_dict() for r in fetched_records}, home=home)
         record_usage_history(fetched_records, home=home)
 
     return results, round(time.monotonic() - t0, 2)
