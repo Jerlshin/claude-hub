@@ -8,7 +8,14 @@ import pathlib
 
 import pytest
 
-from claude_hub.compat import IS_WINDOWS, is_link, link_points_to, remove_link
+from claude_hub.compat import (
+    IS_WINDOWS,
+    is_link,
+    link_points_to,
+    make_dir_link,
+    remove_link,
+    win_long_path,
+)
 from claude_hub.paths import SHARED_SUBDIRS, is_strict_mode
 from claude_hub.sync import install_shell_rc_hooks, sync_all
 
@@ -57,7 +64,7 @@ def test_sync_refuses_symlink_tmpdir(isolated_env, tmp_path: pathlib.Path):
     evil_target = tmp_path / "other"
     evil_target.mkdir()
     bad_link = tmp_path / "sym-tmp"
-    bad_link.symlink_to(evil_target)
+    make_dir_link(bad_link, evil_target)
     reg["tmpdir"] = str(bad_link)
     with pytest.raises(ValueError, match="symlink"):
         sync_all(reg, home=home)
@@ -96,3 +103,32 @@ def test_merge_preserves_newer_file_on_conflict(isolated_env):
     assert rep.files_merged == 1
     assert is_link(plans_link)
     assert (home / ".claude-shared/plans/plan.md").read_text(encoding="utf-8") == "new"
+
+
+def test_sync_merges_deep_paths_over_windows_max_path(isolated_env):
+    """Merging and replacing profile dirs containing >260-char paths must succeed on Windows."""
+    home = isolated_env["home"]
+    reg = isolated_env["reg"]
+    plugins_link = home / ".claude-backup/plugins"
+    remove_link(plugins_link)
+    plugins_link.mkdir()
+
+    # Build a deeply nested file exceeding the legacy 260-character Windows MAX_PATH limit.
+    deep_rel = pathlib.Path(
+        "cache",
+        "a" * 60,
+        "b" * 60,
+        "c" * 60,
+        "d" * 60,
+        "deep-plugin-schema.json",
+    )
+    deep_src = pathlib.Path(win_long_path(plugins_link)) / deep_rel
+    deep_src.parent.mkdir(parents=True, exist_ok=True)
+    deep_src.write_text('{"ok": true}\n', encoding="utf-8")
+
+    rep = sync_all(reg, home=home)
+    assert not any("plugins" in w for w in rep.warnings), rep.warnings
+    assert is_link(plugins_link)
+    deep_dst = pathlib.Path(win_long_path(home / ".claude-shared/plugins")) / deep_rel
+    assert deep_dst.is_file()
+    assert deep_dst.read_text(encoding="utf-8") == '{"ok": true}\n'

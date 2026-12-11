@@ -60,6 +60,23 @@ def secure_chmod(path: os.PathLike[str] | str, mode: int) -> None:
         os.chmod(path, mode)
 
 
+def create_ssl_context() -> Any:
+    """Create a verified TLS context compatible with OS root CAs on Python 3.13+.
+
+    Python 3.13 enabled ``ssl.VERIFY_X509_STRICT`` by default, which rejects many
+    corporate/enterprise root CAs in the OS trust store whose Basic Constraints
+    extension is not marked critical. Clearing only that flag preserves full chain
+    and hostname verification (``CERT_REQUIRED`` + ``check_hostname``).
+    """
+    import ssl
+
+    ctx = ssl.create_default_context()
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        ctx.verify_flags &= ~strict
+    return ctx
+
+
 def is_executable_file(path: os.PathLike[str] | str) -> bool:
     """Return True if ``path`` is a regular file the OS can execute."""
     p = os.fspath(path)
@@ -516,6 +533,20 @@ def _strip_win_prefix(raw: str) -> str:
     return raw
 
 
+def win_long_path(path: os.PathLike[str] | str) -> str:
+    """Return an extended-length ``\\\\?\\`` path on Windows so >260-char trees work without LongPathsEnabled.
+
+    Returns ``os.fspath(path)`` unchanged on POSIX.
+    """
+    p = os.fspath(path)
+    if not IS_WINDOWS or p.startswith(("\\\\?\\", "\\??\\")):
+        return p
+    abs_p = os.path.abspath(p)
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
 def read_link(path: os.PathLike[str] | str) -> pathlib.Path | None:
     """Return the absolute target of a symlink/junction, or None if ``path`` is not a link."""
     p = os.fspath(path)
@@ -616,7 +647,7 @@ def _make_writable_and_retry(func: Any, path: str, _exc: Any) -> None:
 
 def safe_rmtree(path: os.PathLike[str] | str) -> None:
     """Delete a directory tree WITHOUT following symlinks or junctions into shared data."""
-    p = os.fspath(path)
+    p = win_long_path(path)
     if is_link(p):
         remove_link(p)
         return

@@ -35,6 +35,7 @@ from claude_hub.compat import (
     safe_rmtree,
     same_path,
     secure_chmod,
+    win_long_path,
 )
 from claude_hub.config import detect_hub_command
 from claude_hub.paths import (
@@ -226,9 +227,11 @@ def _safe_merge_and_link_dir(link: pathlib.Path, target: pathlib.Path) -> tuple[
     if link.exists():
         if not link.is_dir():
             raise RuntimeError(f"Expected directory at {link}, found non-directory")
-        for root, dirs, files in os.walk(link, followlinks=False):
-            rel = pathlib.Path(root).relative_to(link)
-            dst_dir = target / rel
+        src_walk = pathlib.Path(win_long_path(link))
+        dst_walk = pathlib.Path(win_long_path(target))
+        for root, dirs, files in os.walk(src_walk, followlinks=False):
+            rel = pathlib.Path(root).relative_to(src_walk)
+            dst_dir = dst_walk / rel
             dst_dir.mkdir(parents=True, exist_ok=True)
             for d in dirs:
                 sd = pathlib.Path(root) / d
@@ -245,11 +248,11 @@ def _safe_merge_and_link_dir(link: pathlib.Path, target: pathlib.Path) -> tuple[
                     shutil.copy2(sf, df)
                     merged += 1
         # Verify every regular file was safely copied before swapping
-        for root, _, files in os.walk(link, followlinks=False):
-            rel = pathlib.Path(root).relative_to(link)
+        for root, _, files in os.walk(src_walk, followlinks=False):
+            rel = pathlib.Path(root).relative_to(src_walk)
             for fn in files:
                 sf = pathlib.Path(root) / fn
-                if not is_link(sf) and not (target / rel / fn).exists():
+                if not is_link(sf) and not (dst_walk / rel / fn).exists():
                     raise RuntimeError(f"Merge verification failed for {target / rel / fn}")
         bak = link.parent / f".{link.name}.claude-hub-bak"
         if bak.exists() or is_link(bak):

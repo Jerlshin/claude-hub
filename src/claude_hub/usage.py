@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from claude_hub.auth import token_fingerprint
-from claude_hub.compat import IS_MACOS
+from claude_hub.compat import IS_MACOS, create_ssl_context, win_long_path
 from claude_hub.paths import atomic_write_text, locked, shared_dir
 
 DEFAULT_API_BASE = "https://api.anthropic.com"
@@ -481,7 +481,7 @@ def _fetch_oauth_usage_endpoint(
     )
     now = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=create_ssl_context()) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
@@ -692,7 +692,7 @@ def fetch_account_usage(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=create_ssl_context()) as resp:
             hdrs = dict(resp.headers.items())
             body = resp.read().decode("utf-8", errors="replace")
             return _parse_unified_headers(name, resp.status, hdrs, body, token_fp=fp)
@@ -1037,7 +1037,7 @@ def collect_local_usage_summary(reg: dict[str, Any]) -> dict[str, Any]:
     scratch_bytes = 0
     scratch_files = 0
     if tmpdir.is_dir():
-        for root, _, files in os.walk(tmpdir):
+        for root, _, files in os.walk(win_long_path(tmpdir)):
             for fn in files:
                 try:
                     scratch_bytes += (pathlib.Path(root) / fn).stat().st_size

@@ -191,3 +191,16 @@ def test_path_helpers_are_platform_neutral(tmp_path: pathlib.Path):
 
     assert decode_sanitized_cwd("") is None
     assert decode_sanitized_cwd("not-sanitized") is None
+
+
+def test_create_ssl_context_preserves_verification_without_x509_strict():
+    import ssl
+
+    from claude_hub.compat import create_ssl_context
+
+    ctx = create_ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        assert not (ctx.verify_flags & strict)
