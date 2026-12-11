@@ -407,8 +407,16 @@ def generate_shell_loaders(reg: dict[str, Any], *, home: pathlib.Path | None = N
     atomic_write_text(bash_path, posix_src, mode=0o644, newline="\n")
 
     # 3. PowerShell loader (Windows PowerShell 5.1 and PowerShell 7+ on any OS)
+    # PowerShell parses unquoted comma-separated tokens passed to a function (e.g.
+    # `claude-pool -a default,stockstar` or `claude --allowedTools Bash,Read`) as an
+    # Object[] element in $args; splatting @args directly flattens that array into separate
+    # native arguments. Rejoin array elements so comma lists stay a single argument.
     def ps_call(argv: list[str]) -> str:
-        return "& " + " ".join(_ps_quote(a) for a in argv) + " @args"
+        cmd = "& " + " ".join(_ps_quote(a) for a in argv) + " @__a"
+        return (
+            "$__a = __claudeHubArgs $args; "
+            f"if ($MyInvocation.ExpectingInput) {{ $input | {cmd} }} else {{ {cmd} }}"
+        )
 
     ps_lines = [
         *header,
@@ -416,6 +424,15 @@ def generate_shell_loaders(reg: dict[str, Any], *, home: pathlib.Path | None = N
         "$__claudeHubSep = [System.IO.Path]::PathSeparator",
         "if (-not (($env:PATH -split [regex]::Escape($__claudeHubSep)) -contains $__claudeHubBin)) {",
         "    $env:PATH = $__claudeHubBin + $__claudeHubSep + $env:PATH",
+        "}",
+        "",
+        "function global:__claudeHubArgs([object[]]$RawArgs) {",
+        "    $out = [System.Collections.Generic.List[string]]::new()",
+        "    foreach ($x in $RawArgs) {",
+        "        if ($x -is [array]) { [void]$out.Add(($x -join ',')) }",
+        "        elseif ($null -ne $x) { [void]$out.Add([string]$x) }",
+        "    }",
+        "    return ,$out.ToArray()",
         "}",
         "",
     ]
