@@ -28,6 +28,7 @@ Claude Code reads most state relative to `$CLAUDE_CONFIG_DIR` (or `~/.claude` wh
 | Entry | Why It Must Stay Isolated |
 |---|---|
 | `oauth_token`, `oauth_token.meta` | Per-account 1-year credentials (`0600`) |
+| `.credentials.json` | Claude Code's interactive login on Linux and Windows (the macOS equivalent lives in the Keychain) |
 | `.claude.json` (`~/.claude.json` for `default`) | Stores `oauthAccount`, organization UUIDs, and account-specific profile metadata |
 | `daemon/`, `daemon.lock`, `daemon.log`, `daemon.status.json` | Each profile runs its own background daemon supervisor keyed by `sha256(CLAUDE_CONFIG_DIR)[:8]` |
 | `sessions/` | Live PID descriptors and peer tokens for running processes |
@@ -39,7 +40,7 @@ Claude Code reads most state relative to `$CLAUDE_CONFIG_DIR` (or `~/.claude` wh
 
 ## 2. Persistent Cross-Account Scratchpad (`CLAUDE_CODE_TMPDIR`)
 
-Claude Code stores session scratchpads and background shell outputs in two locations under `{CLAUDE_CODE_TMPDIR || "/tmp"}/claude-{uid}/`:
+Claude Code stores session scratchpads and background shell outputs in two locations under `{CLAUDE_CODE_TMPDIR || "/tmp"}/claude-{uid}/` (on Windows, a `claude*` directory under `CLAUDE_CODE_TMPDIR` or `%TEMP%`):
 
 1. **Short-hash scratchpad**: `s/<12-digit-id>/scratchpad/` where `<12-digit-id>` is computed solely from `sessionId` (independent of `CLAUDE_CONFIG_DIR`):
    ```python
@@ -52,21 +53,26 @@ Because neither path depends on `CLAUDE_CONFIG_DIR`, exporting the same `CLAUDE_
 
 ### Runtime Safety Invariants Enforced by `claude-hub`
 
-- **Real directory, never a symlink**: Claude Code opens `CLAUDE_CODE_TMPDIR` with `O_NOFOLLOW` and refuses symlinks. Both `claude-profile` and `claude-hub sync` refuse symlinked tmpdirs.
-- **Strict ownership & mode (`0700`)**: Owned by `os.getuid()` with `0700` permissions.
-- **Unix domain socket path length (< 104 bytes on macOS)**: `claude-hub doctor` verifies that the longest socket path under `CLAUDE_CODE_TMPDIR` stays safely under macOS's `struct sockaddr_un.sun_path` 104-byte cap.
+- **Real directory, never a link**: Claude Code opens `CLAUDE_CODE_TMPDIR` with `O_NOFOLLOW` and refuses symlinks. Both launchers and `claude-hub sync` refuse symlinked (or junctioned) tmpdirs.
+- **Strict ownership & mode (`0700`)**: On macOS/Linux the directory must be owned by the current uid with `0700` permissions. On Windows it lives under the user profile, whose ACL already restricts it to the owner.
+- **Unix domain socket path length**: `claude-hub doctor` verifies that the longest socket path under `CLAUDE_CODE_TMPDIR` stays under `struct sockaddr_un.sun_path` (104 bytes on macOS, 108 on Linux; not applicable on Windows).
 
 ---
 
-## 3. Decoupled Per-Account Authentication (`claude-profile`)
+## 3. Decoupled Per-Account Authentication (`claude-profile` / `claude-hub launch`)
 
-The POSIX `/bin/sh` launcher installed at `~/.local/bin/claude-profile` runs before every `claude` invocation with sub-millisecond overhead:
+Two behavior-identical launchers exist, and the test suite runs every launcher scenario through both:
+
+- **macOS / Linux:** the POSIX `/bin/sh` launcher at `~/.local/bin/claude-profile` (sub-millisecond overhead). Each `claude-<account>` wrapper `exec`s it.
+- **Windows (and anywhere as a fallback):** the pure-Python launcher `claude-hub launch <account> [args…]`. The generated `claude-<account>.cmd` wrappers and PowerShell functions call it, and programmatic launches (handoff, pool, stop) on Windows call it in-process so arguments never pass through `cmd.exe` re-parsing. npm `claude.cmd` shims are resolved to the package's native binary for the same reason.
+
+Both launchers:
 
 1. **Eliminates global lock-in**: Runs `unset CLAUDE_CODE_OAUTH_TOKEN` unconditionally so no stale global env var can leak across accounts.
-2. **Preserves `default` semantics**: Unsets `CLAUDE_CONFIG_DIR` for `default` so Claude Code continues reading `~/.claude.json` and the default macOS Keychain entry (`Claude Code-credentials`), while named accounts export `CLAUDE_CONFIG_DIR="$HOME/.claude-<name>"` (`Claude Code-credentials-<sha256[:8]>`).
-3. **Coexistence of 1-year tokens and Keychain logins**:
-   - Normally reads `<profile>/oauth_token` and passes `CLAUDE_CODE_OAUTH_TOKEN` **only** into `exec claude`.
-   - Skips token injection when `--keychain`, `CLAUDE_AUTH_MODE=keychain`, `setup-token`, `auth login`, or `auth logout` is passed.
+2. **Preserves `default` semantics**: Unsets `CLAUDE_CONFIG_DIR` for `default` so Claude Code continues reading `~/.claude.json` and its default login, while named accounts export `CLAUDE_CONFIG_DIR="$HOME/.claude-<name>"`. Claude Code stores interactive logins in the macOS Keychain (`Claude Code-credentials[-<sha256[:8]>]`) or, on Linux and Windows, in `<config_dir>/.credentials.json`; claude-hub reads both (never logging them) for zero-cost usage checks.
+3. **Coexistence of 1-year tokens and interactive logins**:
+   - Normally reads `<profile>/oauth_token` and passes `CLAUDE_CODE_OAUTH_TOKEN` **only** into the launched Claude Code process.
+   - Skips token injection when `--login`/`--keychain`, `CLAUDE_AUTH_MODE=keychain`, `setup-token`, `auth login`, or `auth logout` is passed.
 
 ---
 
@@ -96,9 +102,33 @@ How live zero-restart switching and pooling work:
 For stopped sessions or pre-router / `--direct` processes whose API endpoint points directly to `api.anthropic.com`, `claude-handoff` provides safe cross-account process resumption:
 
 1. **Session & CWD Resolution**: Resolves full UUID, 8-char prefix, slot ID, or `latest` across all profiles' daemon rosters, active `sessions/*.json`, `jobs/*/state.json`, live router slots, and shared `projects/` transcripts (with greedy filesystem path decoding if a transcript was pruned).
-2. **Live Child Shell & Monitor Inspection**: Scans active child processes of both `FG-LIVE` and `BG-LIVE` Claude PIDs via a single `ps` pass, unwrapping Claude Code's shell-snapshot boilerplate to detect and classify active background shells and monitors (excluding MCP servers).
-3. **Legacy Scratchpad Sync & Continuity Snapshots**: Copies newer scratchpad files from `/private/tmp/claude-<uid>/` into `~/.claude-shared/tmp/` (APFS CoW on macOS). When `--stop-source` is used on a non-routed session with active shells/monitors, writes `handoff-continuity-<id>.md` into the shared scratchpad with every running PID and exact command before stopping.
+2. **Live Child Shell & Monitor Inspection**: Scans active child processes of both `FG-LIVE` and `BG-LIVE` Claude PIDs via a single process-table pass (`/proc` on Linux, `ps` on macOS, CIM/Toolhelp32 on Windows), unwrapping Claude Code's shell-snapshot boilerplate to detect and classify active background shells and monitors (excluding MCP servers).
+3. **Legacy Scratchpad Sync & Continuity Snapshots**: Copies newer scratchpad files from the OS temp root (`/private/tmp/claude-<uid>/`, `/tmp/claude-<uid>/`, or `%TEMP%\claude`) into `~/.claude-shared/tmp/` (APFS copy-on-write on macOS). When `--stop-source` is used on a non-routed session with active shells/monitors, writes `handoff-continuity-<id>.md` into the shared scratchpad with every running PID and exact command before stopping.
 4. **In-Flight Shell & FG Protection**:
    - Live BG/FG sessions with active shells/monitors are kept alive and safely forked (`--fork-session` + pinned `CLAUDE_CODE_TASK_LIST_ID`) unless `--stop-source` is explicitly passed.
    - Quota-blocked BG workers with **0** in-flight child commands are cleanly stopped before resuming the exact session ID.
 5. **Background Adoption (`claude-adopt` / `--bg --attach`)**: Launches `--bg --resume <session-id>` on the target account's daemon with preserved `respawnFlags` (`--model`, `--effort`, `--permission-mode`) and immediately attaches your terminal.
+
+---
+
+## 6. Cross-Platform Design
+
+All OS-specific behavior lives in one module, `claude_hub/compat.py`, so the rest of the code base is platform-neutral.
+
+| Concern | macOS / Linux | Windows |
+|---|---|---|
+| Shared directory links | symlinks | symlinks with Developer Mode, otherwise NTFS junctions (no privilege needed) |
+| Shared `history.jsonl` | symlink | symlink, otherwise a hard link (append-only file, so it stays in sync) |
+| Account wrappers | `/bin/sh` scripts exporting a hint for locating `claude-hub` | `.cmd` files calling `claude-hub launch` |
+| Process liveness | `kill(pid, 0)` plus zombie check | `OpenProcess` + `GetExitCodeProcess` (never `os.kill(pid, 0)`, which sends `CTRL_C_EVENT` on Windows) |
+| Process table | `/proc` (Linux), `ps` (macOS) | `Get-CimInstance Win32_Process`, falling back to Toolhelp32 |
+| Stopping sessions | `SIGTERM`, then `SIGKILL` with `--kill` | `TerminateProcess` |
+| Cross-process locks | `fcntl.flock` | `msvcrt.locking` |
+| Router port binding | `SO_REUSEADDR` | `SO_EXCLUSIVEADDRUSE` (Windows `SO_REUSEADDR` would allow port sharing) |
+| Detached router daemon | new session (`setsid`) | `DETACHED_PROCESS` + new process group |
+| Process hand-off | `execvpe` | foreground child process with Ctrl+C delegated to it |
+| Console | ANSI colors | UTF-8 output and virtual-terminal colors enabled automatically |
+
+Every launch path (`claude-hub launch`, `.cmd` wrappers, PowerShell functions, `/bin/sh` wrappers) resolves the `claude-hub` entry point dynamically, so `uv tool`, `pipx`, `pip --user`, editable installs and plain `python -m claude_hub` all work without assuming `~/.local/bin/claude-hub`.
+
+Deleting a profile (`claude-hub remove --delete-dir`) removes links and junctions before deleting files, so the operation can never recurse into `~/.claude-shared` (a real risk on Windows with Python < 3.12, whose `shutil.rmtree` follows junctions).

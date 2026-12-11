@@ -24,16 +24,42 @@ body:
         3. See error...
     validations:
       required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - WSL
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: shell
+    attributes:
+      label: Shell
+      options:
+        - zsh
+        - bash
+        - fish
+        - PowerShell
+        - cmd.exe
+        - Git Bash
+        - Other
+    validations:
+      required: true
   - type: textarea
     id: environment
     attributes:
-      label: Environment
-      description: Output of `claude-hub --version`, `claude --version`, OS, and shell (Fish/Zsh/Bash).
+      label: Versions & install method
+      description: Output of `claude-hub --version`, `claude --version`, `python --version`, and how you installed claude-hub (uv, pipx, pip).
       placeholder: |
-        - claude-hub: v0.2.0
+        - claude-hub: 0.3.0
         - Claude Code: 2.1.x
-        - OS: macOS / Ubuntu
-        - Shell: zsh / fish / bash
+        - Python: 3.12
+        - Installed via: uv tool install
     validations:
       required: true
   - type: textarea

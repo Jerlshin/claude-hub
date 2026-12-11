@@ -105,21 +105,24 @@ If an account's token expires or is revoked server-side (`✕ REVOKED` in `claud
 claude-hub token team
 
 # Or non-interactive from stdin / file (useful when minted on another host)
-pbpaste | claude-hub token team --from-stdin
+pbpaste | claude-hub token team --from-stdin          # macOS
+xclip -o | claude-hub token team --from-stdin         # Linux (X11)
+Get-Clipboard | claude-hub token team --from-stdin    # Windows PowerShell
+claude-hub token team --file ./token.txt              # any OS
 ```
 
 `claude-hub token` validates format, blocks accidental duplicate pastes across accounts, writes `0600` `oauth_token` + `oauth_token.meta`, and immediately invalidates any cached `REVOKED` probe status.
 
 ---
 
-## 4. Switching Between 1-Year Token and Interactive Keychain Login
+## 4. Switching Between 1-Year Token and Interactive Login
 
-Both auth methods coexist per profile without overwriting each other:
+Both auth methods coexist per profile without overwriting each other. The interactive login lives in the macOS Keychain, or in `<profile>/.credentials.json` on Linux and Windows:
 
 ```bash
 claude-work                    # Uses ~/.claude-work/oauth_token (1-year token)
-claude-work --keychain         # Uses ~/.claude-work Keychain OAuth login for this run
-claude-work auth login         # Interactive Keychain login (automatically skips oauth_token)
+claude-work --login            # Uses the profile's interactive login for this run (alias: --keychain)
+claude-work auth login         # Interactive login (automatically skips oauth_token)
 ```
 
 ---
@@ -130,7 +133,7 @@ claude-work auth login         # Interactive Keychain login (automatically skips
 # Add a new profile
 claude-hub add client-x dev@client-x.io --priority 2
 claude-hub token client-x
-source ~/.config/fish/config.fish   # or ~/.zshrc / ~/.bashrc
+exec $SHELL                         # macOS / Linux  (PowerShell: . $PROFILE)
 
 # Adjust --to auto fallback order (lower number = picked first)
 claude-hub priority client-x 1
@@ -143,9 +146,20 @@ claude-hub remove client-x
 
 ## 6. IDE, T3 Code, and Automation Integration
 
-Because `claude-hub sync` writes standalone POSIX executables into `~/.local/bin/claude-<profile>`, tools that spawn Claude Code without loading your interactive shell (such as T3 Code, cron jobs, CI runners, or subagents) work automatically by pointing their binary path to:
+Because `claude-hub sync` writes standalone executables into `~/.local/bin`, tools that spawn Claude Code without loading your interactive shell (IDEs, T3 Code, cron jobs, Task Scheduler, CI runners, or subagents) work automatically by pointing their binary path to:
 
-- `~/.local/bin/claude-default`
-- `~/.local/bin/claude-<name>`
+- `~/.local/bin/claude-default` / `~/.local/bin/claude-<name>` (macOS & Linux)
+- `%USERPROFILE%\.local\bin\claude-default.cmd` / `claude-<name>.cmd` (Windows)
+- or, on any OS, the portable form: `claude-hub launch <name> [claude args…]`
 
 For scripting and status bars, pass `--json` to `claude-hub status`, `claude-hub sessions`, `claude-hub doctor`, or `claude-hub handoff --dry-run`.
+
+---
+
+## 7. Windows Tips
+
+- **Install & PATH:** `scripts/install.ps1` installs claude-hub and adds `%USERPROFILE%\.local\bin` to your user `PATH`, so the `claude-<name>.cmd` wrappers work from `cmd.exe`, PowerShell, Windows Terminal and IDEs.
+- **PowerShell functions:** `claude-hub init --install-shell --shell powershell` hooks your `$PROFILE` with `claude.ps1`, which defines `claude`, `claude-<name>`, `claude-pool`, `claude-switch`, etc. If profiles are blocked, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+- **Special characters:** prefer the PowerShell functions (or `claude-hub launch <name> …`) over `.cmd` wrappers when passing prompts that contain `%`, `^`, `&` or quotes: they bypass `cmd.exe` argument re-parsing entirely.
+- **Symlinks vs. junctions:** with Developer Mode on, shared state uses symlinks; otherwise junctions and a hard-linked `history.jsonl`. `claude-hub doctor` accepts both, and `claude-hub sync` repairs anything Claude Code replaced.
+- **Git Bash / MSYS2:** source `~/.claude-shared/shell/claude.bash`; it calls the Python launcher with Windows paths.

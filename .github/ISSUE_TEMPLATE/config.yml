@@ -3,3 +3,6 @@ contact_links:
   - name: Security Vulnerability Report
     url: https://github.com/Jerlshin/claude-hub/security/advisories/new
     about: Report credential or permission issues privately via GitHub Security Advisories.
+  - name: Questions & Ideas
+    url: https://github.com/Jerlshin/claude-hub/discussions
+    about: Ask questions and share workflows in GitHub Discussions.

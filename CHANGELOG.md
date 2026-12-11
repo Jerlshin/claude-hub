@@ -2,6 +2,34 @@
 
 All notable changes to `claude-hub` will be documented in this file.
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Native Windows support**: `.cmd` account and shortcut wrappers, a pure-Python launcher (`claude-hub launch <account> [args…]`) that mirrors the POSIX `claude-profile` launcher exactly, PowerShell loader (`claude.ps1`) with `$PROFILE` hooks (`--shell powershell`/`pwsh`), Git Bash support, and NTFS junction / hard-link fallbacks when symlinks need Developer Mode.
+- **`scripts/install.ps1`** one-command Windows installer (uv → pipx → pip) that also puts `%USERPROFILE%\.local\bin` on the user `PATH`.
+- **Cross-platform compatibility layer** (`claude_hub.compat`): process liveness, process table (`/proc`, `ps`, CIM/Toolhelp32), termination, detached daemons, file locks (`fcntl`/`msvcrt`), link handling, link-safe deletion and console setup.
+- **Install-method-agnostic wrappers**: generated wrappers and loaders locate `claude-hub` dynamically (uv tool, pipx, pip `--user`, editable installs or `python -m claude_hub`) instead of assuming `~/.local/bin/claude-hub`.
+- Linux/Windows `.credentials.json` interactive logins are recognized for status, pooling, handoff eligibility and zero-cost usage checks; `--login` alias for `--keychain`.
+- `claude-hub doctor` reports platform/Python details, the resolved `claude-hub` entry point, `PATH` setup, PowerShell hooks and PowerShell/Windows token exports.
+- CI now tests Windows, macOS and Linux on Python 3.10 – 3.14, parse-checks the PowerShell installer and smoke-tests the CLI.
+
+### Fixed
+- `claude-hub remove --delete-dir` could follow Windows junctions into `~/.claude-shared` on Python < 3.12; deletion is now link-safe and refuses protected directories (home, shared state, default profile, bin dir).
+- Router: a failure after the response started streaming wrote a second HTTP status line into the stream; it now closes the connection cleanly instead.
+- Router: malformed control payloads (non-numeric thresholds, bad PIDs, non-object JSON, invalid chunked framing or `Content-Length`) crashed the request thread instead of returning HTTP 400; control bodies are size-capped.
+- Router: non-ASCII secrets raised `TypeError` in the constant-time comparison; compressed `401` bodies are now decoded before revocation detection; the daemon falls back to another port if its port is taken at bind time and reports early startup crashes.
+- Router: Windows `SO_REUSEADDR` allowed another process to bind the same port; `SO_EXCLUSIVEADDRUSE` is used instead.
+- Usage: an expired-scope login token was reported as "no token" instead of falling back to header telemetry; concurrent CLI and router cache writes could drop each other's accounts (now serialized with file locks).
+- Probe and usage dashboards no longer abort when one account's probe raises.
+- `pid_alive` crashed on out-of-range PIDs, and `terminate_process` now refuses `0`/`-1` (which would signal a whole process group or every user process).
+- Relative `CLAUDE.md` symlinks were misdetected; subprocess timeouts in `claude-stop` raised uncaught exceptions; `claude-hub token` crashed without a TTY; a corrupt `accounts.json` produced a traceback instead of a clear error.
+- Default-account credential detection checked the wrong `.claude.json` path during pooling and `--to auto` selection.
+- `claude-sessions --cwd` now compares paths case-insensitively on Windows; scratchpad counting tolerates unreadable directories.
+
+### Changed
+- Version is now single-sourced from `claude_hub/__init__.py`; the package ships `py.typed`.
+- `launch`, `exec` and `hub` are reserved account names.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
