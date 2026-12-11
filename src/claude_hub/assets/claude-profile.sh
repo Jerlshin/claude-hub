@@ -15,7 +15,7 @@
 #   4. Sets CLAUDE_CODE_TMPDIR to a real (non-symlink) 0700 persistent shared scratchpad dir.
 #   5. Routes API traffic through the local loopback `claude-hub` router (unless --direct,
 #      CLAUDE_HUB_PROXY=0, or an external custom ANTHROPIC_BASE_URL is set) so running
-#      sessions support 0ms live account switching, proactive pre-limit rotation (default 96%),
+#      sessions support live account switching without a restart, proactive pre-limit rotation (default 96%),
 #      and automatic HTTP 429/401 failover.
 #   6. Passes --dangerously-skip-permissions by default for interactive/resumed sessions
 #      (opt out anytime with --safe-permissions or CLAUDE_HUB_SKIP_PERMISSIONS=0).

@@ -181,7 +181,14 @@ def test_cli_usage_pretty_json_local_and_help(isolated_env, mock_anthropic_serve
     # Rich grouped help on no-args, -h, `help`, and `help usage`
     assert main([]) == 0
     h1 = capsys.readouterr().out
-    assert "DAILY WORKFLOW" in h1 and "claude-usage" in h1 and "EXAMPLES" in h1
+    assert "POOL, SWITCH & QUOTAS" in h1 and "claude-usage" in h1 and "EXAMPLES" in h1
+    for stale in ("0ms", "Keychain login", "ZERO"):
+        assert stale not in h1
+    from claude_hub.cli import render_help_overview
+
+    plain = render_help_overview(Theme(color=False))
+    too_wide = [ln for ln in plain.splitlines() if len(ln) > 100]
+    assert not too_wide, too_wide
 
     assert main(["help", "usage"]) == 0
     h2 = capsys.readouterr().out

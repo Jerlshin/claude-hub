@@ -185,3 +185,19 @@ def test_resolve_windows_shim_prefers_native_binary(tmp_path: pathlib.Path):
     native.write_bytes(b"MZ")
     assert resolve_windows_shim(str(shim)) == [str(native)]
     assert resolve_windows_shim(str(tmp_path / "claude.exe")) == [str(tmp_path / "claude.exe")]
+
+
+def test_launch_help_is_reachable_everywhere(capsys):
+    """`claude-hub launch` bypasses argparse, so its help must be wired up explicitly."""
+    from claude_hub.cli import main
+
+    assert main(["launch", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "--safe-permissions" in out and "--login" in out and "CLAUDE_HUB_PROXY" in out
+
+    assert main(["help", "launch"]) == 0
+    assert capsys.readouterr().out == out
+
+    assert main(["launch"]) == 2
+    err = capsys.readouterr().err
+    assert "usage: claude-hub launch" in err

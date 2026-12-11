@@ -567,7 +567,7 @@ def build_live_switch_plan(
             pool_accounts=parsed_pool,
             switch_threshold=norm_thresh,
             policy=policy,
-            notices=[f"Will live-switch {len(alive_slots)} active routed session(s) with 0ms downtime."],
+            notices=[f"Will live-switch {len(alive_slots)} active routed session(s) in place (no restart)."],
         )
 
     sess = resolve_session(reg, session_query, live_sessions, cwd=cwd)
@@ -808,7 +808,7 @@ def build_pool_plan(
     pool_label = "all accounts" if all_mode else ", ".join(pool_names)
     notices.append(
         f"Unified pool active ({pool_label}) — auto-rotates at {int(round(eff_threshold))}% "
-        f"using `{eff_policy}` expiry-aware scheduling (0ms downtime, monitors & shells stay alive)."
+        f"using `{eff_policy}` expiry-aware scheduling (no restart; monitors & shells stay alive)."
     )
     if not safe_permissions:
         notices.append("Launching with --dangerously-skip-permissions (default; pass --safe-permissions to opt out).")
@@ -985,7 +985,7 @@ def build_handoff_plan(
         badge = format_live_children_badge(live_shells, live_monitors)
         kept = f" ({badge}, scratchpad & context untouched)" if badge else " (process, scratchpad & context untouched)"
         notices.append(
-            f"Live-routed session detected — switching in-place with 0ms downtime{kept}. "
+            f"Live-routed session detected — switching in place without a restart{kept}. "
             f"Pass `--restart` to relaunch a new Claude process instead."
         )
         return HandoffPlan(

@@ -140,91 +140,107 @@ def _format_compact_quota(u: AccountUsage, theme: Theme) -> str:
 def render_help_overview(theme: Theme) -> str:
     w = min(term_width(), 100)
     rule = theme.dim("─" * min(w, 90))
+    wrapper = "claude-<acct>.cmd" if IS_WINDOWS else "claude-<acct>"
+    reload_hint = ". $PROFILE" if IS_WINDOWS else "exec $SHELL"
+    shell_flag = " --shell powershell" if IS_WINDOWS else ""
 
     def row(cmd: str, shortcut: str, desc: str) -> str:
-        c_col = theme.cyan_bold(cmd.ljust(22))
+        c_col = theme.cyan_bold(cmd.ljust(24))
         s_col = theme.dim(shortcut.ljust(17)) if shortcut else " " * 17
         return f"  {c_col} {s_col} {desc}"
 
+    def section(title: str, note: str = "") -> str:
+        return f"{theme.bold(title)}" + (f"  {theme.dim(note)}" if note else "")
+
+    def ex(cmd: str, comment: str = "") -> str:
+        line = f"     {theme.dim('$')} {theme.cyan(cmd)}"
+        if not comment:
+            return line
+        if len(cmd) > 44:  # long command: put the comment on its own line
+            return f"{line}\n{' ' * 9}{theme.dim('# ' + comment)}"
+        return f"{line}{' ' * (46 - len(cmd))}{theme.dim('# ' + comment)}"
+
+    def heading(text: str) -> str:
+        return f"  {theme.green_bold(text)}"
+
     lines = [
         f"{theme.bold('claude-hub')}  {theme.dim(f'v{__version__}')}  "
-        f"{theme.dim('— zero-restart multi-account switching, shared state & session handoff for Claude Code')}",
+        f"{theme.dim('— one pool, every account, zero restarts · macOS · Linux · Windows')}",
         rule,
         "",
-        f"{theme.bold('USAGE')}",
+        section("USAGE"),
         f"  {theme.cyan('claude-hub')} {theme.dim('[--color auto|always|never]')} {theme.bold('<command>')} {theme.dim('[options]')}",
+        f"  {theme.cyan('claude-hub launch')} {theme.bold('<account>')} {theme.dim('[claude args…]')}"
+        f"     {theme.dim(f'(same as {wrapper})')}",
         "",
-        f"{theme.bold('DAILY WORKFLOW — UNIFIED POOL, LIVE SWITCHING & QUOTAS')}  {theme.dim('(0ms swap — monitors & shells stay alive)')}",
-        row("pool [-a a,b]", "claude-pool", "Launch unified station pooling all (or selected) accounts seamlessly"),
-        row("switch [ID] --to <X>", "claude-switch", "Hot-swap a live session's account or pool in place (0ms downtime!)"),
-        row("router [action]", "claude-router", "Local loopback router: status, failover, threshold (96%) & policy"),
-        row("usage [--watch]", "claude-usage", "Unified fleet pool, 5h & 7d quota graph, both resets & best account"),
-        row("status [--probe]", "claude-accounts", "Account overview, auth mode, live sessions, router & quota status"),
-        row("sessions [--all]", "claude-sessions", "Live/BG/recent sessions, routing (⚡), shells/monitors & scratchpads"),
+        section("SET UP"),
+        row("init [--install-shell]", "", "Discover profiles, build shared state & wrappers"),
+        row("add <name> [email]", "", "Create an account profile and its wrapper"),
+        row("token <account>", "", "Mint or store the account's 1-year setup-token (0600)"),
+        row("launch <acct> [args]", wrapper, "Run Claude Code as an account; args pass through"),
         "",
-        f"{theme.bold('SESSION HANDOFF & LIFECYCLE')}  {theme.dim('(for stopped, --direct, or cross-terminal handoffs)')}",
-        row("handoff [ID] --to <X>", "claude-handoff", "Live-switch if routed, or resume/fork on another account"),
-        row("adopt [ID] --to <X>", "claude-adopt", "Resume/move a session into target background daemon & attach"),
-        row("stop <ID...>", "claude-stop", "Gracefully stop live BG/FG session(s) (protects running shells)"),
+        section("POOL, SWITCH & QUOTAS", "(sessions keep running: shells, monitors & context stay alive)"),
+        row("pool [-a a,b]", "claude-pool", "One session backed by all (or selected) accounts"),
+        row("switch [ID] --to <X>", "claude-switch", "Move a running session to another account in place"),
+        row("usage [--watch]", "claude-usage", "Fleet capacity, 5h/7d quota graph & recommendation"),
+        row("status [--probe]", "claude-accounts", "Accounts, auth source, live sessions & quota status"),
+        row("sessions [--all]", "claude-sessions", "Sessions, routing (⚡), running shells & monitors"),
+        row("router [action]", "claude-router", "Loopback router: status, failover, threshold & policy"),
         "",
-        f"{theme.bold('ACCOUNT LIFECYCLE')}",
-        row("init [--install-shell]", "", "Auto-discover ~/.claude* profiles & bootstrap shared state"),
-        row("add <name> [email]", "", "Provision a new account profile, shared links & shell wrapper"),
-        row("remove <name>", "", "Unregister a profile (keeps ~/.claude-<name> by default)"),
-        row("priority <name> <n>", "", "Set fallback priority order for --to auto (lower = picked first)"),
-        row("token <account>", "", "Mint or store a 0600 1-year setup-token (with dedup guard)"),
+        section("HAND OFF & STOP", "(for sessions that are stopped or not routed)"),
+        row("handoff [ID] --to <X>", "claude-handoff", "Live-switch if routed, else resume/fork elsewhere"),
+        row("adopt [ID] --to <X>", "claude-adopt", "Resume in another account's background daemon"),
+        row("stop <ID...>", "claude-stop", "Stop sessions by ID (protects running shells)"),
         "",
-        f"{theme.bold('MAINTENANCE & DIAGNOSTICS')}",
-        row("sync", "", "Reconcile shared links, persistent tmpdir, wrappers & shell loaders"),
-        row("launch <acct> [args]", "claude-<acct>", "Run Claude Code as an account (portable launcher; args pass through)"),
-        row("doctor [--fix|--probe]", "", "Audit tmpdir 0700/UDS, router perms, RC hygiene, links & MCP parity"),
-        row("help [command]", "", "Show this guide or detailed help & examples for any subcommand"),
+        section("MAINTENANCE"),
+        row("remove <name>", "", "Unregister an account (keeps its profile dir)"),
+        row("priority <name> <n>", "", "Fallback order for --to auto (lower = preferred)"),
+        row("sync", "", "Repair links, scratchpad, wrappers & shell loaders"),
+        row("doctor [--fix|--probe]", "", "Audit links, permissions, PATH, router & secrets"),
+        row("help [command]", "", "This overview, or full help for one command"),
         "",
-        f"{theme.bold('EXAMPLES — HOW TO USE THE UNIFIED POOL & SWITCH SEAMLESSLY')}",
+        section("EXAMPLES"),
         "",
-        f"  {theme.green_bold('1. Unified Pool Station — share ALL (or 2-3 chosen) accounts automatically')}",
-        f"     {theme.dim('Starts Claude Code with --dangerously-skip-permissions by default and connects to the')}",
-        f"     {theme.dim('local 127.0.0.1 router. Proactively rotates BEFORE hitting 100% (default: 96% on 5h or 7d)')}",
-        f"     {theme.dim('and prioritizes spending tokens expiring soonest (`smart` policy) — 0ms downtime:')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-pool')}                              {theme.dim('# Pool ALL healthy accounts automatically')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-pool -a work,backup')}               {theme.dim('# Interchangeably pool just work + backup')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-pool -a work,backup,team --threshold 95')}",
-        f"       {theme.dim('# Pool 3 accounts & pre-emptively rotate at 95% before hitting the limit')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-pool --resume 3e9e32c0')}            {theme.dim('# Resume an existing session inside the pool')}",
+        heading("1. First run"),
+        ex(f"claude-hub init --install-shell{shell_flag}", "discover profiles, hook your shell"),
+        ex(reload_hint, "reload the shell"),
+        ex("claude-hub add work you@company.com", "add another account"),
+        ex("claude-hub token work", "1-year token (or: claude-work auth login)"),
         "",
-        f"  {theme.green_bold('2. Manual 0ms live switching (keeps monitors, background shells & scratchpad alive)')}",
-        f"     {theme.dim('Every `claude` / `claude-<acct>` / `claude-pool` session shows ⚡ in `claude-sessions`:')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-usage')}                             {theme.dim('# Unified fleet capacity + 5h/7d bar graph')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-sessions')}                          {theme.dim('# See live sessions (⚡), shells & monitors')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-switch 3e9e32c0 --to backup')}       {theme.dim('# Instant 0ms switch to backup (no restart!)')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-switch --to auto')}                  {theme.dim('# Auto-pick best expiry-aware account')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-switch 3e9e32c0 --pool work,backup')}",
-        f"       {theme.dim('# Restrict a running session to auto-rotate between work & backup live')}",
+        heading("2. Pool accounts in one session"),
+        f"     {theme.dim('Rotates to the next account before a cap is hit (default 96% of the 5h or 7d window),')}",
+        f"     {theme.dim('spends the quota that resets soonest first (smart policy) and retries 429/401s:')}",
+        ex("claude-pool", "every healthy account"),
+        ex("claude-pool -a work,backup --threshold 95", "only these accounts, rotate at 95%"),
+        ex("claude-pool --resume 3e9e32c0", "continue an existing session in the pool"),
         "",
-        f"  {theme.green_bold('3. Smart auto-rotation tuning (expiry-first policy & proactive threshold)')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-router status')}                     {theme.dim('# Inspect port, threshold, policy & live slots')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-router threshold 96')}               {theme.dim('# Pre-switch before 100% cap (50-99, default 96)')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-router policy smart')}               {theme.dim('# smart (expiry-first) | headroom | priority')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-router failover on')}                {theme.dim('# Enable proactive + 429 auto-failover (or `off`)')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-router logs')}                       {theme.dim('# View proactive switches & 429 failovers')}",
+        heading("3. Watch quotas and switch a running session"),
+        ex("claude-usage --watch", "live 5h/7d dashboard"),
+        ex("claude-sessions", "⚡ marks live-switchable sessions"),
+        ex("claude-switch 3e9e32c0 --to backup", "next request bills to backup"),
+        ex("claude-switch --to auto", "best account for the latest session"),
+        ex("claude-switch 3e9e32c0 --pool work,backup", "limit its rotation pool"),
         "",
-        f"  {theme.green_bold('4. Legacy / --direct / stopped sessions (process handoff)')}",
-        f"     {theme.dim('If a session started before the router or with `--direct`, use `claude-handoff`:')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-handoff 3e9e32c0 --to backup --fork')}",
-        f"       {theme.dim('# Keeps old window + its running shells/monitors alive; opens forked copy on backup')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-handoff 3e9e32c0 --to backup --stop-source')}",
-        f"       {theme.dim('# Saves shell/monitor commands to scratchpad, stops old window & resumes exact ID')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-adopt 3e9e32c0 --to backup')}        {theme.dim('# Resume inside target background daemon & attach')}",
+        heading("4. Tune the router"),
+        ex("claude-router status", "port, threshold, policy & live slots"),
+        ex("claude-router threshold 96", "pre-switch threshold (50-99)"),
+        ex("claude-router policy smart", "smart | headroom | priority"),
+        ex("claude-router failover on", "proactive + 429/401 failover (or off)"),
         "",
-        f"  {theme.green_bold('5. Permissions default & per-account launch flags')}",
-        f"     {theme.dim('All launchers pass `--dangerously-skip-permissions` by default (override anytime):')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-work --safe-permissions')}           {theme.dim('# Opt out & prompt for tool permissions')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-pool --safe-permissions')}           {theme.dim('# Unified pool with standard permission prompts')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-work --keychain')}                   {theme.dim('# Use Keychain login instead of 1-year token')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-work --direct')}                     {theme.dim('# Bypass local router for this invocation')}",
-        f"     {theme.dim('$')} {theme.cyan('claude-hub doctor --fix --probe')}          {theme.dim('# Auto-repair links/perms & probe every profile')}",
+        heading("5. Sessions started with --direct, or already stopped"),
+        ex("claude-handoff 3e9e32c0 --to backup --fork", "keep the old window, continue on backup"),
+        ex("claude-handoff 3e9e32c0 --to backup --stop-source", "note running shells, stop, resume"),
+        ex("claude-adopt 3e9e32c0 --to backup", "resume in backup's background daemon"),
         "",
-        theme.dim("Run `claude-hub help <command>` or `claude-hub <command> -h` for full options & examples."),
+        heading("6. Launch flags (any claude-<acct> wrapper or claude-hub launch)"),
+        f"     {theme.dim('Sessions start with --dangerously-skip-permissions unless you opt out:')}",
+        ex("claude-work --safe-permissions", "keep permission prompts (also: claude-pool)"),
+        ex("claude-work --login", "interactive login instead of the 1-year token"),
+        ex("claude-work --direct", "bypass the router for this run"),
+        ex("claude-hub doctor --fix --probe", "repair the setup and check every account"),
+        "",
+        theme.dim("Run `claude-hub help <command>` or `claude-hub <command> -h` for every option."),
+        theme.dim("Docs & troubleshooting: https://github.com/Jerlshin/claude-hub"),
     ]
     return "\n".join(lines)
 
@@ -233,6 +249,11 @@ def cmd_help(args: argparse.Namespace, parser: argparse.ArgumentParser, subparse
     theme = _make_theme(args)
     topic = getattr(args, "topic", None)
     if topic:
+        if topic in ("launch", "exec"):
+            from claude_hub.launcher import launch_help_text
+
+            print(launch_help_text())
+            return 0
         if topic in subparsers:
             subparsers[topic].print_help()
             return 0
@@ -1189,7 +1210,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 
     print(
         theme.dim(
-            "\nTip: `claude-switch <id> --to auto` (0ms live if ⚡) · "
+            "\nTip: `claude-switch <id> --to auto` (in place, no restart, if ⚡) · "
             "`claude-handoff <id> --to auto` · `claude-stop <id>`"
         )
     )
@@ -1320,7 +1341,7 @@ def cmd_pool(args: argparse.Namespace) -> int:
         items = [
             ("Pool", pool_str),
             ("Starting", f"{theme.green_bold(plan.initial_account)}  {theme.dim(f'({plan.selection_reason})')}"),
-            ("Auto-rotate", f"at {theme.bold(f'{int(round(plan.switch_threshold))}%')}  {theme.dim(f'· policy: {plan.policy} · 0ms live swap')}"),
+            ("Auto-rotate", f"at {theme.bold(f'{int(round(plan.switch_threshold))}%')}  {theme.dim(f'· policy: {plan.policy} · live switch, no restart')}"),
             ("Permissions", perms_str),
             ("Workspace", short_path(plan.cwd, home)),
         ]
@@ -1390,7 +1411,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
                 ("Session", f"{theme.cyan_bold(plan.short_id)}  {theme.dim(plan.session_id or 'all active routed')}"),
                 ("From", f"{plan.source_account or '·'}  {theme.dim(f'({plan.source_mode})')}"),
                 ("To", f"{theme.green_bold(plan.target_account)}  {theme.dim(plan.target_email)}"),
-                ("Router", f"127.0.0.1:{plan.router_port}  {theme.dim('(0ms live swap — no restart)')}"),
+                ("Router", f"127.0.0.1:{plan.router_port}  {theme.dim('(live switching — no restart)')}"),
             ]
             if plan.pid:
                 items.append(("Process", f"pid {plan.pid}  {theme.dim(short_path(plan.cwd, home))}"))
@@ -1427,7 +1448,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
     if plan.switch_all:
         print(
             f"{theme.green_bold('✓')} Live-switched {theme.bold(str(len(switched_list)))} routed session(s) "
-            f"→ {theme.green_bold(plan.target_account)} {theme.dim('(0ms downtime — no restart)')}"
+            f"→ {theme.green_bold(plan.target_account)} {theme.dim('(in place — no restart)')}"
         )
         for sw in switched_list:
             sid_s = (sw.get("session_id") or sw.get("slot") or "")[:8]
@@ -1438,7 +1459,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         print(
             f"{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}{theme.dim(pid_s)}: "
             f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
-            f"{theme.dim(f'(0ms downtime{kept})')}"
+            f"{theme.dim(f'(no restart{kept})')}"
         )
         print(theme.dim("  Next API call in that Claude session will automatically use the new account."))
     return 0
@@ -1706,7 +1727,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             return 0
     else:
         if plan.live_switch:
-            mode_str = theme.green_bold("live hot-swap (0ms downtime — no restart)")
+            mode_str = theme.green_bold("live switch in place (no restart)")
         else:
             mode_str = "background + attach" if plan.attach else ("background" if plan.bg else "foreground")
             if plan.fork:
@@ -1749,7 +1770,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         print(
             f"\n{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}: "
             f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
-            f"{theme.dim('(0ms downtime — monitors, shells & context untouched)')}"
+            f"{theme.dim('(no restart — monitors, shells & context unaffected)')}"
         )
     return rc
 
@@ -1957,7 +1978,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p = argparse.ArgumentParser(
         prog="claude-hub",
         add_help=False,
-        description="Unified multi-account infrastructure, shared state, and seamless session handoff for Claude Code.",
+        description="One pool, every account, zero restarts: multi-account Claude Code on macOS, Linux and Windows.",
     )
     p.add_argument("-h", "--help", action="store_true", help="Show help message")
     p.add_argument("-V", "--version", action="version", version=f"claude-hub {__version__}")
@@ -1987,29 +2008,36 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "help",
         help="Show usage guide or detailed help for a subcommand",
         description="Display the claude-hub workflow overview or detailed help and examples for a specific subcommand.",
-        epilog="Examples:\n  claude-hub help\n  claude-hub help switch\n  claude-hub help router\n  claude-hub help handoff",
+        epilog="Examples:\n  claude-hub help\n  claude-hub help pool\n  claude-hub help switch\n  claude-hub help launch",
     )
-    p_hl.add_argument("topic", nargs="?", default=None, help="Subcommand to inspect (e.g. switch, router, handoff)")
+    p_hl.add_argument("topic", nargs="?", default=None, help="Command to explain (e.g. pool, switch, launch, router)")
 
     # init
     p_in = _add_sub(
         "init",
-        help="Auto-discover existing ~/.claude* profiles and bootstrap claude-hub",
+        help="Discover existing ~/.claude* profiles and set up shared state, wrappers and shell hooks",
         description=(
-            "Auto-discover ~/.claude and ~/.claude-* profiles, unify 17 shared state entries into\n"
-            "~/.claude-shared/, configure persistent CLAUDE_CODE_TMPDIR, and generate wrappers."
+            "Discover ~/.claude and ~/.claude-* profiles, merge their 17 shared entries (projects,\n"
+            "tasks, plans, skills, history, …) into ~/.claude-shared/ without overwriting anything,\n"
+            "set up the persistent CLAUDE_CODE_TMPDIR scratchpad, and write claude-<account> wrappers\n"
+            "(.cmd on Windows). Safe to re-run: an existing setup is just re-synced."
         ),
-        epilog="Examples:\n  claude-hub init --install-shell\n  claude-hub init --exclude old-profile --json",
+        epilog=(
+            "Examples:\n"
+            "  claude-hub init --install-shell                      # macOS / Linux (fish, zsh, bash)\n"
+            "  claude-hub init --install-shell --shell powershell   # Windows PowerShell / pwsh\n"
+            "  claude-hub init --exclude old-profile --json"
+        ),
     )
     p_in.add_argument("--force", action="store_true", help="Re-discover and overwrite accounts.json")
     p_in.add_argument("--exclude", action="append", help="Profile name(s) to skip during discovery")
-    p_in.add_argument("--no-clone-tmp", action="store_true", help="Do not clone existing /tmp scratchpads")
-    p_in.add_argument("--install-shell", action="store_true", help="Append loader source hook to shell RC files")
+    p_in.add_argument("--no-clone-tmp", action="store_true", help="Don't copy existing scratchpads from the OS temp dir into the shared one")
+    p_in.add_argument("--install-shell", action="store_true", help="Hook the claude-hub loader into your shell startup file(s) (no secrets are written)")
     p_in.add_argument(
         "--shell",
         action="append",
         choices=["fish", "zsh", "bash", "powershell", "pwsh"],
-        help="Target shell(s) for --install-shell",
+        help="Shell(s) to hook with --install-shell (default: existing fish/zsh/bash files; PowerShell on Windows)",
     )
     p_in.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_in.set_defaults(func=cmd_init)
@@ -2036,7 +2064,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "Concurrently inspect 5-hour session and 7-day weekly quota utilization across every\n"
             "configured account and render a unified terminal dashboard:\n"
             "  • Unified Fleet Capacity pool (5h pool, 7d pool, and proportional usable headroom bar)\n"
-            "  • High-precision dual-window bar graph (0%..100%) with BOTH 5h & 7d reset countdowns\n"
+            "  • Dual-window bar graph (0%..100%) with both 5h & 7d reset countdowns\n"
             "  • Live session markers ([fg:1], [bg:1 ⚡]), rolling trend sparklines & switch alerts\n"
             "  • ★ Recommended account selection ranked by peak headroom & priority"
         ),
@@ -2048,7 +2076,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "  claude-usage --watch 15         # Auto-refresh every 15s\n"
             "  claude-usage --cached           # Instant output using <5m cached data\n"
             "  claude-usage --local            # Local session/task/scratchpad stats (0 network)\n"
-            "  claude-usage --zero-cost        # Prefer Keychain /api/oauth/usage (0 tokens)"
+            "  claude-usage --zero-cost        # Prefer the login's usage endpoint (0 tokens)"
         ),
     )
     p_us.add_argument("--compact", action="store_true", help="Use compact 1-line-per-account table instead of dual-window graph")
@@ -2064,7 +2092,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_us.add_argument("--cached", action="store_true", help="Use cached usage data if <5m old")
     p_us.add_argument("--local", action="store_true", help="Show local shared session/task/scratchpad telemetry (zero network unless --live)")
     p_us.add_argument("--live", action="store_true", help="Combine live API quotas with --local summary")
-    p_us.add_argument("--zero-cost", action="store_true", help="Prefer macOS Keychain /api/oauth/usage (0 inference tokens) when available")
+    p_us.add_argument("--zero-cost", action="store_true", help="Prefer the interactive login's /api/oauth/usage endpoint (macOS Keychain or .credentials.json; 0 tokens)")
     p_us.add_argument("--account", help="Check a single account")
     p_us.add_argument("--json", action="store_true", help="Emit machine-readable JSON (includes fleet aggregates)")
     p_us.set_defaults(func=cmd_usage)
@@ -2099,17 +2127,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_pl = _add_sub(
         "pool",
         aliases=("station",),
-        help="Launch a unified Claude Code station pooling all (or selected) accounts with auto-rotation",
+        help="Launch one Claude Code session backed by all (or selected) accounts, with automatic rotation",
         description=(
             "Start a unified Claude Code session backed by your entire multi-account quota pool\n"
             "(or a specific subset of 2-3 accounts via `-a/--accounts`).\n\n"
             "How it works:\n"
             "  • Launches with `--dangerously-skip-permissions` by default (pass `--safe-permissions` to opt out)\n"
             "  • Picks the optimal starting account using expiry-first (`smart`) scheduling\n"
-            "  • Pre-emptively rotates to the next account in the pool BEFORE hitting 100%\n"
-            "    (default threshold: 96% on either 5h or 7d window) — 0ms downtime, zero restart!\n"
-            "  • Also catches unexpected HTTP 429/401 bursts mid-turn and retries transparently\n"
-            "  • Running monitors, background shells, subagents & scratchpad stay 100% untouched"
+            "  • Rotates to the next account in the pool before a cap is hit\n"
+            "    (default threshold: 96% of either the 5h or 7d window), without restarting Claude Code\n"
+            "  • Retries unexpected HTTP 429/401 responses on the next eligible account transparently\n"
+            "  • Running monitors, background shells, subagents & scratchpad are unaffected"
         ),
         epilog=(
             "Examples:\n"
@@ -2149,23 +2177,23 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sw = _add_sub(
         "switch",
         aliases=("reroute",),
-        help="Hot-swap a running session's account or failover pool in place with ZERO restart",
+        help="Move a running session to another account (or change its pool) in place, without restarting it",
         description=(
             "Switch a running Claude Code session to another account (or update its failover pool)\n"
-            "LIVE via the local loopback auth router — with 0ms downtime and ZERO restart.\n\n"
-            "Everything inside the running Claude session stays 100% untouched:\n"
+            "live via the local loopback auth router, with no restart.\n\n"
+            "Everything inside the running Claude Code session is unaffected:\n"
             "  • Running background shells & monitors keep streaming uninterrupted\n"
             "  • Scratchpad, conversation context, thinking state & subagents stay intact\n"
             "  • The very next API request in that window bills against the new account\n\n"
-            "Note: Works automatically for every session launched via `claude-pool`, `claude`, or\n"
-            "`claude-<acct>` (marked with ⚡ in `claude-sessions`). For older/direct sessions started\n"
-            "without the router, lists running shells/monitors and suggests safe `claude-handoff`\n"
-            "options (or pass --fallback-handoff)."
+            "Works for every session launched via `claude`, `claude-<acct>`, `claude-pool` or\n"
+            "`claude-hub launch` (marked ⚡ in `claude-sessions`). For sessions started with --direct\n"
+            "or before the router was running, it lists their running shells/monitors and suggests\n"
+            "safe `claude-handoff` options (or pass --fallback-handoff)."
         ),
         epilog=(
             "Examples:\n"
             "  claude-switch --to auto                      # Switch active session to best expiry-aware account\n"
-            "  claude-switch 3e9e32c0 --to backup           # Hot-swap session 3e9e32c0 to backup (0ms!)\n"
+            "  claude-switch 3e9e32c0 --to backup           # Next request from 3e9e32c0 bills to backup\n"
             "  claude-switch 3e9e32c0 --pool work,backup    # Pin session's auto-rotation pool live\n"
             "  claude-switch --all --to backup              # Move ALL live routed sessions to backup\n"
             "  claude-switch 3e9e32c0 --to auto --dry-run   # Preview live switch without changing routes\n"
@@ -2194,18 +2222,18 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "router",
         help="Manage the local loopback auth router (status, start, stop, failover, threshold, policy, logs)",
         description=(
-            "Manage claude-hub's local 127.0.0.1 auth-routing daemon that powers `claude-pool`,\n"
-            "zero-restart `claude-switch`, proactive pre-limit switching (default 96%), and\n"
-            "automatic HTTP 429/401 quota failover.\n\n"
+            "Manage claude-hub's local 127.0.0.1 auth-routing daemon. It powers `claude-pool`,\n"
+            "in-place `claude-switch`, proactive pre-limit switching (default 96%) and automatic\n"
+            "HTTP 429/401 failover. It starts automatically on the first routed launch.\n\n"
             "Scheduling Policies:\n"
             "  • smart (default) — prioritizes spending tokens whose weekly/5h window expires soonest\n"
             "                      while respecting weekly caps and avoiding accounts at >= threshold\n"
             "  • headroom        — picks the account with lowest peak 5h/7d utilization\n"
             "  • priority        — follows strict user-configured `claude-hub priority` order\n\n"
             "Security & Reliability:\n"
-            "  • Binds strictly to 127.0.0.1 with a 0600 per-host random secret\n"
-            "  • Reuses TLS context & mtime-caches registry/tokens (<1ms overhead per request)\n"
-            "  • Persists port, secret & routes across restarts so running sessions never drop"
+            "  • Binds only to 127.0.0.1 and requires a random per-host secret (stored 0600)\n"
+            "  • Negligible overhead: TLS context and registry/token reads are cached\n"
+            "  • Keeps its port, secret & routes across restarts, so running sessions keep working"
         ),
         epilog=(
             "Examples:\n"
@@ -2258,8 +2286,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         help="Switch a live-routed session in place, or resume/fork a stopped/direct session on another account",
         description=(
             "Smart cross-account handoff:\n"
-            "  • If the session is live-routed (⚡) and no restart flags are given, performs a 0ms\n"
-            "    in-place live switch (identical to `claude-switch` — monitors & shells stay running).\n"
+            "  • If the session is live-routed (⚡) and no restart flags are given, switches it in\n"
+            "    place (same as `claude-switch`; monitors & shells keep running).\n"
             "  • For stopped or non-routed (--direct / pre-router) sessions, resumes on the target\n"
             "    account with original CWD, shared transcript, pinned CLAUDE_CODE_TASK_LIST_ID,\n"
             "    persistent scratchpad, and respawn flags.\n"
@@ -2313,21 +2341,41 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sp.add_argument("sessions", nargs="+", help="One or more session UUIDs or 8-char short IDs")
     p_sp.add_argument("--account", help="Only stop the session on this specific account")
     p_sp.add_argument("-f", "--force", action="store_true", help="Stop even if background shells/monitors are still running")
-    p_sp.add_argument("-k", "--kill", action="store_true", help="Escalate to SIGKILL if process does not exit gracefully")
+    p_sp.add_argument("-k", "--kill", action="store_true", help="Force-kill if the process doesn't exit gracefully (SIGKILL; TerminateProcess on Windows)")
     p_sp.add_argument("--rm", action="store_true", help="Also remove stopped background entry from `claude agents` (keeps conversation)")
     p_sp.add_argument("--dry-run", action="store_true", help="Preview stop plan without sending signals")
     p_sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sp.set_defaults(func=cmd_stop)
 
     # sync
-    p_sy = _add_sub("sync", help="Reconcile shared state symlinks, persistent tmpdir, wrappers, and shell loaders")
+    p_sy = _add_sub(
+        "sync",
+        help="Repair shared-state links, the persistent scratchpad, wrappers and shell loaders",
+        description=(
+            "Idempotently re-link every profile to ~/.claude-shared (symlinks; junctions/hard links on\n"
+            "Windows without Developer Mode), fix scratchpad ownership and permissions, set\n"
+            "CLAUDE_CODE_TMPDIR in each profile's settings.json, and regenerate wrappers and the\n"
+            "fish/zsh/bash/PowerShell loaders. Run it after Claude Code updates or manual edits."
+        ),
+        epilog="Examples:\n  claude-hub sync\n  claude-hub sync --json",
+    )
     p_sy.add_argument("--no-settings-env", action="store_true", help="Skip setting CLAUDE_CODE_TMPDIR in settings.json")
-    p_sy.add_argument("--clone-tmp", action="store_true", help="Also clone missing files from legacy /tmp/claude-<uid>")
+    p_sy.add_argument("--clone-tmp", action="store_true", help="Also copy missing scratchpad files from the OS temp dir (/tmp/claude-<uid> or %%TEMP%%)")
     p_sy.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sy.set_defaults(func=cmd_sync)
 
     # add
-    p_add = _add_sub("add", help="Provision a new Claude Code account profile")
+    p_add = _add_sub(
+        "add",
+        help="Provision a new Claude Code account profile",
+        description="Register an account, create ~/.claude-<name> linked to shared state, and write its wrapper.",
+        epilog=(
+            "Examples:\n"
+            "  claude-hub add work you@company.com\n"
+            "  claude-hub add backup --priority 3\n"
+            "Then store credentials with `claude-hub token <name>` or `claude-<name> auth login`."
+        ),
+    )
     p_add.add_argument("name", help="Short account name (e.g. work2)")
     p_add.add_argument("email", nargs="?", default="", help="Account email address")
     p_add.add_argument("--display", help="Short 2-char display tag")
@@ -2336,19 +2384,44 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_add.set_defaults(func=cmd_add)
 
     # remove
-    p_rm = _add_sub("remove", aliases=("rm",), help="Unregister an account profile")
+    p_rm = _add_sub(
+        "remove",
+        aliases=("rm",),
+        help="Unregister an account profile",
+        description="Unregister an account and delete its wrapper. Shared data in ~/.claude-shared is never touched.",
+        epilog="Examples:\n  claude-hub remove old-work\n  claude-hub remove old-work --delete-dir",
+    )
     p_rm.add_argument("name", help="Account name to unregister")
-    p_rm.add_argument("--delete-dir", action="store_true", help="Also delete the profile's ~/.claude-<name> directory")
+    p_rm.add_argument("--delete-dir", action="store_true", help="Also delete ~/.claude-<name> (links into shared data are removed, never followed)")
     p_rm.set_defaults(func=cmd_remove)
 
     # priority
-    p_pr = _add_sub("priority", help="Set fallback priority for --to auto")
+    p_pr = _add_sub(
+        "priority",
+        help="Set fallback priority for --to auto and the priority policy",
+        epilog="Examples:\n  claude-hub priority work 1\n  claude-hub priority backup 5",
+    )
     p_pr.add_argument("name", help="Account name")
     p_pr.add_argument("priority", type=int, help="Priority integer (lower = chosen first)")
     p_pr.set_defaults(func=cmd_priority)
 
     # token
-    p_tk = _add_sub("token", help="Mint or store a 1-year OAuth setup-token for an account (0600)")
+    p_tk = _add_sub(
+        "token",
+        help="Mint or store a 1-year OAuth setup-token for an account (0600)",
+        description=(
+            "Without options, runs `claude setup-token` for the account, then asks you to paste the\n"
+            "generated token (input hidden). The token is validated, checked against other accounts for\n"
+            "accidental duplicates, written owner-only and never printed."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-hub token work\n"
+            "  pbpaste | claude-hub token work --from-stdin         # macOS\n"
+            "  Get-Clipboard | claude-hub token work --from-stdin   # Windows PowerShell\n"
+            "  claude-hub token work --file ./token.txt"
+        ),
+    )
     p_tk.add_argument("account", help="Target account name")
     p_tk.add_argument("--from-stdin", action="store_true", help="Read token non-interactively from stdin")
     p_tk.add_argument("--file", help="Read token non-interactively from a file")
@@ -2357,11 +2430,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     # doctor
     p_dr = _add_sub(
         "doctor",
-        help="Audit symlinks, persistent tmpdir, local router perms, secret hygiene, and MCP parity",
-        epilog="Examples:\n  claude-hub doctor\n  claude-hub doctor --fix --probe",
+        help="Audit links, scratchpad, PATH & wrappers, router permissions, secret hygiene and MCP parity",
+        description=(
+            "Check the whole setup and report each item as PASS, INFO (optional), WARN or FAIL:\n"
+            "platform, Claude Code binary, wrappers and PATH, shared-state links, scratchpad\n"
+            "ownership/permissions and socket-path length, router files, shell startup files for\n"
+            "leaked tokens, and MCP server parity. Exits non-zero only when something FAILs."
+        ),
+        epilog="Examples:\n  claude-hub doctor\n  claude-hub doctor --fix --probe\n  claude-hub doctor --json",
     )
     p_dr.add_argument("--probe", action="store_true", help="Run concurrent live API & quota probes")
-    p_dr.add_argument("--fix", action="store_true", help="Auto-remediate symlinks, wrappers, and permissions first")
+    p_dr.add_argument("--fix", action="store_true", help="Repair links, wrappers and permissions (runs `sync`) before auditing")
     p_dr.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_dr.set_defaults(func=cmd_doctor)
 

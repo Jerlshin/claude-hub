@@ -313,16 +313,62 @@ def launch(
         raise LaunchError(f"could not execute {spec.argv[0]}: {exc}", 126) from exc
 
 
+LAUNCH_USAGE = (
+    "usage: claude-hub launch <account> [--login|--keychain] [--direct] [--safe-permissions]\n"
+    "                         [claude args...]"
+)
+
+
+def launch_help_text() -> str:
+    """Full help for ``claude-hub launch`` (it bypasses argparse so Claude Code's own flags pass through)."""
+    wrapper = "claude-<account>.cmd" if IS_WINDOWS else "claude-<account>"
+    return f"""{LAUNCH_USAGE}
+
+Run Claude Code as one account. This is what every {wrapper} wrapper and shell
+function calls (on macOS/Linux the wrappers use the equivalent /bin/sh launcher), so
+`claude-hub launch work -p "hi"` behaves exactly like `claude-work -p "hi"`.
+
+For each launch it:
+  • clears any inherited CLAUDE_CODE_OAUTH_TOKEN and selects the account's profile
+    (CLAUDE_CONFIG_DIR, unset for the default ~/.claude profile)
+  • injects only that account's 1-year token, unless the interactive login is requested
+  • points CLAUDE_CODE_TMPDIR at the persistent shared scratchpad
+  • routes API traffic through the local claude-hub router so the session can be
+    live-switched (skipped with --direct, CLAUDE_HUB_PROXY=0 or a custom ANTHROPIC_BASE_URL)
+  • adds --dangerously-skip-permissions, except for management commands or when you pass
+    --safe-permissions or your own permission flag
+
+claude-hub flags (must come right after the account; everything else goes to Claude Code):
+  --login, --keychain       use Claude Code's interactive login (macOS Keychain, or
+                            .credentials.json on Linux/Windows) instead of the 1-year token
+  --direct, --no-proxy      bypass the router for this run
+  --safe-permissions        don't add --dangerously-skip-permissions
+  --skip-permissions        add it even when CLAUDE_HUB_SKIP_PERMISSIONS=0
+
+Environment:
+  CLAUDE_AUTH_MODE=keychain       always use the interactive login
+  CLAUDE_HUB_PROXY=0              never route through the router
+  CLAUDE_HUB_SKIP_PERMISSIONS=0   don't add --dangerously-skip-permissions by default
+  CLAUDE_HUB_CLAUDE_BIN=<path>    use this Claude Code executable
+
+Examples:
+  claude-hub launch work
+  claude-hub launch work --safe-permissions --model opus
+  claude-hub launch work --direct -p "summarize this repo"
+  claude-hub launch default --resume 3e9e32c0
+  claude-hub launch backup --login --continue"""
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``claude-hub launch``/``exec``: arguments after the account pass through verbatim."""
     args = list(sys.argv[1:] if argv is None else argv)
-    if not args or args[0] in ("-h", "--help"):
-        print(
-            "Usage: claude-hub launch <account> [--keychain|--login] [--direct] [--safe-permissions] "
-            "[claude args...]",
-            file=sys.stderr,
-        )
-        return 2 if not args else 0
+    if args and args[0] in ("-h", "--help"):
+        print(launch_help_text())
+        return 0
+    if not args:
+        print(LAUNCH_USAGE, file=sys.stderr)
+        print("Run `claude-hub help launch` for details.", file=sys.stderr)
+        return 2
     try:
         return launch(args[0], args[1:])
     except LaunchError as exc:

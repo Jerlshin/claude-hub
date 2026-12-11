@@ -21,7 +21,7 @@ claude-pool --safe-permissions
 
 The local loopback router (`127.0.0.1`) automatically:
 - Picks accounts using the **`smart` (expiry-first)** policy — prioritizing tokens whose weekly (`7d`) or active `5h` windows expire soonest so unused quotas are never wasted.
-- **Pre-emptively rotates at `96%`** (on either `5h` or `7d`) *before* Claude Code ever hits 100%, keeping all running monitors, background shells, subagents, thinking signatures, and scratchpad files 100% untouched.
+- **Pre-emptively rotates at `96%`** (on either `5h` or `7d`) *before* Claude Code ever hits 100%, keeping all running monitors, background shells, subagents, thinking signatures, and scratchpad files unaffected.
 - Catches unexpected HTTP `429` / `401` bursts mid-turn and retries transparently on the next eligible account in the pool.
 
 ### Live Switching & Router Controls
@@ -34,7 +34,7 @@ claude-usage --watch            # Auto-refreshing live dashboard
 # 2. Inspect active sessions (⚡ = routed, live-switchable)
 claude-sessions
 
-# 3. Switch accounts or update a running session's failover pool LIVE (0ms downtime!)
+# 3. Switch accounts or update a running session's failover pool live (no restart)
 claude-switch 3e9e32c0 --to backup
 claude-switch --to auto                      # Auto-pick best expiry-aware account
 claude-switch 3e9e32c0 --pool work,backup    # Pin running session's pool live

@@ -29,6 +29,7 @@ All notable changes to `claude-hub` will be documented in this file.
 ### Changed
 - Version is now single-sourced from `claude_hub/__init__.py`; the package ships `py.typed`.
 - `launch`, `exec` and `hub` are reserved account names.
+- Rewrote the `claude-hub` overview and per-command help: grouped by workflow, accurate on every OS (interactive `--login` instead of Keychain-only wording, PowerShell setup), fits 100 columns, and `claude-hub help launch` / `claude-hub launch --help` now document the launcher, its flags and environment variables.
 - `claude-hub doctor` reports optional integrations (such as PowerShell functions) as `INFO` rather than warnings; with `CLAUDE_HUB_HOME` set, PowerShell profile paths are derived from that home instead of the real `$PROFILE`.
 
 ## [0.2.0] - 2026-12-10
