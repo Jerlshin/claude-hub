@@ -142,7 +142,8 @@ def test_wrappers_and_loaders_use_detected_hub_entrypoint(isolated_env):
     ps1 = (home / ".claude-shared/shell/claude.ps1").read_text(encoding="utf-8")
     assert "function global:claude-work" in ps1
     assert "function global:claude-pool" in ps1
-    assert "@args" in ps1
+    assert "function global:__claudeHubArgs" in ps1
+    assert "__claudeHubArgs $args" in ps1
     bash = (home / ".claude-shared/shell/claude.bash").read_text(encoding="utf-8")
     assert "\r\n" not in bash
 
@@ -193,6 +194,38 @@ def test_powershell_rc_hook_is_idempotent(isolated_env, monkeypatch):
     assert first == [str(prof)]
     assert second == []
     assert prof.read_text(encoding="utf-8").count("claude.ps1") == 1
+
+
+def test_powershell_loader_preserves_comma_separated_args(isolated_env):
+    """PowerShell must not split `-a work,backup` into `-a work` plus prompt `backup`."""
+    import os
+    import shutil
+    import subprocess
+
+    ps_exe = shutil.which("pwsh") or shutil.which("powershell")
+    if not ps_exe:
+        pytest.skip("PowerShell not installed")
+
+    home = isolated_env["home"]
+    generate_shell_loaders(isolated_env["reg"], home=home)
+    ps1 = home / ".claude-shared/shell/claude.ps1"
+
+    env = os.environ.copy()
+    env["CLAUDE_HUB_HOME"] = str(home)
+    script = f". '{ps1}'; claude-pool -a work,backup --threshold 95 --dry-run --json"
+    res = subprocess.run(
+        [ps_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    plan = json.loads(res.stdout)
+    assert plan["pool_accounts"] == ["work", "backup"]
+    chosen_acc = next(a for a in isolated_env["reg"]["accounts"] if a["name"] == plan["initial_account"])
+    assert plan["command"] == account_command(chosen_acc, home)
+    assert plan["switch_threshold"] == 95.0
 
 
 def test_remove_delete_dir_keeps_shared_data_and_refuses_protected_dirs(isolated_env, capsys):

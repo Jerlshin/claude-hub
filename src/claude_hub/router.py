@@ -39,7 +39,6 @@ import secrets
 import signal
 import socket
 import socketserver
-import ssl
 import subprocess
 import sys
 import threading
@@ -52,6 +51,7 @@ from claude_hub import __version__
 from claude_hub.auth import token_fingerprint
 from claude_hub.compat import (
     IS_WINDOWS,
+    create_ssl_context,
     detached_popen_kwargs,
     file_lock,
     pid_alive,
@@ -423,7 +423,7 @@ class RouterState:
         self.usage_lock = threading.Lock()
         self.session_routes: dict[str, str] = {}
         self.slots: dict[str, dict[str, Any]] = {}
-        self.ssl_context = ssl.create_default_context()
+        self.ssl_context = create_ssl_context()
         self._alive_cache: dict[int, tuple[float, bool]] = {}
 
         # Lightweight mtime-validated caches to avoid disk churn on every request

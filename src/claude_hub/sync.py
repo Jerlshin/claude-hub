@@ -35,6 +35,7 @@ from claude_hub.compat import (
     safe_rmtree,
     same_path,
     secure_chmod,
+    win_long_path,
 )
 from claude_hub.config import detect_hub_command
 from claude_hub.paths import (
@@ -226,9 +227,11 @@ def _safe_merge_and_link_dir(link: pathlib.Path, target: pathlib.Path) -> tuple[
     if link.exists():
         if not link.is_dir():
             raise RuntimeError(f"Expected directory at {link}, found non-directory")
-        for root, dirs, files in os.walk(link, followlinks=False):
-            rel = pathlib.Path(root).relative_to(link)
-            dst_dir = target / rel
+        src_walk = pathlib.Path(win_long_path(link))
+        dst_walk = pathlib.Path(win_long_path(target))
+        for root, dirs, files in os.walk(src_walk, followlinks=False):
+            rel = pathlib.Path(root).relative_to(src_walk)
+            dst_dir = dst_walk / rel
             dst_dir.mkdir(parents=True, exist_ok=True)
             for d in dirs:
                 sd = pathlib.Path(root) / d
@@ -245,11 +248,11 @@ def _safe_merge_and_link_dir(link: pathlib.Path, target: pathlib.Path) -> tuple[
                     shutil.copy2(sf, df)
                     merged += 1
         # Verify every regular file was safely copied before swapping
-        for root, _, files in os.walk(link, followlinks=False):
-            rel = pathlib.Path(root).relative_to(link)
+        for root, _, files in os.walk(src_walk, followlinks=False):
+            rel = pathlib.Path(root).relative_to(src_walk)
             for fn in files:
                 sf = pathlib.Path(root) / fn
-                if not is_link(sf) and not (target / rel / fn).exists():
+                if not is_link(sf) and not (dst_walk / rel / fn).exists():
                     raise RuntimeError(f"Merge verification failed for {target / rel / fn}")
         bak = link.parent / f".{link.name}.claude-hub-bak"
         if bak.exists() or is_link(bak):
@@ -404,8 +407,16 @@ def generate_shell_loaders(reg: dict[str, Any], *, home: pathlib.Path | None = N
     atomic_write_text(bash_path, posix_src, mode=0o644, newline="\n")
 
     # 3. PowerShell loader (Windows PowerShell 5.1 and PowerShell 7+ on any OS)
+    # PowerShell parses unquoted comma-separated tokens passed to a function (e.g.
+    # `claude-pool -a default,stockstar` or `claude --allowedTools Bash,Read`) as an
+    # Object[] element in $args; splatting @args directly flattens that array into separate
+    # native arguments. Rejoin array elements so comma lists stay a single argument.
     def ps_call(argv: list[str]) -> str:
-        return "& " + " ".join(_ps_quote(a) for a in argv) + " @args"
+        cmd = "& " + " ".join(_ps_quote(a) for a in argv) + " @__a"
+        return (
+            "$__a = __claudeHubArgs $args; "
+            f"if ($MyInvocation.ExpectingInput) {{ $input | {cmd} }} else {{ {cmd} }}"
+        )
 
     ps_lines = [
         *header,
@@ -413,6 +424,15 @@ def generate_shell_loaders(reg: dict[str, Any], *, home: pathlib.Path | None = N
         "$__claudeHubSep = [System.IO.Path]::PathSeparator",
         "if (-not (($env:PATH -split [regex]::Escape($__claudeHubSep)) -contains $__claudeHubBin)) {",
         "    $env:PATH = $__claudeHubBin + $__claudeHubSep + $env:PATH",
+        "}",
+        "",
+        "function global:__claudeHubArgs([object[]]$RawArgs) {",
+        "    $out = [System.Collections.Generic.List[string]]::new()",
+        "    foreach ($x in $RawArgs) {",
+        "        if ($x -is [array]) { [void]$out.Add(($x -join ',')) }",
+        "        elseif ($null -ne $x) { [void]$out.Add([string]$x) }",
+        "    }",
+        "    return ,$out.ToArray()",
         "}",
         "",
     ]

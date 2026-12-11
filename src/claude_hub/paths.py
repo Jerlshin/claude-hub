@@ -21,6 +21,7 @@ from claude_hub.compat import (
     file_lock,
     is_link,
     secure_chmod,
+    win_long_path,
 )
 
 SHARED_SUBDIRS: tuple[str, ...] = (
@@ -347,9 +348,11 @@ def copy_tree_cow(src: pathlib.Path, dst: pathlib.Path) -> int:
         shutil.rmtree(dst, ignore_errors=True)
 
     copied = 0
-    for root, _, files in os.walk(src):
-        rel = pathlib.Path(root).relative_to(src)
-        target_dir = dst / rel
+    src_walk = pathlib.Path(win_long_path(src))
+    dst_walk = pathlib.Path(win_long_path(dst))
+    for root, _, files in os.walk(src_walk):
+        rel = pathlib.Path(root).relative_to(src_walk)
+        target_dir = dst_walk / rel
         target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         for fn in files:
             sf = pathlib.Path(root) / fn
