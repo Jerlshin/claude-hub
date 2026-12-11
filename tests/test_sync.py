@@ -8,7 +8,7 @@ import pathlib
 
 import pytest
 
-from claude_hub.compat import is_link, link_points_to, remove_link
+from claude_hub.compat import IS_WINDOWS, is_link, link_points_to, remove_link
 from claude_hub.paths import SHARED_SUBDIRS, is_strict_mode
 from claude_hub.sync import install_shell_rc_hooks, sync_all
 
@@ -41,7 +41,9 @@ def test_sync_sets_tmpdir_in_settings_and_enforces_0700(isolated_env):
     tmpdir = home / ".claude-shared/tmp"
     assert tmpdir.is_dir() and not tmpdir.is_symlink()
     strict, mode = is_strict_mode(tmpdir)
-    assert strict and mode == 0o700
+    assert strict
+    if not IS_WINDOWS:  # NTFS has no POSIX mode bits; the profile ACL protects the directory
+        assert mode == 0o700
 
     for pdir in (home / ".claude", home / ".claude-work", home / ".claude-backup"):
         data = json.loads((pdir / "settings.json").read_text(encoding="utf-8"))

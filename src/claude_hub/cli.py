@@ -1923,6 +1923,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     for c in report.checks:
         if c.level == "PASS":
             tag = theme.green_bold("✓ PASS")
+        elif c.level == "INFO":
+            tag = theme.cyan_bold("i INFO")
         elif c.level == "WARN":
             tag = theme.yellow_bold("! WARN")
         else:

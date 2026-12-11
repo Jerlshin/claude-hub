@@ -46,7 +46,7 @@ GLOBAL_EXPORT_RE = re.compile(
 
 @dataclass
 class CheckResult:
-    level: str  # PASS | WARN | FAIL
+    level: str  # PASS | INFO | WARN | FAIL  (INFO = optional, never counted as a problem)
     category: str
     message: str
 
@@ -299,9 +299,10 @@ def run_doctor(
             add("PASS", "shell", "PowerShell profile loads the claude-hub functions")
         elif loader.is_file():
             add(
-                "WARN",
+                "INFO",
                 "shell",
-                "PowerShell profile not hooked (run `claude-hub init --shell powershell`; the .cmd wrappers work regardless)",
+                "PowerShell functions not installed (optional: `claude-hub init --install-shell --shell powershell`; "
+                "the .cmd wrappers work without them)",
             )
 
     if probe:

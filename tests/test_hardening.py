@@ -170,6 +170,20 @@ def test_msys_path_conversion_for_git_bash():
     assert msys_path("/usr/local/bin") == "/usr/local/bin"
 
 
+def test_powershell_profile_paths_stay_inside_custom_home(isolated_env, monkeypatch):
+    """With CLAUDE_HUB_HOME set, the real $PROFILE must never be queried (or written)."""
+    from claude_hub import sync as sync_mod
+
+    def _boom(*_a, **_k):
+        raise AssertionError("PowerShell must not be spawned for a custom home")
+
+    monkeypatch.setattr(sync_mod.subprocess, "run", _boom)
+    home = isolated_env["home"]
+    paths = sync_mod.powershell_profile_paths(home)
+    assert paths
+    assert all(str(pp).startswith(str(home)) for pp in paths)
+
+
 def test_powershell_rc_hook_is_idempotent(isolated_env, monkeypatch):
     home = isolated_env["home"]
     prof = home / "pwsh-profile.ps1"

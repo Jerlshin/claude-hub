@@ -33,6 +33,7 @@ from claude_hub.compat import (
     read_link,
     remove_link,
     safe_rmtree,
+    same_path,
     secure_chmod,
 )
 from claude_hub.config import detect_hub_command
@@ -434,8 +435,24 @@ def generate_shell_loaders(reg: dict[str, Any], *, home: pathlib.Path | None = N
     return [str(fish_path), str(zsh_path), str(bash_path), str(ps_path)]
 
 
+def _default_powershell_profiles(home: pathlib.Path) -> list[pathlib.Path]:
+    if IS_WINDOWS:
+        return [
+            home / "Documents" / "PowerShell" / "profile.ps1",  # PowerShell 7+
+            home / "Documents" / "WindowsPowerShell" / "profile.ps1",  # Windows PowerShell 5.1
+        ]
+    return [home / ".config" / "powershell" / "profile.ps1"]
+
+
 def powershell_profile_paths(home: pathlib.Path) -> list[pathlib.Path]:
-    """Best-effort CurrentUserAllHosts profile paths for installed PowerShell editions."""
+    """Best-effort CurrentUserAllHosts profile paths for installed PowerShell editions.
+
+    PowerShell itself is asked for ``$PROFILE`` (it honors OneDrive-redirected Documents folders)
+    only for the real account home. With ``CLAUDE_HUB_HOME`` or any other home, the paths are derived
+    from ``home`` so custom installations and tests never touch the user's real PowerShell profile.
+    """
+    if os.environ.get("CLAUDE_HUB_HOME") or not same_path(home, resolve_home()):
+        return _default_powershell_profiles(home)
     found: list[pathlib.Path] = []
     for exe in ("pwsh", "powershell"):
         if not shutil.which(exe):
@@ -452,12 +469,7 @@ def powershell_profile_paths(home: pathlib.Path) -> list[pathlib.Path]:
                 p = pathlib.Path(out.splitlines()[-1].strip())
                 if p not in found:
                     found.append(p)
-    if not found:
-        if IS_WINDOWS:
-            found = [home / "Documents" / "PowerShell" / "profile.ps1"]
-        else:
-            found = [home / ".config" / "powershell" / "profile.ps1"]
-    return found
+    return found or _default_powershell_profiles(home)
 
 
 def install_shell_rc_hooks(

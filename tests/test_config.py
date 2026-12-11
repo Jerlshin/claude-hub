@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 
 import pytest
@@ -66,7 +67,7 @@ def test_decode_sanitized_cwd_handles_hyphenated_dirs(tmp_path: pathlib.Path):
 def test_short_path(isolated_env):
     home = isolated_env["home"]
     assert short_path(str(home), home) == "~"
-    assert short_path(str(home / "proj/a"), home) == "~/proj/a"
+    assert short_path(str(home / "proj/a"), home) == os.path.join("~", "proj", "a")
     assert short_path("/tmp/foo", home) == "/tmp/foo"
 
 

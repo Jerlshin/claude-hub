@@ -15,7 +15,7 @@
 <p>
   <a href="#-installation"><img alt="Zero dependencies" src="https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-34d399?style=flat-square"></a>
   <a href="https://github.com/astral-sh/ruff"><img alt="Ruff" src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json&style=flat-square"></a>
-  <a href="#-development"><img alt="Tests" src="https://img.shields.io/badge/tests-92%20offline-22c55e?style=flat-square&logo=pytest&logoColor=white"></a>
+  <a href="#-development"><img alt="Tests" src="https://img.shields.io/badge/tests-93%20offline-22c55e?style=flat-square&logo=pytest&logoColor=white"></a>
   <a href="SECURITY.md"><img alt="Security policy" src="https://img.shields.io/badge/security-policy-f59e0b?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-0ea5e9?style=flat-square"></a>
 </p>
@@ -436,7 +436,7 @@ uv run ruff check src tests
 uv run pytest
 ```
 
-The 92 tests run fully offline against throwaway home directories and local mock servers: no network, no tokens, and your real `~/.claude*` profiles are never touched. CI runs them on Ubuntu (Python 3.10 – 3.14), macOS and Windows. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The 93 tests run fully offline against throwaway home directories and local mock servers: no network, no tokens, and your real `~/.claude*` profiles are never touched. CI runs them on Ubuntu (Python 3.10 – 3.14), macOS and Windows. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

@@ -14,8 +14,9 @@ def test_doctor_passes_clean_setup_with_concurrent_probe(isolated_env):
     home = isolated_env["home"]
     reg = isolated_env["reg"]
     rep = run_doctor(reg, home=home, probe=True)
-    assert rep.failures == 0
-    assert rep.warnings == 0
+    problems = [c for c in rep.checks if c.level in ("WARN", "FAIL")]
+    assert rep.failures == 0, problems
+    assert rep.warnings == 0, problems
     assert rep.probes["default"].status == "OK"
     assert rep.probes["work"].status == "OK"
     assert rep.probes["backup"].status == "LIMITED"

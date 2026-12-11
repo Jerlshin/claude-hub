@@ -13,6 +13,7 @@ import threading
 import time
 
 from claude_hub.cli import main
+from claude_hub.compat import IS_WINDOWS
 from claude_hub.doctor import run_doctor
 from claude_hub.handoff import (
     build_handoff_plan,
@@ -202,7 +203,9 @@ def test_router_live_switch_sse_isolation_and_passive_usage(isolated_env, tmp_pa
 
         # Verify strict permissions on router dir & secret files
         strict_d, mode_d = is_strict_mode(router_dir(home))
-        assert strict_d and mode_d == 0o700
+        assert strict_d
+        if not IS_WINDOWS:  # NTFS has no POSIX mode bits
+            assert mode_d == 0o700
         strict_s, _ = is_strict_mode(router_secret_path(home))
         assert strict_s
         strict_e, _ = is_strict_mode(router_endpoint_path(home))

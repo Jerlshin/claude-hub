@@ -79,8 +79,11 @@ def test_stop_executes_bg_stop_and_rm_via_profile_wrapper(isolated_env, tmp_path
     ws = tmp_path / "ws2"
     ws.mkdir()
 
-    # Spawn a short-lived dummy subprocess to act as a real stoppable worker PID
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    # Spawn a short-lived dummy subprocess to act as a real stoppable worker PID. On Windows a venv's
+    # python.exe is a redirector that runs the base interpreter as a *child* process, which would
+    # (correctly) count as an in-flight command; use the base interpreter so the worker has no children.
+    py = getattr(sys, "_base_executable", None) or sys.executable
+    child = subprocess.Popen([py, "-c", "import time; time.sleep(30)"])
     try:
         # Replace fake claude binary behavior for `stop` so it actually terminates `child`
         log_file = tmp_path / "stop_calls.log"
