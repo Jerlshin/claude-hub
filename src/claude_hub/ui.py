@@ -17,7 +17,7 @@ def should_use_color(mode: str = "auto", stream: object | None = None) -> bool:
         return True
     if mode == "never":
         return False
-    if os.environ.get("NO_COLOR") is not None:
+    if os.environ.get("NO_COLOR"):  # no-color.org: only a non-empty value disables colour
         return False
     if os.environ.get("CLICOLOR_FORCE", "0") not in ("", "0"):
         return True
@@ -79,6 +79,48 @@ def truncate_text(text: str, max_width: int, *, word_boundary: bool = True) -> s
             candidate = trimmed
 
     return candidate.rstrip(" ·-,;:") + "…"
+
+
+def _char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def truncate_ansi(text: str, max_width: int, *, ellipsis: str = "…") -> str:
+    """Cut a possibly ANSI-styled string to ``max_width`` visible columns.
+
+    Escape sequences are copied through untouched (they take no width); when anything is cut an
+    ``ellipsis`` is appended and, if the text was styled, a final reset so colours never bleed.
+    """
+    if max_width <= 0:
+        return ""
+    if display_width(text) <= max_width:
+        return text
+    if "\x1b[" not in text:
+        return truncate_text(text, max_width, word_boundary=False)
+    limit = max(0, max_width - display_width(ellipsis))
+    out: list[str] = []
+    cur = 0
+    pos = 0
+    while pos < len(text):
+        m = ANSI_RE.match(text, pos)
+        if m:
+            out.append(m.group(0))
+            pos = m.end()
+            continue
+        w = _char_width(text[pos])
+        if cur + w > limit:
+            break
+        out.append(text[pos])
+        cur += w
+        pos += 1
+    return "".join(out) + ellipsis + "\x1b[0m"
+
+
+def fit_lines(lines: list[str], max_width: int) -> list[str]:
+    """Truncate every (possibly styled) line to ``max_width`` visible columns."""
+    return [truncate_ansi(ln, max_width) if display_width(ln) > max_width else ln for ln in lines]
 
 
 def elide_path(path_str: str, max_width: int) -> str:
@@ -412,9 +454,9 @@ def render_table(
         rendered: list[str] = []
         for i, raw in enumerate(cells):
             cell = raw
-            # Only truncate plain (uncolored) cells automatically; styled cells are sized beforehand
-            if display_width(cell) > widths[i] and "\x1b[" not in cell:
-                cell = truncate_text(cell, widths[i])
+            if display_width(cell) > widths[i]:
+                # Plain cells get a word-aware cut; styled cells an ANSI-aware one (never misaligned)
+                cell = truncate_text(cell, widths[i]) if "\x1b[" not in cell else truncate_ansi(cell, widths[i])
             if i == ncols - 1 and columns[i].align == "left":
                 rendered.append(cell)
             else:
@@ -425,8 +467,8 @@ def render_table(
             branch = "└─" if si == len(sublines) - 1 else "├─"
             prefix = f"  {theme.dim(branch)} "
             max_sub = max(24, tw - 6)
-            if "\x1b[" not in sub and display_width(sub) > max_sub:
-                sub = truncate_text(sub, max_sub)
+            if display_width(sub) > max_sub:
+                sub = truncate_text(sub, max_sub) if "\x1b[" not in sub else truncate_ansi(sub, max_sub)
             out.append(prefix + sub)
 
     return out

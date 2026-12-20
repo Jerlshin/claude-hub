@@ -47,18 +47,72 @@ class ProbeResult:
         }
 
 
-def token_fingerprint(config_dir: pathlib.Path) -> str:
-    """Return a short non-reversible SHA-256 fingerprint of oauth_token (empty if absent)."""
+def read_token_file(config_dir: pathlib.Path) -> str:
+    """Return the account's ``oauth_token`` with all whitespace removed (empty if absent).
+
+    Same normalization as the launcher and router, so fingerprints agree across processes even
+    for hand-edited token files that wrap or contain stray whitespace.
+    """
     tf = config_dir / "oauth_token"
-    if not tf.is_file():
-        return ""
     try:
-        raw = tf.read_text(encoding="utf-8", errors="ignore").strip()
-        if not raw:
+        if not tf.is_file():
             return ""
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        return "".join(tf.read_text(encoding="utf-8", errors="ignore").split())
     except OSError:
         return ""
+
+
+def token_fingerprint(config_dir: pathlib.Path) -> str:
+    """Return a short non-reversible SHA-256 fingerprint of oauth_token (empty if absent)."""
+    raw = read_token_file(config_dir)
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def keychain_lookups_disabled() -> bool:
+    """True when the macOS Keychain must not be touched (test runs or ``CLAUDE_HUB_NO_KEYCHAIN=1``)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return os.environ.get("CLAUDE_HUB_NO_KEYCHAIN", "").strip().lower() not in ("", "0", "false", "no")
+
+
+def keychain_service_name(config_dir: pathlib.Path | str, *, export_config_dir: bool) -> str:
+    """Claude Code's Keychain service for a profile.
+
+    ``Claude Code-credentials`` when ``CLAUDE_CONFIG_DIR`` is not exported (the default profile),
+    otherwise ``Claude Code-credentials-<first 8 hex of sha256(CLAUDE_CONFIG_DIR)>``.
+    """
+    if not export_config_dir:
+        return "Claude Code-credentials"
+    h8 = hashlib.sha256(str(config_dir).encode("utf-8")).hexdigest()[:8]
+    return f"Claude Code-credentials-{h8}"
+
+
+def keychain_item_exists(service: str, *, timeout: float = 3.0) -> bool | None:
+    """Whether a generic-password Keychain item exists (metadata lookup only, never ``-w``).
+
+    Returns ``None`` when it cannot be determined (not macOS, lookups disabled, or ``security``
+    failed to run), so callers can fall back to an unverified answer.
+    """
+    if not IS_MACOS or keychain_lookups_disabled():
+        return None
+    try:
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", service],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 44:  # errSecItemNotFound
+        return False
+    return None
 
 
 def read_token_meta(config_dir: pathlib.Path) -> dict[str, str]:
@@ -72,11 +126,19 @@ def read_token_meta(config_dir: pathlib.Path) -> dict[str, str]:
     return meta
 
 
-def describe_auth_source(config_dir: pathlib.Path) -> tuple[str, str | None]:
+def describe_auth_source(
+    config_dir: pathlib.Path,
+    *,
+    export_config_dir: bool | None = None,
+) -> tuple[str, str | None]:
     """Return (kind, expiry_or_detail) without ever touching or exposing secret bytes.
 
     Kinds: ``1yr-token`` (claude-hub managed setup-token), ``keychain`` (macOS Keychain login),
-    ``login`` (Claude Code's ``.credentials.json`` OAuth login on Linux/Windows), or ``none``.
+    ``login`` (Claude Code's ``.credentials.json`` OAuth login), or ``none``.
+
+    On macOS the Keychain item is checked by metadata only (no password read). When
+    ``export_config_dir`` is not given, a profile directory named ``.claude`` is treated as the
+    default profile (no ``CLAUDE_CONFIG_DIR``), matching the registry defaults.
     """
     tf = config_dir / "oauth_token"
     try:
@@ -87,7 +149,10 @@ def describe_auth_source(config_dir: pathlib.Path) -> tuple[str, str | None]:
     except OSError:
         pass
     if IS_MACOS:
-        return ("keychain", None)
+        exported = export_config_dir if export_config_dir is not None else pathlib.Path(config_dir).name != ".claude"
+        found = keychain_item_exists(keychain_service_name(config_dir, export_config_dir=exported))
+        if found is not False:
+            return ("keychain", None)  # present, or unverifiable (keep the historical answer)
     if (config_dir / ".credentials.json").is_file():
         return ("login", None)
     return ("none", None)
@@ -103,9 +168,11 @@ def load_probe_cache(home: pathlib.Path | None = None) -> dict[str, dict[str, An
         return {}
     try:
         data = json.loads(cp.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
 
 
 def save_probe_cache(cache: dict[str, dict[str, Any]], home: pathlib.Path | None = None) -> None:
@@ -146,7 +213,10 @@ def get_cached_probe(
     if not isinstance(entry, dict):
         return None
     now = time.time()
-    probed_at = float(entry.get("probed_at") or 0.0)
+    try:
+        probed_at = float(entry.get("probed_at") or 0.0)
+    except (TypeError, ValueError):
+        return None
     if now - probed_at > ttl:
         return None
     cur_fp = token_fingerprint(config_dir)
@@ -215,9 +285,15 @@ def probe_account(
             token_fp=fp,
         )
 
+    # Probe the account itself: never through the local router, whose proactive switching or
+    # 429 failover could answer with a *different* account (and which it would otherwise start).
+    env = os.environ.copy()
+    env["CLAUDE_HUB_PROXY"] = "0"
+    env.pop("CLAUDE_HUB_SLOT_FOR_EXEC", None)
     try:
         proc = subprocess.run(
-            [*argv, "-p", "ok", "--max-turns", "1", "--no-session-persistence"],
+            [*argv, "--direct", "-p", "ok", "--max-turns", "1", "--no-session-persistence"],
+            env=env,
             cwd=tempfile.gettempdir(),
             capture_output=True,
             text=True,
@@ -323,16 +399,12 @@ def save_account_token(
     for other in reg["accounts"]:
         if other["name"] == account_name:
             continue
-        otf = pathlib.Path(other["config_dir"]) / "oauth_token"
-        if otf.is_file():
-            try:
-                if otf.read_text(encoding="utf-8", errors="ignore").strip() == token:
-                    raise ValueError(
-                        f"This exact token is already stored for account '{other['name']}' ({otf}). "
-                        f"Please mint a distinct token for '{account_name}'."
-                    )
-            except OSError:
-                pass
+        odir = pathlib.Path(other["config_dir"])
+        if read_token_file(odir) == token:
+            raise ValueError(
+                f"This exact token is already stored for account '{other['name']}' ({odir / 'oauth_token'}). "
+                f"Please mint a distinct token for '{account_name}'."
+            )
 
     atomic_write_text(token_file, token + "\n", mode=0o600)
 
@@ -356,8 +428,33 @@ def save_account_token(
 
     invalidate_usage_cache(account_name, home=home)
 
-    masked = f"{token[:14]}…{token[-4:]}"
-    return token_file, meta_file, masked
+    return token_file, meta_file, mask_token(token)
+
+
+def mask_token(token: str) -> str:
+    """Display form of a token: the public ``sk-ant-oat01-`` prefix plus only the last 4 characters."""
+    tail = token[-4:] if len(token) > len(TOKEN_PREFIX) + 8 else ""
+    prefix = TOKEN_PREFIX if token.startswith(TOKEN_PREFIX) else ""
+    return f"{prefix}…{tail}"
+
+
+class SetupTokenError(RuntimeError):
+    """``claude setup-token`` failed; ``returncode`` carries its exit status."""
+
+    def __init__(self, message: str, returncode: int) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+
+
+# Inherited variables that would redirect or override the interactive token flow.
+_SETUP_TOKEN_SCRUB_ENV = (
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_HUB_SLOT",
+    "CLAUDE_HUB_SLOT_FOR_EXEC",
+)
 
 
 def interactive_setup_token(
@@ -389,16 +486,22 @@ def interactive_setup_token(
         raise RuntimeError("Token setup cancelled (no input).") from exc
 
     env = os.environ.copy()
-    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    for var in _SETUP_TOKEN_SCRUB_ENV:
+        env.pop(var, None)
     if acc.get("export_config_dir", True):
         env["CLAUDE_CONFIG_DIR"] = cdir
     else:
         env.pop("CLAUDE_CONFIG_DIR", None)
 
     try:
-        subprocess.run([claude_bin, "setup-token"], env=env, check=False)
+        proc = subprocess.run([claude_bin, "setup-token"], env=env, check=False)
     except OSError as exc:
         raise RuntimeError(f"Could not launch Claude Code ({claude_bin}): {exc}. Run `claude-hub doctor`.") from exc
+    if proc.returncode != 0:
+        raise SetupTokenError(
+            f"`claude setup-token` exited with code {proc.returncode}; no token was saved.",
+            proc.returncode,
+        )
     print()
     for _ in range(5):
         try:
