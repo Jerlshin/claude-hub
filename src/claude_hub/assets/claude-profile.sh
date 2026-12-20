@@ -62,6 +62,35 @@ fi
 SHARED_DIR="$REAL_HOME/.claude-shared"
 REGISTRY="$SHARED_DIR/accounts.json"
 
+# Read a top-level string field from the registry. A fast sed extraction is used unless the
+# value contains JSON escapes (backslashes), in which case python3 decodes it properly.
+registry_field() {
+  _rf_val="$(sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$REGISTRY" | head -n 1)"
+  case "$_rf_val" in
+    *\\*)
+      _rf_val=""
+      if command -v python3 >/dev/null 2>&1; then
+        _rf_val="$(python3 -c 'import json, sys
+v = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], "")
+print(v if isinstance(v, str) else "")' "$REGISTRY" "$1" 2>/dev/null || true)"
+      fi
+      ;;
+  esac
+  printf '%s' "$_rf_val"
+}
+
+# A router endpoint is trusted only if its PID is alive AND belongs to a claude-hub process
+# (a stale endpoint file can survive a crash or reboot while the PID gets reused).
+router_pid_ok() {
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  _rp_cmd="$(ps -p "$1" -o command= 2>/dev/null || true)"
+  case "$_rp_cmd" in
+    *claude_hub*) return 0 ;;
+  esac
+  return 1
+}
+
 # Parse optional leading wrapper flags (--keychain, --direct, --safe-permissions, --skip-permissions)
 USE_KEYCHAIN="${CLAUDE_AUTH_MODE:-auto}"
 USE_PROXY="${CLAUDE_HUB_PROXY:-1}"
@@ -93,7 +122,7 @@ done
 # Resolve Claude binary (env override -> registry -> standard paths -> PATH)
 CLAUDE_BIN="${CLAUDE_HUB_CLAUDE_BIN:-}"
 if [ -z "$CLAUDE_BIN" ] && [ -f "$REGISTRY" ]; then
-  CLAUDE_BIN="$(sed -n 's/^[[:space:]]*"claude_bin"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REGISTRY" | head -n 1)"
+  CLAUDE_BIN="$(registry_field claude_bin)"
 fi
 if [ -z "$CLAUDE_BIN" ] || [ ! -x "$CLAUDE_BIN" ]; then
   CLAUDE_BIN=""
@@ -115,7 +144,7 @@ fi
 # Resolve persistent shared tmpdir (env override -> registry -> ~/.claude-shared/tmp)
 SHARED_TMP="${CLAUDE_CODE_TMPDIR:-}"
 if [ -z "$SHARED_TMP" ] && [ -f "$REGISTRY" ]; then
-  SHARED_TMP="$(sed -n 's/^[[:space:]]*"tmpdir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REGISTRY" | head -n 1)"
+  SHARED_TMP="$(registry_field tmpdir)"
 fi
 if [ -z "$SHARED_TMP" ]; then
   SHARED_TMP="$SHARED_DIR/tmp"
@@ -218,7 +247,7 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
   ROUTER_READY=0
   if [ -f "$ROUTER_ENDPOINT" ]; then
     IFS=: read -r R_PID R_PORT R_SEC < "$ROUTER_ENDPOINT" 2>/dev/null || true
-    if [ -n "$R_PID" ] && [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && kill -0 "$R_PID" 2>/dev/null; then
+    if [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && router_pid_ok "$R_PID"; then
       ROUTER_READY=1
     fi
   fi
@@ -242,7 +271,7 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
     if [ "$ENSURED" -eq 1 ]; then
       if [ -f "$ROUTER_ENDPOINT" ]; then
         IFS=: read -r R_PID R_PORT R_SEC < "$ROUTER_ENDPOINT" 2>/dev/null || true
-        if [ -n "$R_PID" ] && [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && kill -0 "$R_PID" 2>/dev/null; then
+        if [ -n "$R_PORT" ] && [ -n "$R_SEC" ] && router_pid_ok "$R_PID"; then
           ROUTER_READY=1
         fi
       fi

@@ -19,11 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
       - name: Lint with ruff
-        run: uvx ruff check src tests
+        run: uvx --from "ruff>=0.6,<1" ruff check src tests
       - name: Check shell & PowerShell script syntax
         run: |
           sh -n src/claude_hub/assets/claude-profile.sh
@@ -73,6 +75,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false

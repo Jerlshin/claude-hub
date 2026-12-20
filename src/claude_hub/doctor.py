@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -34,12 +35,26 @@ from claude_hub.paths import (
     worst_uds_socket_length,
 )
 from claude_hub.router import get_router_status, router_dir
-from claude_hub.sync import powershell_profile_paths, sync_all
+from claude_hub.sync import (
+    MERGE_BACKUPS_DIR,
+    STAMP_RE,
+    fix_safe,
+    launcher_asset_sha256,
+    powershell_profile_paths,
+    rc_hook_present,
+)
 
 TOKEN_LEAK_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}")
 GLOBAL_EXPORT_RE = re.compile(
-    r"^\s*(export\s+|set\s+-gx\s+|\$env:|setx\s+|\[Environment\]::SetEnvironmentVariable\(\s*['\"])"
-    r"CLAUDE_CODE_OAUTH_TOKEN\b",
+    r"^\s*(?:"
+    r"export\s+"
+    r"|set\s+(?:-{1,2}[A-Za-z-]+\s+)*"  # fish: set -gx / -Ux / -x -g / --export --global ...
+    r"|SETUVAR\s+(?:--export\s+)?"  # fish universal variables file (fish_variables)
+    r"|\$env:"
+    r"|setx\s+"
+    r"|launchctl\s+setenv\s+"
+    r"|\[Environment\]::SetEnvironmentVariable\(\s*['\"]"
+    r")CLAUDE_CODE_OAUTH_TOKEN\b",
     re.M | re.I,
 )
 
@@ -76,6 +91,69 @@ class DoctorReport:
         }
 
 
+def _rc_files(h: pathlib.Path, shared: pathlib.Path) -> list[pathlib.Path]:
+    files = [
+        h / ".config/fish/config.fish",
+        h / ".config/fish/fish_variables",
+        h / ".zshrc",
+        h / ".zshenv",
+        h / ".zprofile",
+        h / ".zlogin",
+        h / ".bashrc",
+        h / ".bash_profile",
+        h / ".bash_login",
+        h / ".profile",
+        shared / "shell/claude.fish",
+        shared / "shell/claude.zsh",
+        shared / "shell/claude.bash",
+        shared / "shell/claude.ps1",
+    ]
+    conf_d = h / ".config/fish/conf.d"
+    if conf_d.is_dir():
+        files += sorted(conf_d.glob("*.fish"))
+    if IS_WINDOWS:
+        files += [
+            h / "Documents/PowerShell/profile.ps1",
+            h / "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+            h / "Documents/WindowsPowerShell/profile.ps1",
+            h / "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+        ]
+    else:
+        files += [h / ".config/powershell/profile.ps1", h / ".config/powershell/Microsoft.PowerShell_profile.ps1"]
+    return files
+
+
+def _stamp_of(path: pathlib.Path) -> str | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            m = STAMP_RE.search(fh.read(4096))
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def _linked_elsewhere_same(link: pathlib.Path, target: pathlib.Path) -> bool:
+    """A link whose text differs but that resolves to the shared directory itself."""
+    if not is_link(link):
+        return False
+    try:
+        return os.path.samefile(link, target)
+    except OSError:
+        return False
+
+
+def _installed_metadata_version() -> str | None:
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            return version("claude-hub")
+        except PackageNotFoundError:
+            return None
+    except Exception:  # noqa: BLE001 - metadata is purely informational
+        return None
+
+
 def run_doctor(
     reg: dict[str, Any],
     *,
@@ -89,21 +167,33 @@ def run_doctor(
     tmpdir = pathlib.Path(reg["tmpdir"])
     report = DoctorReport()
 
-    if fix:
-        fix_report = sync_all(reg, home=h)
-        for warning in fix_report.warnings:
-            report.checks.append(CheckResult(level="WARN", category="sync", message=warning))
-
     def add(level: str, category: str, message: str) -> None:
         report.checks.append(CheckResult(level=level, category=category, message=message))
 
-    # 0. Platform summary
+    if fix:
+        # Safe repairs only (permissions, missing/dangling links, generated files) — never merges.
+        try:
+            fix_report = fix_safe(reg, home=h)
+            for warning in fix_report.warnings:
+                add("WARN", "fix", warning)
+        except Exception as exc:  # noqa: BLE001 - the audit must still run
+            add("WARN", "fix", f"Automatic repair failed: {exc}")
+
+    # 0. Platform summary & install metadata
     add(
         "PASS",
         "platform",
         f"claude-hub {__version__} on {os_label()} ({platform.machine() or 'unknown'}), "
         f"Python {platform.python_version()} ({short_path(sys.executable, h)})",
     )
+    meta_ver = _installed_metadata_version()
+    if meta_ver and meta_ver != __version__:
+        add(
+            "INFO",
+            "platform",
+            f"Installed package metadata says {meta_ver} but the code is {__version__} (stale editable install?); "
+            "refresh with `uv tool install --force --editable <repo> --reinstall`",
+        )
 
     # 1. Claude binary check
     cbin_raw = str(reg.get("claude_bin") or "")
@@ -143,28 +233,41 @@ def run_doctor(
                     f"Persistent tmpdir {short_path(str(tmpdir), h)} (real dir, 0o700, max UDS {uds_len}/{uds_cap}B)",
                 )
 
-    # 3. Shell RC secret & global lock-in hygiene
-    rc_files = [
-        h / ".config/fish/config.fish",
-        h / ".zshrc",
-        h / ".bashrc",
-        h / ".bash_profile",
-        h / ".profile",
-        shared / "shell/claude.fish",
-        shared / "shell/claude.zsh",
-        shared / "shell/claude.bash",
-        shared / "shell/claude.ps1",
-    ]
-    if IS_WINDOWS:
-        rc_files += [
-            h / "Documents/PowerShell/profile.ps1",
-            h / "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
-            h / "Documents/WindowsPowerShell/profile.ps1",
-            h / "Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
-        ]
-    else:
-        rc_files += [h / ".config/powershell/profile.ps1", h / ".config/powershell/Microsoft.PowerShell_profile.ps1"]
-    for rc in rc_files:
+    # 3. Shared-state permissions (prompts, file snapshots and transcripts live here)
+    fix_hint = "(run `claude-hub doctor --fix`)"
+    if shared.is_dir() and not is_link(shared):
+        strict, mode = is_strict_mode(shared)
+        if strict:
+            add("PASS", "perms", f"Shared state {short_path(str(shared), h)} is owner-only")
+        else:
+            add("FAIL", "perms", f"Loose permissions {oct(mode)} on {short_path(str(shared), h)} (requires 0o700) {fix_hint}")
+    for fn in reg.get("shared_files", []):
+        fp = shared / fn
+        if fp.is_file() and not is_link(fp):
+            strict, mode = is_strict_mode(fp)
+            if not strict:
+                add("FAIL", "perms", f"Loose permissions {oct(mode)} on {short_path(str(fp), h)} (requires 0o600) {fix_hint}")
+    loose: list[str] = []
+    for sub in reg["shared_subdirs"]:
+        sp = shared / sub
+        if sp.is_dir() and not is_link(sp) and not is_strict_mode(sp)[0]:
+            loose.append(f"{sub}/ {oct(is_strict_mode(sp)[1])}")
+    for acc in reg.get("accounts", []):
+        cdir = pathlib.Path(acc["config_dir"])
+        if cdir.is_dir() and not is_link(cdir) and not is_strict_mode(cdir)[0]:
+            loose.append(f"{short_path(str(cdir), h)} {oct(is_strict_mode(cdir)[1])}")
+        for secret_name in ("oauth_token.meta", ".credentials.json"):
+            sf = cdir / secret_name
+            if sf.is_file() and not is_link(sf) and not is_strict_mode(sf)[0]:
+                loose.append(f"{short_path(str(sf), h)} {oct(is_strict_mode(sf)[1])}")
+    reg_file = shared / "accounts.json"
+    if reg_file.is_file() and not is_link(reg_file) and not is_strict_mode(reg_file)[0]:
+        loose.append(f"{short_path(str(reg_file), h)} {oct(is_strict_mode(reg_file)[1])}")
+    if loose:
+        add("WARN", "perms", f"Loose permissions on: {', '.join(loose)} {fix_hint}")
+
+    # 4. Shell RC secret & global lock-in hygiene
+    for rc in _rc_files(h, shared):
         if not rc.is_file():
             continue
         try:
@@ -179,18 +282,23 @@ def run_doctor(
         else:
             add("PASS", "secrets", f"Clean shell file {sp} (no hardcoded tokens or global lock-in)")
 
-    # 4. Registry & launcher checks
-    reg_file = shared / "accounts.json"
-    if reg_file.is_file():
-        strict, mode = is_strict_mode(reg_file)
-        if not strict:
-            add("WARN", "perms", f"Loose permissions {oct(mode)} on {short_path(str(reg_file), h)} (run `claude-hub doctor --fix`)")
-
+    # 5. Launcher, entry point & PATH
     launcher = bdir / ("claude-profile.cmd" if IS_WINDOWS else "claude-profile")
-    if is_executable_file(launcher):
-        add("PASS", "launcher", f"Core launcher ready at {short_path(str(launcher), h)}")
-    else:
+    if not is_executable_file(launcher):
         add("FAIL", "launcher", f"Missing core launcher {short_path(str(launcher), h)} (run `claude-hub sync`)")
+    else:
+        current = True
+        if IS_WINDOWS:
+            current = _stamp_of(launcher) == __version__
+        else:
+            try:
+                current = hashlib.sha256(launcher.read_bytes()).hexdigest() == launcher_asset_sha256()
+            except OSError:
+                current = False
+        if current:
+            add("PASS", "launcher", f"Core launcher up to date at {short_path(str(launcher), h)}")
+        else:
+            add("WARN", "launcher", f"Stale launcher {short_path(str(launcher), h)} (run `claude-hub sync`)")
 
     hub_cmd = detect_hub_command(h)
     add("PASS", "launcher", f"claude-hub entry point: {' '.join(short_path(a, h) for a in hub_cmd)}")
@@ -206,27 +314,41 @@ def run_doctor(
         )
         add("WARN", "path", f"{short_path(str(bdir), h)} is not on PATH ({hint})")
 
-    # 5. Per-profile shared symlinks, wrappers, permissions, MCP parity
+    # 6. Per-profile shared links, wrappers, permissions, MCP parity
     mcp_sets: dict[str, list[str]] = {}
+    stale_wrappers: list[str] = []
     expected_total = len(reg["shared_subdirs"]) + len(reg.get("shared_files", []))
     for acc in reg.get("accounts", []):
         name = acc["name"]
         cdir = pathlib.Path(acc["config_dir"])
         bad: list[str] = []
+        dangling: list[str] = []
         for sub in reg["shared_subdirs"]:
-            if not link_points_to(cdir / sub, shared / sub):
+            if not (link_points_to(cdir / sub, shared / sub) or _linked_elsewhere_same(cdir / sub, shared / sub)):
                 bad.append(sub)
+            elif not (shared / sub).is_dir():
+                dangling.append(sub)
         for fn in reg.get("shared_files", []):
             if not file_link_ok(cdir / fn, shared / fn):
                 bad.append(fn)
+            elif not (shared / fn).is_file():
+                dangling.append(fn)
         if bad:
             add("FAIL", "symlinks", f"{name}: unlinked/broken entries ({', '.join(bad)}) — run `claude-hub sync`")
-        else:
+        if dangling:
+            add(
+                "FAIL",
+                "symlinks",
+                f"{name}: links point at missing shared data ({', '.join(dangling)}) — run `claude-hub doctor --fix`",
+            )
+        if not bad and not dangling:
             add("PASS", "symlinks", f"{name}: all {expected_total}/{expected_total} shared links intact")
 
         wp = account_wrapper_path(bdir, acc["wrapper"])
         if not is_executable_file(wp):
             add("FAIL", "wrappers", f"{name}: wrapper missing or not executable ({short_path(str(wp), h)})")
+        elif _stamp_of(wp) != __version__:
+            stale_wrappers.append(wp.name)
 
         tf = cdir / "oauth_token"
         if tf.is_file():
@@ -242,6 +364,13 @@ def run_doctor(
             except Exception:
                 add("WARN", "mcp", f"{name}: could not parse {short_path(str(cfg_json), h)}")
 
+    if stale_wrappers:
+        add(
+            "WARN",
+            "wrappers",
+            f"Wrappers generated by another claude-hub version: {', '.join(stale_wrappers)} (run `claude-hub sync`)",
+        )
+
     if mcp_sets:
         uniq = {tuple(v) for v in mcp_sets.values()}
         if len(uniq) == 1:
@@ -251,7 +380,7 @@ def run_doctor(
         else:
             add("WARN", "mcp", f"MCP servers differ across profiles: {mcp_sets}")
 
-    # 6. Local live-switching router permissions & status
+    # 7. Local live-switching router permissions & status
     rdir = router_dir(h)
     if rdir.exists():
         if is_link(rdir) or not rdir.is_dir():
@@ -270,15 +399,34 @@ def run_doctor(
                             "router",
                             f"Loose permissions {oct(fmode)} on {short_path(str(rf), h)} (requires 0o600)",
                         )
-    rst = get_router_status(h)
-    if rst.get("running"):
+    try:
+        rst = get_router_status(h)
+    except Exception as exc:  # noqa: BLE001 - a broken router must not abort the audit
+        rst = {"running": False, "error": str(exc)}
+    unresponsive = rst.get("unresponsive_pid")
+    if unresponsive:
+        add(
+            "FAIL",
+            "router",
+            f"Router process {unresponsive} is alive but not answering health checks; new sessions would hang "
+            "(restart with `claude-router restart`)",
+        )
+    elif rst.get("running"):
         fo = "on" if rst.get("auto_failover") else "off"
         add(
             "PASS",
             "router",
-            f"Live router active on 127.0.0.1:{rst['port']} "
-            f"(pid {rst['pid']}, auto-failover {fo}, {rst.get('active_slots', 0)} live slot(s))",
+            f"Live router active on 127.0.0.1:{rst.get('port')} "
+            f"(pid {rst.get('pid')}, v{rst.get('version') or '?'}, auto-failover {fo}, "
+            f"{rst.get('active_slots', 0)} live slot(s))",
         )
+        if rst.get("stale"):
+            add(
+                "WARN",
+                "router",
+                f"Running router is v{rst.get('version') or '?'} but claude-hub is v{__version__} "
+                "(restart with `claude-router restart`)",
+            )
     else:
         add(
             "PASS",
@@ -286,12 +434,13 @@ def run_doctor(
             "Live router standby (auto-starts on next `claude` launch, or run `claude-hub router start`)",
         )
 
+    # 8. Shell integration
     if IS_WINDOWS:
         loader = shared / "shell/claude.ps1"
         hooked = False
         for prof in powershell_profile_paths(h):
             try:
-                if prof.is_file() and "claude.ps1" in prof.read_text(encoding="utf-8", errors="replace"):
+                if prof.is_file() and rc_hook_present(prof.read_text(encoding="utf-8", errors="replace"), "claude.ps1"):
                     hooked = True
             except OSError:
                 continue
@@ -303,6 +452,44 @@ def run_doctor(
                 "shell",
                 "PowerShell functions not installed (optional: `claude-hub init --install-shell --shell powershell`; "
                 "the .cmd wrappers work without them)",
+            )
+    else:
+        hooks = {
+            h / ".config/fish/config.fish": "claude.fish",
+            h / ".zshrc": "claude.zsh",
+            h / ".bashrc": "claude.bash",
+            h / ".bash_profile": "claude.bash",
+        }
+        conf_d = h / ".config/fish/conf.d"
+        if conf_d.is_dir():
+            hooks.update({p: "claude.fish" for p in conf_d.glob("*.fish")})
+        hooked_in: list[str] = []
+        for rc, loader_name in hooks.items():
+            try:
+                if rc.is_file() and rc_hook_present(rc.read_text(encoding="utf-8", errors="replace"), loader_name):
+                    hooked_in.append(short_path(str(rc), h))
+            except OSError:
+                continue
+        if hooked_in:
+            add("PASS", "shell", f"Shell functions loaded from {', '.join(hooked_in)}")
+        else:
+            add(
+                "INFO",
+                "shell",
+                "Shell functions not installed (optional: `claude-hub init --install-shell`); without them a bare "
+                "`claude` runs Claude Code directly, bypassing the hub launcher",
+            )
+
+    # 9. Merge backups kept by `claude-hub sync`
+    backups = shared / MERGE_BACKUPS_DIR
+    if backups.is_dir() and not is_link(backups):
+        runs = sorted(p.name for p in backups.iterdir() if p.is_dir())
+        if runs:
+            add(
+                "INFO",
+                "backups",
+                f"{len(runs)} merge backup(s) kept in {short_path(str(backups), h)} (latest {runs[-1]}); "
+                "delete them once you have verified the merged data",
             )
 
     if probe:

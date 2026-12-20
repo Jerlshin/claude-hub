@@ -178,9 +178,48 @@ def scratchpad_hash(session_id: str) -> str:
     return f"{int.from_bytes(digest[:8], 'big') % (10**12):012d}"
 
 
+# Claude Code caps project folder names at this many sanitized characters and appends a hash
+# suffix for longer paths; such folders are matched by prefix (see ``find_project_dir``).
+MAX_SANITIZED_LENGTH = 200
+
+
 def sanitize_cwd(cwd: str) -> str:
-    """Convert a directory path into Claude Code's project folder name."""
-    return re.sub(r"[^A-Za-z0-9_-]", "-", cwd)
+    """Convert a directory path into Claude Code's project folder name.
+
+    Claude Code replaces every non-alphanumeric character (including ``_`` and ``.``) with ``-``.
+    Paths longer than ``MAX_SANITIZED_LENGTH`` are truncated by Claude Code and suffixed with a
+    hash this module cannot reproduce; use :func:`find_project_dir` to locate those folders.
+    """
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def project_dir_matches(name: str, cwd: str) -> bool:
+    """True if Claude Code project folder ``name`` belongs to working directory ``cwd``."""
+    sanitized = sanitize_cwd(cwd)
+    if name == sanitized:
+        return True
+    if len(sanitized) > MAX_SANITIZED_LENGTH:
+        return name.startswith(sanitized[:MAX_SANITIZED_LENGTH] + "-")
+    return False
+
+
+def find_project_dir(projects_root: pathlib.Path, cwd: str) -> pathlib.Path | None:
+    """Locate the Claude Code project folder for ``cwd`` (handles truncated+hashed long names)."""
+    sanitized = sanitize_cwd(cwd)
+    if len(sanitized) <= MAX_SANITIZED_LENGTH:
+        exact = projects_root / sanitized
+        try:
+            return exact if exact.is_dir() else None
+        except OSError:
+            return None
+    prefix = sanitized[:MAX_SANITIZED_LENGTH] + "-"
+    try:
+        for entry in sorted(os.scandir(projects_root), key=lambda e: e.name):
+            if entry.name.startswith(prefix) and entry.is_dir():
+                return pathlib.Path(entry.path)
+    except OSError:
+        return None
+    return None
 
 
 def looks_absolute(path_str: str) -> bool:
@@ -193,48 +232,61 @@ def looks_absolute(path_str: str) -> bool:
 def decode_sanitized_cwd(sanitized: str) -> str | None:
     """Best-effort recovery of a real filesystem path from Claude's sanitized project dir name.
 
-    Handles hyphenated directory names (e.g. ``docs-agentic-pipeline`` -> ``docs/agentic-pipeline``)
-    by greedily matching existing filesystem entries from root ``/`` (or a Windows drive root
-    such as ``C--Users-me-repo`` -> ``C:\\Users\\me\\repo``).
+    Every ``-`` may stand for any non-alphanumeric character (``/``, ``-``, ``_``, ``.``, space...),
+    so directory entries are listed level by level and matched by their *sanitized* names,
+    longest match first (``agentic-pipeline`` beats ``agentic/pipeline``; ``.local`` and
+    ``my_repo`` are recovered too). Windows drive roots (``C--Users-me-repo``) are supported.
     """
     if not sanitized:
         return None
     drive = re.match(r"^([A-Za-z])--(.*)$", sanitized)
     if drive and IS_WINDOWS:
         root = pathlib.Path(f"{drive.group(1).upper()}:\\")
-        tokens = drive.group(2).split("-")
+        rest = drive.group(2)
     elif sanitized.startswith("-"):
         root = pathlib.Path("/")
-        tokens = sanitized.lstrip("-").split("-")
+        rest = sanitized[1:]
     else:
         return None
-    if not tokens or tokens == [""]:
+    if not rest:
         return None
 
-    def _walk(cur: pathlib.Path, idx: int) -> pathlib.Path | None:
-        if idx == len(tokens):
-            return cur if cur.exists() else None
-        # Try longest hyphenated segment match first (greedy) so `agentic-pipeline` beats `agentic/pipeline`.
-        for end in range(len(tokens), idx, -1):
-            seg = "-".join(tokens[idx:end])
-            cand = cur / seg
-            if cand.exists():
-                res = _walk(cand, end)
+    listing: dict[str, list[tuple[str, str]]] = {}
+
+    def _children(cur: pathlib.Path) -> list[tuple[str, str]]:
+        key = str(cur)
+        if key not in listing:
+            found: list[tuple[str, str]] = []
+            try:
+                with os.scandir(cur) as it:
+                    for ent in it:
+                        try:
+                            if ent.is_dir():
+                                found.append((sanitize_cwd(ent.name), ent.name))
+                        except OSError:
+                            continue
+            except OSError:
+                found = []
+            found.sort(key=lambda t: len(t[0]), reverse=True)
+            listing[key] = found
+        return listing[key]
+
+    def _walk(cur: pathlib.Path, remaining: str, depth: int) -> pathlib.Path | None:
+        if not remaining:
+            return cur
+        if depth > 64:
+            return None
+        for san, real in _children(cur):
+            if remaining == san:
+                return cur / real
+            if remaining.startswith(san + "-"):
+                res = _walk(cur / real, remaining[len(san) + 1 :], depth + 1)
                 if res is not None:
                     return res
-            # Also try dot-prefixed hidden dirs when empty token precedes (e.g. `--local-bin` -> `/.local/bin`)
-            if seg == "" and end == idx + 1 and idx + 1 < len(tokens):
-                for hend in range(len(tokens), idx + 1, -1):
-                    hseg = "." + "-".join(tokens[idx + 1 : hend])
-                    hcand = cur / hseg
-                    if hcand.exists():
-                        res = _walk(hcand, hend)
-                        if res is not None:
-                            return res
         return None
 
     try:
-        matched = _walk(root, 0)
+        matched = _walk(root, rest, 0)
     except (OSError, RecursionError):
         return None
     return str(matched) if matched else None
@@ -271,8 +323,15 @@ def atomic_write_text(
     mode: int | None = None,
     *,
     newline: str | None = None,
+    follow_symlinks: bool = False,
 ) -> None:
-    """Write text atomically via temp file + rename in the target directory."""
+    """Write text atomically via temp file + rename in the target directory.
+
+    With ``follow_symlinks=True`` a symlinked ``path`` (e.g. a dotfiles-managed settings.json)
+    is kept as a link and its resolved target is rewritten instead of being replaced by a file.
+    """
+    if follow_symlinks and os.path.islink(path):
+        path = pathlib.Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = pathlib.Path(tmp_name)

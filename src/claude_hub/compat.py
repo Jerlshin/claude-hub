@@ -639,6 +639,60 @@ def make_file_link(link: pathlib.Path, target: pathlib.Path) -> str:
     return "hardlink"
 
 
+def replace_link(link: pathlib.Path, target: pathlib.Path, *, directory: bool) -> str:
+    """Point an existing link (or a missing path) at ``target`` without a window where it is absent.
+
+    On POSIX a temporary symlink is renamed over ``link`` (atomic). Windows cannot rename over a
+    junction, so the old link is removed and recreated. Refuses to replace real files/directories.
+    """
+    link = pathlib.Path(link)
+    if os.path.lexists(link) and not is_link(link):
+        raise FileExistsError(f"Refusing to replace non-link {link} with a link")
+    if not IS_WINDOWS:
+        tmp = link.with_name(f".{link.name}.claude-hub-link-{os.getpid()}")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        os.symlink(str(target), str(tmp), target_is_directory=directory)
+        try:
+            os.replace(tmp, link)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return "symlink"
+    if os.path.lexists(link):
+        remove_link(link)
+    return make_dir_link(link, target) if directory else make_file_link(link, target)
+
+
+def paths_overlap(a: os.PathLike[str] | str, b: os.PathLike[str] | str) -> bool:
+    """True if ``a`` and ``b`` resolve to the same directory or one contains the other.
+
+    Symlinks (and junctions) are resolved; on case-insensitive filesystems or bind mounts the
+    parent chains are additionally compared by inode identity.
+    """
+    try:
+        ra = os.path.realpath(os.fspath(a))
+        rb = os.path.realpath(os.fspath(b))
+    except (OSError, ValueError):
+        return False
+    na, nb = normalize_path(ra), normalize_path(rb)
+    if na == nb:
+        return True
+    sep = os.sep
+    if na.startswith(nb.rstrip(sep) + sep) or nb.startswith(na.rstrip(sep) + sep):
+        return True
+    for inner, outer in ((ra, rb), (rb, ra)):
+        p = pathlib.Path(inner)
+        for cand in (p, *p.parents):
+            try:
+                if os.path.samefile(cand, outer):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 def _make_writable_and_retry(func: Any, path: str, _exc: Any) -> None:
     with contextlib.suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
