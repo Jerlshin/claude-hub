@@ -60,8 +60,10 @@ If you use several Claude Pro/Max seats (personal, work, team, backup), Claude C
 - `claude-pool` runs one session backed by all (or `-a` selected) accounts
 - `claude-switch <id> --to <acct|auto>` moves a running session to another account in place, **without a restart**
 - Pre-flight and post-response rotation at a configurable threshold (default **96%**)
-- Reactive HTTP `429`/`401` retry on the next eligible account
+- Reactive HTTP `429`/`401` retry on the next eligible account (quota rejections only, never burst throttling)
 - `smart` / `headroom` / `priority` scheduling policies
+- Zero-downtime router upgrades: `claude-router restart` hands the listening socket to the new process while running responses finish
+- Optional desktop notifications when a session fails over or every account is exhausted
 
 </td>
 <td width="50%" valign="top">
@@ -81,7 +83,8 @@ If you use several Claude Pro/Max seats (personal, work, team, backup), Claude C
 - `claude-usage`: fleet capacity, dual 5h/7d bar graphs, reset times, trend sparklines, `--watch`
 - `claude-accounts`: auth source, live sessions and status per account
 - `claude-sessions`: live/background sessions, routing state, active shells & monitors
-- Usage telemetry is read from response headers, so it costs **zero extra tokens**
+- `claude-hub statusline --install`: the serving account and its 5h/7d quota right in Claude Code's status bar
+- Usage telemetry is read from response headers, so it costs **zero extra tokens**; `claude-usage` reuses fresh router data and only probes stale accounts
 
 </td>
 <td valign="top">
@@ -234,6 +237,7 @@ claude-usage                    # fleet capacity + 5h/7d quota graph
 claude-usage --watch            # live, auto-refreshing dashboard
 claude-sessions                 # live sessions (⚡ = live-switchable), shells & monitors
 claude-switch 3e9e32c0 --to auto
+claude-hub statusline --install # show the serving account + 5h/7d quota in Claude Code
 claude-hub doctor --probe       # verify everything, including each account's auth
 ```
 
@@ -241,7 +245,7 @@ claude-hub doctor --probe       # verify everything, including each account's au
 <summary><b>Sample <code>claude-usage</code> output</b></summary>
 
 ```text
-Claude Code Usage & Quotas  v0.3.0
+Claude Code Usage & Quotas  v0.4.0
   Accounts  4 configured · 3 ready · 1 limited
   Fetched   live concurrent (0.42s)  ·  router ● 127.0.0.1:17842 (auto @96% · smart)
 
@@ -316,7 +320,28 @@ Read the full [architecture guide](docs/architecture.md) for the scheduler, rout
 claude-router policy smart
 claude-router threshold 96     # 50–99
 claude-router failover on      # proactive + 429/401 failover
+claude-router notify important # desktop alerts: off | important | all | test
 ```
+
+Only real quota rejections (the 5h/7d window or the overall unified limit reports `rejected`) mark an
+account as limited and trigger failover. A `429` without a quota rejection (burst throttling, or a
+request no plan can serve) is retried on one other account at most and never blocks the account.
+
+### Upgrading the router without interrupting sessions
+
+The router is a long-running daemon, so it keeps running the code it started with. After upgrading
+claude-hub, `claude-router status` shows a warning, and:
+
+```bash
+claude-router restart          # or: claude-router upgrade (only restarts if outdated)
+```
+
+On macOS and Linux the running router starts its successor on the **same listening socket**, waits
+until it serves, and then finishes its in-flight responses before exiting: no connection is refused
+and no stream is cut. Routes, pins and settings carry over. (Routers older than 0.4.0 cannot hand
+over, so the first restart after upgrading from them should happen when no session is mid-response.)
+`claude-router stop` likewise lets in-flight responses finish (`--drain SECONDS`, default 30; `--force`
+to skip).
 
 ---
 
@@ -326,8 +351,9 @@ claude-router failover on      # proactive + 429/401 failover
 |---|---|---|
 | `claude-hub pool [-a a,b] [--threshold N] [--policy P] [--resume ID]` | `claude-pool` | Launch one session pooling all (or selected) accounts |
 | `claude-hub switch [ID] --to <acct\|auto> [--pool a,b] [--all]` | `claude-switch` | Hot-swap a running session's account or pool in place |
-| `claude-hub router <status\|routes\|start\|stop\|restart\|failover\|threshold\|policy\|logs>` | `claude-router` | Manage the loopback router |
-| `claude-hub usage [--watch [s]] [--compact] [--local] [--json]` | `claude-usage` | Fleet capacity and 5h/7d quota dashboard |
+| `claude-hub router <status\|routes\|start\|stop\|restart\|upgrade\|failover\|threshold\|policy\|notify\|logs>` | `claude-router` | Manage the loopback router |
+| `claude-hub statusline [--install\|--uninstall] [--account a,b]` | | Claude Code status line: serving account, 5h/7d quota, ready accounts |
+| `claude-hub usage [--watch [s]] [--refresh] [--compact] [--local] [--json]` | `claude-usage` | Fleet capacity and 5h/7d quota dashboard (router telemetry first; `--refresh` probes live) |
 | `claude-hub status [--probe] [--json]` | `claude-accounts` | Accounts, auth source, live sessions and status |
 | `claude-hub sessions [--all] [--cwd [dir]] [--account A] [--json]` | `claude-sessions` | Live, background and recent sessions |
 | `claude-hub handoff [ID] --to <acct\|auto> [--fork\|--stop-source\|--bg]` | `claude-handoff` | Live-switch if routed, otherwise resume/fork on another account |
@@ -369,6 +395,8 @@ All settings are optional; claude-hub works out of the box.
 | `CLAUDE_HUB_API_BASE` | `https://api.anthropic.com` | Upstream API base for the router and usage probes |
 | `CLAUDE_HUB_USAGE_MODEL` | built-in | Model used for header-only usage probes |
 | `CLAUDE_HUB_USER_AGENT` | built-in | User-Agent for usage probes |
+| `CLAUDE_HUB_NO_NOTIFY` | unset | Set `1` to suppress all desktop notifications |
+| `CLAUDE_HUB_NO_AUTO_SYNC` | unset | Set `1` to stop refreshing generated wrappers after an upgrade |
 | `CLAUDE_HUB_DEBUG` | unset | Print full tracebacks on errors |
 | `NO_COLOR` / `CLICOLOR_FORCE` | unset | Disable / force colored output (or `--color never\|always`) |
 
@@ -405,7 +433,7 @@ Mint a new token with `claude-hub token <account>`, or log in interactively with
 <details>
 <summary><b>The router won't start, or a session isn't live-switchable</b></summary>
 
-Check `claude-router status` and `claude-router logs`. Sessions launched with `--direct`, with `CLAUDE_HUB_PROXY=0`, or with a custom `ANTHROPIC_BASE_URL` aren't routed; use `claude-handoff` for those. If the default port is busy, the router picks another free port automatically.
+Check `claude-router status` and `claude-router logs`. Sessions launched with `--direct`, with `CLAUDE_HUB_PROXY=0`, or with a custom `ANTHROPIC_BASE_URL` aren't routed; use `claude-handoff` for those. If the default port is busy, the router picks another free port automatically. If status reports the router as outdated, run `claude-router restart`; if it reports it as unresponsive, run `claude-router restart --force`.
 </details>
 
 <details>

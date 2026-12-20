@@ -2,6 +2,39 @@
 
 All notable changes to `claude-hub` will be documented in this file.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **Zero-downtime router upgrades**: `claude-router restart` (and `claude-router upgrade`, which only restarts an outdated router) hands the listening socket to a router running the new code; in-flight responses finish on the old process, so no connection is refused and no stream is cut. Routes, pins and settings carry over. On Windows the restart drains and rebinds the same port.
+- **Graceful stop**: `claude-router stop` closes the listener first and lets running responses finish (`--drain SECONDS`, default 30; `--force` to skip).
+- **Desktop notifications** (`claude-router notify off|important|all|test`, default `important`): macOS Notification Center / Linux `notify-send` alerts when a session fails over because of a quota cap or revoked token, or when every account is exhausted; `all` adds proactive switches. Rate limited; `CLAUDE_HUB_NO_NOTIFY=1` disables them.
+- **`claude-hub statusline`**: a Claude Code `statusLine` command showing the account actually serving the session (after live switches and failovers), its 5h/7d utilization with reset countdowns, and how many accounts are ready. Reads only local files. `--install`/`--uninstall` add it to (or remove it from) each profile's `settings.json` without touching a status line you configured yourself.
+- **Stale-install detection**: `claude-router status` and `claude-hub doctor` flag a router running older code, a hung router, and an outdated launcher or wrappers. After an upgrade the generated launcher, wrappers and shell loaders refresh themselves on the next `claude-hub` command (`CLAUDE_HUB_NO_AUTO_SYNC=1` opts out).
+- `claude-usage --refresh` forces live probes; by default the dashboard reuses router telemetry younger than 2 minutes and only probes stale accounts.
+- `claude-router logs --json`; `claude-pool --resume` without an ID opens Claude Code's session picker.
+
+### Fixed
+- **Router: 429 cascades.** Accounts without extra usage report `anthropic-ratelimit-unified-overage-status: rejected` on every response, and any `429` was treated as a quota cap. Only a real quota rejection (overall or 5h/7d status `rejected`) now marks an account `LIMITED` and fails over; other `429`s (burst throttling, requests no plan can serve) are retried on at most one other account and never block the account.
+- **Router: wrong account choices.** Accounts with no usage data no longer rank as healthy (they rank below every known account); usage knowledge no longer expires after 15 minutes; proactive switches only move to accounts below the threshold (no ping-pong between near-cap accounts) and are compare-and-swap, so parallel subagent requests switch a session exactly once; an expired login token no longer causes a 401 loop or switches the session away; 400/5xx responses never mark an account ineligible.
+- **Router: reliability and performance.** Upstream keep-alive connection pool (no TLS handshake per request) with a safe retry on stale connections; usage and route persistence moved off the request path; a client disconnecting mid-stream no longer logs tracebacks; upstream connection errors return a proper Anthropic-style `502` instead of dropping the client; bounded session-route memory; thread-safe log rotation; settings changed from the CLI no longer persist one-off `CLAUDE_HUB_API_BASE`/`CLAUDE_HUB_ROUTER_PORT` overrides; a recycled router PID is never terminated.
+- **Sync never loses data.** Merging a profile into itself (or a nested/overlapping directory) is refused; on conflicts both versions are kept (`name.conflict-<account>`) and replaced originals go to `~/.claude-shared/.merge-backups/<timestamp>/` instead of being deleted; writes never follow symlinks inside the shared tree; appends made by a running Claude Code during a merge are reconciled; relinking is atomic.
+- **Permissions**: the shared root, its subdirectories and profile directories are `0700`; `history.jsonl` and `accounts.json` are `0600` (previously world-readable). `doctor` fails on loose shared-state permissions.
+- **Project folders**: directory names with `_` (and other non-alphanumerics) now map to Claude Code's project folders correctly, so their sessions, transcripts and scratchpads are found.
+- **Sessions & handoff**: blank or ambiguous session IDs are rejected instead of picking the latest session (and `claude-stop` never uses an implicit session); a session live in another process is always resumed with `--fork-session`; implicit selection prefers the current directory; recycled PIDs are never treated as (or signalled as) Claude Code processes; stale job state no longer leaks into session status; a session only counts as routed when a live router slot owns it; `--stop-source` confirms the source exited before resuming; `--safe-permissions` strips every bypass flag from respawned sessions.
+- **CLI**: `claude-hub -h <command>` shows help instead of running the command; mistyped options of `pool`/`switch`/`handoff`/`adopt` are rejected with a suggestion instead of being forwarded to Claude Code; `add --config-dir` and `remove --delete-dir` refuse home, shared, scratchpad, bin and other accounts' directories; `switch` without `--to` only updates settings; an empty router result is an error; `stop --json` always returns a list with per-ID status; `init --json` prints pure JSON and `init --force` keeps customizations and backs up the registry; output into a closed pipe exits quietly; `claude-hub token` exits with `claude setup-token`'s status.
+- **Usage dashboard**: `--watch` no longer flickers (alternate screen, single write per frame) and probes each account at most every 5 minutes; fleet bars add up (used + usable + blocked); lines fit 80 columns; usage history keeps 7 days in time buckets under 150 KB; corrupt cache files are tolerated; ISO timestamps without a time zone are UTC; an empty `NO_COLOR` no longer disables color; tokens are masked to their last 4 characters; usage probes always bypass the router.
+- **Launcher**: a stale router endpoint whose PID was recycled is no longer trusted; registry values with escapes are decoded correctly; generated wrappers never overwrite files claude-hub did not create.
+- **Doctor**: detects dangling links, stale launcher/wrappers, outdated or hung routers and shell hooks; `doctor --fix` only performs safe repairs (permissions, links, generated files) and never merges data.
+
+### Changed
+- Release workflow verifies the tag matches `__version__` and no longer overwrites existing release assets; CI checkouts no longer persist credentials.
+- `scripts/install.sh` and `scripts/install.ps1` run `claude-hub sync` after upgrading an existing setup.
+- CLI usage probes (`claude -p`) only run with `--cli-probe` or `CLAUDE_HUB_PROBE_MODE=cli`.
+
+### Upgrade notes
+- Routers started by claude-hub 0.3.0 or older cannot hand over their socket. Run `claude-router restart` once when no session is in the middle of a response; every later restart is zero-downtime.
+- Run `claude-hub sync` once to apply the new permissions and refresh the launcher and wrappers (later upgrades refresh them automatically).
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
