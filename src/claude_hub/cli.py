@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
+import getpass
+import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +27,16 @@ from claude_hub.auth import (
     probe_accounts_concurrent,
     save_account_token,
 )
-from claude_hub.compat import IS_WINDOWS, prepare_console, safe_rmtree, same_path
+from claude_hub.compat import (
+    IS_MACOS,
+    IS_WINDOWS,
+    is_link,
+    normalize_path,
+    prepare_console,
+    safe_rmtree,
+    same_path,
+    secure_chmod,
+)
 from claude_hub.config import (
     account_map,
     build_default_registry,
@@ -32,27 +45,34 @@ from claude_hub.config import (
     save_registry,
     validate_account_name,
 )
-from claude_hub.doctor import run_doctor
+from claude_hub.doctor import CheckResult, DoctorReport, run_doctor
 from claude_hub.handoff import (
+    LiveSwitchPlan,
     build_handoff_plan,
     build_live_switch_plan,
     build_pool_plan,
     execute_handoff,
     execute_live_switch,
     execute_pool,
+    parse_account_list,
+    resolve_session,
 )
+from claude_hub.notify import VALID_LEVELS as VALID_NOTIFY_LEVELS
+from claude_hub.notify import send_desktop_notification
 from claude_hub.paths import account_wrapper_path, bin_dir, resolve_home, shared_dir, short_path
 from claude_hub.router import (
+    DEFAULT_DRAIN_TIMEOUT,
     clamp_threshold,
     ensure_router_running,
     get_router_status,
     load_router_config,
     query_router_routes,
+    restart_router_daemon,
     router_log_path,
     router_request,
-    save_router_config,
     start_router_daemon,
     stop_router_daemon,
+    update_router_config_file,
 )
 from claude_hub.sessions import (
     collect_sessions,
@@ -88,6 +108,12 @@ from claude_hub.usage import (
     recommend_account,
     usage_trend_points,
 )
+
+# `claude-pool --resume` with no ID: hand Claude Code a bare `--resume` so it shows its own picker
+RESUME_PICKER = "\x00claude-hub-resume-picker"
+
+# Subcommands whose unknown options are forwarded to Claude Code (everything after `--` always is)
+PASSTHROUGH_COMMANDS = ("pool", "station", "handoff", "switch", "reroute", "adopt", "bg-adopt")
 
 
 def _make_theme(args: argparse.Namespace) -> Theme:
@@ -185,7 +211,8 @@ def render_help_overview(theme: Theme) -> str:
         row("usage [--watch]", "claude-usage", "Fleet capacity, 5h/7d quota graph & recommendation"),
         row("status [--probe]", "claude-accounts", "Accounts, auth source, live sessions & quota status"),
         row("sessions [--all]", "claude-sessions", "Sessions, routing (⚡), running shells & monitors"),
-        row("router [action]", "claude-router", "Loopback router: status, failover, threshold & policy"),
+        row("router [action]", "claude-router", "Loopback router: status, restart, policy, notify"),
+        row("statusline --install", "", "Account & 5h/7d quota in Claude Code's status bar"),
         "",
         section("HAND OFF & STOP", "(for sessions that are stopped or not routed)"),
         row("handoff [ID] --to <X>", "claude-handoff", "Live-switch if routed, else resume/fork elsewhere"),
@@ -226,6 +253,8 @@ def render_help_overview(theme: Theme) -> str:
         ex("claude-router threshold 96", "pre-switch threshold (50-99)"),
         ex("claude-router policy smart", "smart | headroom | priority"),
         ex("claude-router failover on", "proactive + 429/401 failover (or off)"),
+        ex("claude-router notify important", "desktop alerts (off | important | all)"),
+        ex("claude-router restart", "load new code without dropping live streams"),
         "",
         heading("5. Sessions started with --direct, or already stopped"),
         ex("claude-handoff 3e9e32c0 --to backup --fork", "keep the old window, continue on backup"),
@@ -264,20 +293,93 @@ def cmd_help(args: argparse.Namespace, parser: argparse.ArgumentParser, subparse
     return 0
 
 
+def _harden_shared_dir(path: pathlib.Path) -> None:
+    """Create the shared state dir owner-only (0700) and tighten an existing real directory."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not IS_WINDOWS and not is_link(path):
+        secure_chmod(path, 0o700)
+
+
+def _remove_generated_wrapper(bdir: pathlib.Path, wrapper: str) -> bool:
+    """Delete an account wrapper only if claude-hub generated it (never a user's own script)."""
+    wp = account_wrapper_path(bdir, wrapper)
+    try:
+        if wp.is_file() and wp.stat().st_size <= 8192 and "claude-hub" in wp.read_text(encoding="utf-8", errors="ignore"):
+            wp.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _carry_over_registry(old: dict[str, Any], new: dict[str, Any], home: pathlib.Path) -> list[str]:
+    """Keep deliberate settings from the previous registry when `init --force` re-discovers accounts."""
+    notes: list[str] = []
+    for key in ("shared_dir", "tmpdir", "claude_md_target"):
+        if isinstance(old.get(key), str) and old[key] and old[key] != new.get(key):
+            new[key] = old[key]
+            notes.append(f"Kept {key} = {short_path(old[key], home)} from the previous registry.")
+    old_accounts = {
+        str(a.get("name")): a for a in (old.get("accounts") or []) if isinstance(a, dict) and a.get("name")
+    }
+    for acc in new["accounts"]:
+        prev = old_accounts.get(acc["name"])
+        if not prev:
+            continue
+        for key in ("priority", "display_name"):
+            if key in prev:
+                acc[key] = prev[key]
+        if prev.get("email") and not acc.get("email"):
+            acc["email"] = prev["email"]
+    new_names = {a["name"] for a in new["accounts"]}
+    dropped = [n for n in old_accounts if n not in new_names]
+    for name in dropped:
+        wrapper = old_accounts[name].get("wrapper")
+        if isinstance(wrapper, str) and wrapper:
+            _remove_generated_wrapper(bin_dir(home), wrapper)
+    if dropped:
+        notes.append(
+            f"Dropped {len(dropped)} account(s) that were not re-discovered: {', '.join(dropped)} "
+            "(re-add with `claude-hub add <name> --config-dir <dir>`)."
+        )
+    return notes
+
+
+def _backup_registry(rp: pathlib.Path) -> pathlib.Path:
+    bak = rp.with_name(f"{rp.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(rp, bak)
+    secure_chmod(bak, 0o600)
+    return bak
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     home = resolve_home()
     theme = _make_theme(args)
     rp = registry_path(home)
+    notices: list[str] = []
+    _harden_shared_dir(rp.parent)
 
     if rp.exists() and not args.force:
         reg = load_registry(home)
-        print(theme.yellow(f"Registry already exists at {short_path(str(rp), home)} ({len(reg['accounts'])} accounts)."))
-        print("Running idempotent sync (pass --force to re-discover accounts from scratch).")
+        notices.append(
+            f"Registry already exists at {short_path(str(rp), home)} ({len(reg['accounts'])} accounts); "
+            "running idempotent sync (pass --force to re-discover accounts from scratch)."
+        )
+        if args.exclude:
+            notices.append("--exclude only applies together with --force; the existing registry was kept as-is.")
     else:
-        exclude = set(args.exclude or [])
+        exclude = {e.strip().lower() for e in (args.exclude or [])}
+        old_reg: dict[str, Any] | None = None
+        if rp.exists():
+            with contextlib.suppress(OSError, ValueError):
+                loaded = json.loads(rp.read_text(encoding="utf-8"))
+                old_reg = loaded if isinstance(loaded, dict) else None
+            notices.append(f"Backed up the previous registry to {short_path(str(_backup_registry(rp)), home)}.")
         reg = build_default_registry(home=home)
         if exclude:
             reg["accounts"] = [a for a in reg["accounts"] if a["name"] not in exclude]
+        if not reg["accounts"] and "default" in exclude:
+            raise ValueError("No Claude Code profiles left to register after --exclude.")
         if not reg["accounts"]:
             reg["accounts"].append(
                 {
@@ -291,6 +393,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                     "priority": 1,
                 }
             )
+        if old_reg is not None:
+            notices.extend(_carry_over_registry(old_reg, reg, home))
         save_registry(reg, home=home)
 
     report = sync_all(reg, home=home, clone_legacy_tmp=not args.no_clone_tmp)
@@ -299,9 +403,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         rc_updated = install_shell_rc_hooks(reg, home=home, shells=args.shell or None)
 
     if args.json:
-        print(json.dumps({"registry": str(rp), "sync": report.to_dict(), "rc_updated": rc_updated}, indent=2))
+        print(
+            json.dumps(
+                {"registry": str(rp), "sync": report.to_dict(), "rc_updated": rc_updated, "notices": notices},
+                indent=2,
+            )
+        )
         return 0
 
+    for note in notices:
+        print(theme.yellow(note))
     for line in render_header(
         theme,
         "claude-hub initialized",
@@ -345,7 +456,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def _shell_reload_hint() -> str:
     if IS_WINDOWS:
         return ". $PROFILE  # PowerShell (cmd.exe: open a new window)"
-    return "source ~/.config/fish/config.fish  # or ~/.zshrc / ~/.bashrc"
+    return "exec $SHELL  # or open a new terminal"
 
 
 def _format_window_reset(
@@ -402,8 +513,18 @@ def _render_usage_once(
     reg: dict[str, Any],
     accounts: list[dict[str, Any]],
     theme: Theme,
+    *,
+    watch_state: dict[str, Any] | None = None,
 ) -> int:
-    local_summary = collect_local_usage_summary(reg) if (args.local or args.json) else None
+    from claude_hub.ui import display_width
+    from claude_hub.usage import (
+        DASHBOARD_FRESH_SECONDS,
+        USAGE_CACHE_TTL_SECONDS,
+        WATCH_PROBE_INTERVAL_SECONDS,
+    )
+
+    # The scratchpad walk can take seconds on a big tree: only when the local summary was asked for.
+    local_summary = collect_local_usage_summary(reg) if args.local else None
 
     if args.local and not args.live:
         if args.json:
@@ -434,12 +555,42 @@ def _render_usage_once(
             print(line)
         return 0
 
+    # Cache-first: reuse fresh (router) telemetry and probe only stale or missing accounts.
+    # `--refresh` probes every account; `--cached` accepts entries up to 5 minutes old.
+    refresh = bool(getattr(args, "refresh", False))
+    if args.cached:
+        max_age: float | None = float(USAGE_CACHE_TTL_SECONDS)
+    elif refresh and not (watch_state and watch_state.get("ticks")):
+        max_age = None
+    else:
+        max_age = DASHBOARD_FRESH_SECONDS
+    skip_probe: set[str] = set()
+    previous: dict[str, AccountUsage] | None = None
+    if watch_state is not None:
+        # --watch: probe one account at most every 5 minutes; otherwise show the newest known data.
+        mono = time.monotonic()
+        last_probe: dict[str, float] = watch_state.setdefault("last_probe", {})
+        skip_probe = {n for n, t in last_probe.items() if mono - t < WATCH_PROBE_INTERVAL_SECONDS}
+        previous = watch_state.get("usage")
     usage_map, elapsed = fetch_all_usage(
         accounts,
         home=home,
-        use_cache=args.cached,
+        max_age=max_age,
+        skip_probe=skip_probe,
+        previous=previous,
         zero_cost_first=args.zero_cost,
     )
+    n_probed = sum(1 for n, u in usage_map.items() if not u.cached and n not in skip_probe)
+    if watch_state is not None:
+        mono = time.monotonic()
+        for n, u in usage_map.items():
+            if not u.cached and n not in skip_probe:
+                watch_state["last_probe"][n] = mono
+        watch_state["usage"] = dict(usage_map)
+        watch_state["ticks"] = int(watch_state.get("ticks", 0)) + 1
+    for acc in accounts:
+        if acc["name"] not in usage_map:
+            usage_map[acc["name"]] = AccountUsage(account=acc["name"], status="ERROR", message="no usage data")
     rcfg = load_router_config(home)
     best_acc, best_u, soonest = recommend_account(
         accounts,
@@ -478,21 +629,30 @@ def _render_usage_once(
 
     n_ok = fleet["ready_accounts"]
     n_lim = fleet["limited_accounts"]
-    n_err = fleet["needs_auth_accounts"]
+    n_auth_bad = fleet["needs_auth_accounts"]
+    n_failed = fleet.get("error_accounts", 0)
 
     summary_parts = [f"{len(accounts)} configured"]
     if n_ok:
         summary_parts.append(theme.green(f"{n_ok} ready"))
     if n_lim:
         summary_parts.append(theme.yellow(f"{n_lim} limited"))
-    if n_err:
-        summary_parts.append(theme.red(f"{n_err} needs auth"))
+    if n_auth_bad:
+        summary_parts.append(theme.red(f"{n_auth_bad} needs auth"))
+    if n_failed:
+        summary_parts.append(theme.red(f"{n_failed} error"))
 
-    source_note = (
-        "cached (<5m)"
-        if (args.cached and all(u.cached for u in usage_map.values()))
-        else f"live concurrent ({elapsed:.2f}s)"
-    )
+    n_reused = len(usage_map) - n_probed
+    if n_probed == 0:
+        oldest = max((u.age() for u in usage_map.values() if u.checked_at > 0), default=0.0)
+        age_s = f"{int(oldest)}s" if oldest < 120 else f"{int(oldest // 60)}m"
+        source_note = f"cached telemetry (oldest {age_s} ago)" + (
+            "" if watch_state is not None else theme.dim("  · --refresh to probe live")
+        )
+    elif n_reused == 0:
+        source_note = f"live concurrent ({elapsed:.2f}s)"
+    else:
+        source_note = f"{n_reused} cached + {n_probed} live ({elapsed:.2f}s)"
     if router_st.get("running"):
         fo = f"auto @{int(round(float(router_st.get('switch_threshold', 96))))}% · {router_st.get('policy', 'smart')}" if router_st.get("auto_failover") else "failover OFF"
         source_note += f"  {theme.dim('·')}  router {theme.green('●')} 127.0.0.1:{router_st['port']} {theme.dim(f'({fo})')}"
@@ -547,7 +707,7 @@ def _render_usage_once(
         # 1. Unified Fleet Capacity Graph (when multiple accounts or authenticated accounts exist)
         n_auth = fleet["authenticated_accounts"]
         if n_auth > 0 and len(accounts) > 1:
-            pool_w = max(20, min(36, tw - 56))
+            pool_w = max(12, min(36, tw - 62))
             eff_seats = fleet["effective_seats_free"]
             tot_seats = fleet["total_seats"]
             eff_pct = fleet["effective_free_pct"]
@@ -575,6 +735,14 @@ def _render_usage_once(
                 f"  {theme.bold('7d Weekly Pool ')}  {bar_pool_7d}  {u7_lbl}  "
                 f"{theme.dim(f'· {u7_seats:.2f}/{tot_seats:.2f} seats usable')}"
             )
+            b5_seats = float(fleet.get("blocked_5h_seats") or 0.0)
+            b7_seats = float(fleet.get("blocked_7d_seats") or 0.0)
+            if b5_seats > 0 or b7_seats > 0:
+                # used + usable + blocked = 100%: free capacity on capped accounts is not spendable
+                print(
+                    f"  {' ' * 17}"
+                    + theme.dim(f"blocked by caps: 5h {b5_seats:.2f} · 7d {b7_seats:.2f} seats (limited accounts)")
+                )
 
             # Proportional stacked headroom bar across accounts
             palette = ("green", "cyan", "blue", "magenta", "yellow")
@@ -605,7 +773,19 @@ def _render_usage_once(
                 f"{theme.dim(f'· {eff_seats:.2f}/{tot_seats:.2f} effective seats')}"
             )
             if legend_parts:
-                print(f"  {' ' * 17}{'  '.join(legend_parts)}")
+                # Wrap the legend at the terminal width instead of running off the edge
+                indent = " " * 19
+                cur_line: list[str] = []
+                cur_w = len(indent)
+                for part in legend_parts:
+                    pw = display_width(part)
+                    if cur_line and cur_w + 2 + pw > tw:
+                        print(indent + "  ".join(cur_line))
+                        cur_line, cur_w = [], len(indent)
+                    cur_w += pw + (2 if cur_line else 0)
+                    cur_line.append(part)
+                if cur_line:
+                    print(indent + "  ".join(cur_line))
             print()
 
         # 2. Per-Account Dual-Window Graph (both 5h Session AND 7d Weekly on shared 0..100% scale)
@@ -614,8 +794,8 @@ def _render_usage_once(
         win_w = 3  # matches "WIN" header width cleanly
         used_w = 4  # "100%"
         reset_budget = 28
-        fixed_cols = name_w + 2 + stat_w + 2 + win_w + 2 + 2 + used_w + 2 + reset_budget
-        bar_w = max(16, min(40, tw - fixed_cols))
+        fixed_cols = name_w + 2 + stat_w + 2 + win_w + 2 + 2 + 2 + used_w + 2 + reset_budget  # bar frame: 2
+        bar_w = max(10, min(40, tw - fixed_cols))
         ruler = render_scale_ruler(bar_w, framed=True)
         total_rule_w = min(tw, name_w + 2 + stat_w + 2 + win_w + 2 + (bar_w + 2) + 2 + used_w + 2 + reset_budget)
 
@@ -800,7 +980,7 @@ def _render_usage_once(
         )
 
     if not getattr(args, "watch", None):
-        print(theme.dim("\nTip: `claude-pool` (unified station) · `claude-usage --watch` · `claude-switch --to auto`"))
+        print(theme.dim("\nTip: `claude-pool` · `claude-usage --watch` · `claude-switch --to auto`"))
     return 0
 
 
@@ -816,42 +996,108 @@ def cmd_usage(args: argparse.Namespace) -> int:
         if not accounts:
             raise ValueError(f"Unknown account '{wanted}'.")
 
+    import io
+
+    from claude_hub.ui import fit_lines
+
+    try:
+        is_tty = bool(sys.stdout.isatty())
+    except (ValueError, OSError):
+        is_tty = False
+
+    def _render_frame(state: dict[str, Any] | None) -> tuple[int, list[str]]:
+        # Fetch + render into a buffer first, so the screen is never blank during network probes
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = _render_usage_once(args, home, reg, accounts, theme, watch_state=state)
+        lines = buf.getvalue().rstrip("\n").split("\n")
+        if is_tty and not args.json:
+            lines = fit_lines(lines, term_width())
+        return rc, lines
+
     watch_sec = getattr(args, "watch", None)
     if watch_sec is not None:
         interval = max(5, int(watch_sec))
-        is_tty = sys.stdout.isatty()
+        state: dict[str, Any] = {}
+        out = sys.stdout
+        if is_tty:
+            out.write("\x1b[?1049h\x1b[?25l")  # alternate screen, hide cursor
+            out.flush()
         try:
             while True:
-                if is_tty:
-                    sys.stdout.write("\x1b[H\x1b[2J")
-                    sys.stdout.flush()
-                rc = _render_usage_once(args, home, reg, accounts, theme)
+                rc, lines = _render_frame(state)
                 ts_now = time.strftime("%H:%M:%S")
-                print(theme.dim(f"\nWatching every {interval}s (updated {ts_now} · press Ctrl+C to exit)"))
+                lines += ["", theme.dim(f"Watching every {interval}s (updated {ts_now} · press Ctrl+C to exit)")]
+                if is_tty:
+                    # One write per frame: home, overwrite each line, clear the rest (no flicker)
+                    out.write("\x1b[H" + "".join(f"{ln}\x1b[K\n" for ln in lines) + "\x1b[J")
+                else:
+                    out.write("\n".join(lines) + "\n")
+                out.flush()
                 if rc != 0:
                     return rc
                 time.sleep(interval)
         except KeyboardInterrupt:
             return 0
+        finally:
+            if is_tty:
+                out.write("\x1b[?25h\x1b[?1049l")  # show cursor, leave alternate screen
+                out.flush()
 
-    return _render_usage_once(args, home, reg, accounts, theme)
+    if not is_tty or args.json:
+        return _render_usage_once(args, home, reg, accounts, theme)
+    rc, lines = _render_frame(None)
+    sys.stdout.write("\n".join(lines) + "\n")
+    return rc
+
+
+def _cli_probe_requested(flag: bool = False) -> bool:
+    """CLI (`claude -p`) probes are slow and spend real tokens: only on `--cli-probe` or CLAUDE_HUB_PROBE_MODE=cli."""
+    return bool(flag) or os.environ.get("CLAUDE_HUB_PROBE_MODE", "").strip().lower() == "cli"
+
+
+def _keychain_login_present(acc: dict[str, Any]) -> bool | None:
+    """Whether Claude Code's macOS Keychain login item exists for ``acc``.
+
+    Looks up item metadata only (no ``-w``/``-g``), so it never reads the secret or triggers a
+    Keychain prompt. Returns None when unknown (not macOS, or the lookup itself failed).
+    """
+    if not IS_MACOS:
+        return None
+    if not acc.get("export_config_dir", True):
+        svc = "Claude Code-credentials"
+    else:
+        h8 = hashlib.sha256(str(acc["config_dir"]).encode("utf-8")).hexdigest()[:8]
+        svc = f"Claude Code-credentials-{h8}"
+    try:
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", svc],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return True
+    return False if proc.returncode == 44 else None  # 44 = errSecItemNotFound
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
     theme = _make_theme(args)
-    live_sessions = collect_sessions(reg, home=home)
+    live_sessions = collect_sessions(reg, home=home, include_children=False)
     accounts = sorted(reg["accounts"], key=lambda a: a.get("priority", 99))
     router_st = get_router_status(home)
 
     live_usage: dict[str, AccountUsage] = {}
     cli_probes = {}
     if args.probe:
-        # Use ultra-fast concurrent Usage API by default; fall back to CLI probe if --cli-probe or mocked claude bin
-        use_cli = bool(args.cli_probe) or (
-            bool(os.environ.get("CLAUDE_HUB_CLAUDE_BIN")) and not os.environ.get("CLAUDE_HUB_API_BASE")
-        )
+        # Header-only HTTP usage probes by default; the CLI probe runs a full `claude -p` per account
+        use_cli = _cli_probe_requested(args.cli_probe)
         if use_cli:
             cli_probes = probe_accounts_concurrent(accounts, home=home)
         else:
@@ -866,6 +1112,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         name = acc["name"]
         cdir = pathlib.Path(acc["config_dir"])
         auth_kind, exp = describe_auth_source(cdir)
+        if auth_kind == "keychain" and _keychain_login_present(acc) is False:
+            auth_kind = "none"  # macOS: no 1yr token and no Keychain login item either
         auth_plain = f"1yr · {exp}" if (auth_kind == "1yr-token" and exp) else auth_kind
 
         live_bg = sum(1 for s in live_sessions if name in s.get("bg_accounts", set()))
@@ -1047,6 +1295,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
     theme = _make_theme(args)
+    if args.limit < 1:
+        raise ValueError("--limit must be at least 1.")
 
     sessions = collect_sessions(reg, home=home)
     seen = {s["session_id"] for s in sessions}
@@ -1074,6 +1324,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             or acct in (s.get("fg_accounts") or set())
         ]
 
+    # Live sessions first, then newest activity (recent transcripts interleave with stale job records)
+    sessions.sort(key=lambda s: (bool(s.get("bg_live") or s.get("fg_live")), float(s.get("updated_at") or 0.0)), reverse=True)
     sessions = sessions[: args.limit]
 
     if args.json:
@@ -1081,7 +1333,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         return 0
 
     if not sessions:
-        print(theme.dim("No matching sessions found. Try `claude-sessions --all` to include recent transcripts."))
+        hint = "" if args.all else " Try `claude-sessions --all` to include recent transcripts."
+        print(theme.dim(f"No matching sessions found.{hint}"))
         return 0
 
     tw = term_width()
@@ -1224,21 +1477,35 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
     results_json: list[dict[str, Any]] = []
     exit_code = 0
+    # One process-table/session snapshot for the whole batch (collecting is the slow part).
+    snapshot = collect_sessions(reg, home=home) if len(args.sessions) > 1 else None
 
     for query in args.sessions:
-        plan = build_stop_plan(
-            reg,
-            query,
-            account_filter=args.account,
-            force=args.force,
-            kill=args.kill,
-            remove_bg=args.rm,
-            home=home,
-        )
+        # One bad ID must neither abort the rest of the batch nor swallow the JSON report
+        try:
+            plan = build_stop_plan(
+                reg,
+                query,
+                account_filter=args.account,
+                force=args.force,
+                kill=args.kill,
+                remove_bg=args.rm,
+                home=home,
+                sessions=snapshot,
+            )
+        except (LookupError, ValueError) as exc:
+            exit_code = 1
+            results_json.append({"query": query, "status": "error", "error": str(exc) or type(exc).__name__})
+            if not args.json:
+                print(f"{theme.red_bold('✕')} {query}: {exc}", file=sys.stderr)
+            continue
 
         if args.dry_run:
+            if plan.blocked_by_in_flight:
+                exit_code = 1
             if args.json:
-                results_json.append(plan.to_dict())
+                dry_status = "blocked" if plan.blocked_by_in_flight else ("planned" if plan.targets else "not_running")
+                results_json.append({"query": query, "status": dry_status, "dry_run": True, **plan.to_dict()})
                 continue
             tgts_str = (
                 ", ".join(
@@ -1260,15 +1527,22 @@ def cmd_stop(args: argparse.Namespace) -> int:
             for sh_lbl in plan.in_flight_shells[:3]:
                 if plan.blocked_by_in_flight:
                     print(f"    {theme.dim('├─')} {theme.dim(truncate_text(sh_lbl, 88))}")
-            if plan.blocked_by_in_flight:
-                exit_code = 1
             continue
 
-        outcome = execute_stop(plan, reg)
+        try:
+            outcome = execute_stop(plan, reg)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            exit_code = 1
+            results_json.append(
+                {"query": query, "session_id": plan.session_id, "short_id": plan.short_id, "status": "failed", "error": str(exc)}
+            )
+            if not args.json:
+                print(f"{theme.red_bold('✕')} {plan.short_id}: {exc}", file=sys.stderr)
+            continue
+        if outcome.status in ("blocked", "failed"):
+            exit_code = 1
         if args.json:
-            results_json.append(outcome.to_dict())
-            if outcome.status in ("blocked", "failed"):
-                exit_code = 1
+            results_json.append({"query": query, **outcome.to_dict()})
             continue
 
         if outcome.status == "stopped":
@@ -1300,7 +1574,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 print(f"  {theme.dim('›')} {theme.dim(n)}")
 
     if args.json:
-        print(json.dumps(results_json[0] if len(results_json) == 1 else results_json, indent=2))
+        # Always a list (one entry per query, each with its own "status"), whatever the count
+        print(json.dumps(results_json, indent=2))
     return exit_code
 
 
@@ -1309,10 +1584,18 @@ def cmd_pool(args: argparse.Namespace) -> int:
     reg = load_registry(home)
     theme = _make_theme(args)
 
+    extra = list(getattr(args, "extra", None) or [])
+    resume_query = args.resume
+    if resume_query == RESUME_PICKER:
+        # Bare `--resume`: no ID to resolve, so let Claude Code show its own session picker
+        resume_query = None
+        extra = ["--resume", *extra]
+    args.extra = extra
+
     plan = build_pool_plan(
         reg,
         accounts_raw=args.accounts,
-        resume_query=args.resume,
+        resume_query=resume_query,
         bg=args.bg,
         attach=args.attach,
         safe_permissions=args.safe_permissions,
@@ -1360,6 +1643,121 @@ def cmd_pool(args: argparse.Namespace) -> int:
     return execute_pool(plan, reg, home=home)
 
 
+def _switch_settings_only(
+    args: argparse.Namespace, home: pathlib.Path, reg: dict[str, Any], theme: Theme
+) -> int:
+    """`switch` without `--to`: update pool/threshold/policy of live routes in place (account unchanged)."""
+    amap = account_map(reg)
+    pool = parse_account_list(args.pool, amap) if args.pool else None
+    thresh = clamp_threshold(args.threshold) if args.threshold is not None else None
+    policy = args.policy
+    if policy is not None and policy not in VALID_ROUTING_POLICIES:
+        raise ValueError(f"Invalid policy '{policy}'. Choose: {', '.join(VALID_ROUTING_POLICIES)}")
+    changes = [
+        f"pool → {', '.join(pool)}" if pool is not None else "",
+        f"threshold → {thresh:g}%" if thresh is not None else "",
+        f"policy → {policy}" if policy else "",
+    ]
+    change_s = " · ".join(c for c in changes if c)
+
+    rst = get_router_status(home)
+    running = bool(rst.get("running"))
+    payload: dict[str, Any] = {"reason": "manual"}
+    if pool is not None:
+        payload["pool_accounts"] = pool
+    if thresh is not None:
+        payload["switch_threshold"] = thresh
+    if policy is not None:
+        payload["policy"] = policy
+    notices: list[str] = []
+
+    if args.all:
+        payload["all"] = True
+        sid, short, cur, slot, mode = "", "all", None, None, "LIVE-ROUTED"
+        reason = "" if running else "Local auth router is not running (no live-routed sessions to update)."
+    else:
+        sess = resolve_session(reg, args.session, collect_sessions(reg, home=home, include_children=False))
+        sid, short = sess["session_id"], sess["short_id"]
+        cur = sess.get("routed_account") or sess.get("bg_account") or sess.get("account")
+        slot = sess.get("route_slot")
+        mode = str(sess.get("mode") or "RECENT")
+        if bool(sess.get("routed")) and running:
+            reason = ""
+            payload["session_id"] = sid
+            if slot:
+                payload["slot"] = slot
+            if pool and cur and cur not in pool:
+                notices.append(
+                    f"{short} is still on {cur}, outside the new pool; add `--to auto` to move it now."
+                )
+        else:
+            reason = (
+                f"Session {short} is not live-routed through the local router, "
+                "so its pool/threshold/policy cannot be updated in place."
+            )
+    if reason and args.fallback_handoff:
+        notices.append("--fallback-handoff needs an explicit `--to <account|auto>`; nothing was handed off.")
+
+    plan = LiveSwitchPlan(
+        can_live_switch=not reason,
+        switch_all=bool(args.all),
+        session_id=sid,
+        short_id=short,
+        source_account=cur,
+        source_mode=mode,
+        target_account=cur or "",
+        target_email="",
+        route_slot=slot,
+        pid=None,
+        cwd="",
+        router_port=rst.get("port") if running else None,
+        pool_accounts=pool,
+        switch_threshold=thresh,
+        policy=policy,
+        reason=reason,
+        notices=notices,
+    )
+    plan_d = {**plan.to_dict(), "settings_only": True}
+
+    if reason or args.dry_run:
+        if args.json:
+            print(json.dumps(plan_d, indent=2))
+        elif reason:
+            print(f"{theme.yellow_bold('!')} Cannot update {theme.cyan_bold(short)} in place: {reason}", file=sys.stderr)
+            for n in notices:
+                print(f"  {theme.dim('›')} {n}", file=sys.stderr)
+        else:
+            items = [
+                ("Session", f"{theme.cyan_bold(short)}  {theme.dim(sid or 'all active routed')}"),
+                ("Account", f"{cur or '·'}  {theme.dim('(unchanged)')}"),
+                ("Update", change_s),
+            ]
+            for line in render_kv_panel(theme, "Live Route Settings Plan (dry-run)", items):
+                print(line)
+            for n in notices:
+                print(f"  {theme.yellow('!')} {n}")
+        return 0 if args.dry_run else 1
+
+    res = router_request(home, "POST", "/_hub/switch", payload, timeout=3.0)
+    switched_list = res.get("switched") or []
+    if not switched_list:
+        err = f"The router updated nothing for {short}: no live route matched (the session may have exited)."
+        if args.json:
+            print(json.dumps({"plan": plan_d, "result": res, "error": err}, indent=2))
+        print(f"{theme.red_bold('error:')} {err}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"plan": plan_d, "result": res}, indent=2))
+        return 0
+    print(
+        f"{theme.green_bold('✓')} Updated {theme.bold(str(len(switched_list)))} live route(s) for "
+        f"{theme.cyan_bold(short)}: {change_s} {theme.dim('(account unchanged, no restart)')}"
+    )
+    for n in notices:
+        print(f"  {theme.yellow('!')} {n}")
+    return 0
+
+
 def cmd_switch(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
@@ -1367,6 +1765,9 @@ def cmd_switch(args: argparse.Namespace) -> int:
 
     if not args.to and not args.pool and args.threshold is None and not args.policy:
         raise ValueError("Pass `--to <account|auto>` (or `--pool a,b`, `--threshold N`, `--policy ...`).")
+    if not args.to:
+        # Settings-only update: never auto-pick a new account and never fall back to a handoff
+        return _switch_settings_only(args, home, reg, theme)
 
     plan = build_live_switch_plan(
         reg,
@@ -1385,7 +1786,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         ho_args = argparse.Namespace(
             color=getattr(args, "color", "auto"),
             session=args.session,
-            to=args.to or "auto",
+            to=args.to,
             bg=False,
             attach=False,
             stop_source=False,
@@ -1438,11 +1839,20 @@ def cmd_switch(args: argparse.Namespace) -> int:
         return 0 if args.dry_run else 1
 
     res = execute_live_switch(plan, home=home)
+    switched_list = res.get("switched") or []
+    if not switched_list:
+        err = (
+            f"The router switched nothing for {plan.short_id}: no live route matched "
+            "(the session may have exited, or it was already moved). Check `claude-sessions`."
+        )
+        if args.json:
+            print(json.dumps({"plan": plan.to_dict(), "result": res, "error": err}, indent=2))
+        print(f"{theme.red_bold('error:')} {err}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps({"plan": plan.to_dict(), "result": res}, indent=2))
         return 0
 
-    switched_list = res.get("switched") or []
     badge = format_live_children_badge(plan.live_shells, plan.live_monitors)
     kept = f" — {badge}, scratchpad & context untouched" if badge else " — process, scratchpad & context untouched"
     if plan.switch_all:
@@ -1465,13 +1875,53 @@ def cmd_switch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _router_set_settings(home: pathlib.Path, changes: dict[str, Any]) -> dict[str, Any]:
+    """Apply router settings live (running daemon) or to the config file (stopped daemon)."""
+    st = get_router_status(home)
+    if st.get("running"):
+        return router_request(home, "POST", "/_hub/config", changes)
+    update_router_config_file(home, **changes)
+    return {"ok": True, **changes}
+
+
+def _read_log_tail(path: pathlib.Path, n: int) -> list[str]:
+    """Last ``n`` lines of a (possibly large) log without reading the whole file."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            block = min(size, max(64 * 1024, n * 400))
+            fh.seek(size - block)
+            data = fh.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if block < size and lines:
+        lines = lines[1:]  # first line is probably partial
+    return lines[-n:]
+
+
+def _router_restart_message(theme: Any, st: dict[str, Any], verb: str) -> str:
+    addr = f"127.0.0.1:{st['port']}"
+    if st.get("handover"):
+        how = theme.dim("zero-downtime handover: in-flight responses finish on the old process")
+    else:
+        how = theme.dim("listener restarted; in-flight responses drain in the background")
+    return f"{theme.green_bold('✓')} {verb} local auth router v{st.get('version', __version__)} on {theme.cyan_bold(addr)} (pid {st['pid']}) — {how}"
+
+
 def cmd_router(args: argparse.Namespace) -> int:
     home = resolve_home()
     theme = _make_theme(args)
     action = getattr(args, "action", None) or "status"
+    value = (getattr(args, "value", None) or "").strip()
+    if value and action not in ("failover", "threshold", "policy", "notify"):
+        raise ValueError(f"`claude-router {action}` takes no value (got '{value}')")
 
     if action == "ensure":
-        st = ensure_router_running(home)
+        # Called by every routed launch. A router left running from an older claude-hub version is
+        # upgraded here, but only via zero-downtime handover, so streaming sessions never notice.
+        st = ensure_router_running(home, upgrade_stale=True)
         if not getattr(args, "quiet", False):
             if args.json:
                 print(json.dumps(st, indent=2))
@@ -1498,52 +1948,53 @@ def cmd_router(args: argparse.Namespace) -> int:
             f"{theme.green_bold('✓')} Local auth router running on {theme.cyan_bold(addr)} "
             f"(pid {st['pid']}, failover {fo}, pre-switch {thresh_s}, policy {pol_s})"
         )
+        if st.get("stale"):
+            print(theme.yellow(f"  ! Already running v{st.get('version')} (this is v{__version__}): run `claude-router restart`."))
         print(theme.dim("  New `claude` / `claude-<acct>` / `claude-pool` sessions connect automatically."))
         return 0
 
     if action == "stop":
-        stopped = stop_router_daemon(home)
+        drain = 0.0 if args.force else float(args.drain if args.drain is not None else DEFAULT_DRAIN_TIMEOUT)
+        stopped = stop_router_daemon(home, drain_timeout=drain, wait=True)
         if args.json:
             print(json.dumps({"stopped": stopped}, indent=2))
             return 0
         if stopped:
             print(f"{theme.green_bold('✓')} Stopped local auth router (port, secret & routes preserved for restart).")
+            print(theme.dim("  Routed sessions get connection errors until it is started again (`claude-router start`)."))
         else:
             print(f"{theme.dim('○')} Local auth router is not running.")
         return 0
 
-    if action == "restart":
-        stop_router_daemon(home)
-        st = start_router_daemon(
+    if action in ("restart", "upgrade"):
+        if action == "upgrade" and not args.force:
+            cur = get_router_status(home)
+            if cur.get("running") and not cur.get("stale"):
+                if args.json:
+                    print(json.dumps({**cur, "upgraded": False}, indent=2))
+                else:
+                    print(f"{theme.green_bold('✓')} Router already runs v{cur.get('version')} (current). Nothing to do.")
+                return 0
+        st = restart_router_daemon(
             home,
             port=args.port,
             auto_failover=args.auto_failover,
             switch_threshold=args.threshold,
             policy=args.policy,
+            graceful=not args.force,
         )
         if args.json:
             print(json.dumps(st, indent=2))
             return 0
-        addr = f"127.0.0.1:{st['port']}"
-        print(
-            f"{theme.green_bold('✓')} Restarted local auth router on {theme.cyan_bold(addr)} "
-            f"(pid {st['pid']}) — existing sessions keep their connection."
-        )
+        print(_router_restart_message(theme, st, "Restarted" if action == "restart" else "Upgraded"))
         return 0
 
     if action == "failover":
-        val = (getattr(args, "value", None) or "").strip().lower()
+        val = value.lower()
         if val not in ("on", "off", "true", "false", "1", "0"):
-            raise ValueError("Usage: `claude-hub router failover on|off`")
+            raise ValueError("Usage: `claude-router failover on|off`")
         enabled = val in ("on", "true", "1")
-        st = get_router_status(home)
-        if st.get("running"):
-            res = router_request(home, "POST", "/_hub/config", {"auto_failover": enabled})
-        else:
-            cfg = load_router_config(home)
-            cfg["auto_failover"] = enabled
-            save_router_config(cfg, home)
-            res = {"ok": True, "auto_failover": enabled}
+        res = _router_set_settings(home, {"auto_failover": enabled})
         if args.json:
             print(json.dumps(res, indent=2))
             return 0
@@ -1552,21 +2003,17 @@ def cmd_router(args: argparse.Namespace) -> int:
         return 0
 
     if action == "threshold":
-        raw_v = (getattr(args, "value", None) or "").strip().rstrip("%")
+        raw_v = value.rstrip("%")
         if not raw_v:
-            raise ValueError("Usage: `claude-hub router threshold <50-99>` (e.g. `claude-router threshold 96`)")
+            raise ValueError("Usage: `claude-router threshold <50-99>` (e.g. `claude-router threshold 96`)")
         try:
-            tval = clamp_threshold(float(raw_v))
+            num = float(raw_v)
         except ValueError as exc:
             raise ValueError(f"Invalid threshold '{raw_v}'. Expected a number between 50 and 99.") from exc
-        st = get_router_status(home)
-        if st.get("running"):
-            res = router_request(home, "POST", "/_hub/config", {"switch_threshold": tval})
-        else:
-            cfg = load_router_config(home)
-            cfg["switch_threshold"] = tval
-            save_router_config(cfg, home)
-            res = {"ok": True, "switch_threshold": tval}
+        if not 50.0 <= num <= 99.0:
+            raise ValueError(f"Threshold {num:g} is out of range. Expected a number between 50 and 99.")
+        tval = clamp_threshold(num)
+        res = _router_set_settings(home, {"switch_threshold": tval})
         if args.json:
             print(json.dumps(res, indent=2))
             return 0
@@ -1577,17 +2024,10 @@ def cmd_router(args: argparse.Namespace) -> int:
         return 0
 
     if action == "policy":
-        pol = (getattr(args, "value", None) or "").strip().lower()
+        pol = value.lower()
         if pol not in VALID_ROUTING_POLICIES:
-            raise ValueError(f"Usage: `claude-hub router policy {'|'.join(VALID_ROUTING_POLICIES)}`")
-        st = get_router_status(home)
-        if st.get("running"):
-            res = router_request(home, "POST", "/_hub/config", {"policy": pol})
-        else:
-            cfg = load_router_config(home)
-            cfg["policy"] = pol
-            save_router_config(cfg, home)
-            res = {"ok": True, "policy": pol}
+            raise ValueError(f"Usage: `claude-router policy {'|'.join(VALID_ROUTING_POLICIES)}`")
+        res = _router_set_settings(home, {"policy": pol})
         if args.json:
             print(json.dumps(res, indent=2))
             return 0
@@ -1599,13 +2039,51 @@ def cmd_router(args: argparse.Namespace) -> int:
         print(f"{theme.green_bold('✓')} Router scheduling policy set to {theme.cyan_bold(pol)} {theme.dim(f'({desc_map[pol]})')}")
         return 0
 
+    if action == "notify":
+        lvl = value.lower()
+        if lvl == "test":
+            sent = send_desktop_notification("Test notification", "claude-hub notifications are working")
+            if args.json:
+                print(json.dumps({"sent": sent}, indent=2))
+            elif sent:
+                print(f"{theme.green_bold('✓')} Sent a test notification.")
+            else:
+                print(f"{theme.yellow('!')} Desktop notifications are not available here (or CLAUDE_HUB_NO_NOTIFY is set).")
+            return 0 if sent else 1
+        if not lvl:
+            cur = get_router_status(home)
+            level = str(cur.get("notify") or load_router_config(home).get("notify", "important"))
+            if args.json:
+                print(json.dumps({"notify": level}, indent=2))
+            else:
+                print(f"Notifications: {theme.cyan_bold(level)}  {theme.dim('(off | important | all | test)')}")
+            return 0
+        if lvl not in VALID_NOTIFY_LEVELS:
+            raise ValueError("Usage: `claude-router notify off|important|all|test`")
+        res = _router_set_settings(home, {"notify": lvl})
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        desc = {
+            "off": "no desktop notifications",
+            "important": "quota failovers, revoked tokens, all accounts exhausted",
+            "all": "important events + every proactive pre-limit switch",
+        }[lvl]
+        print(f"{theme.green_bold('✓')} Notifications set to {theme.cyan_bold(lvl)} {theme.dim(f'({desc})')}")
+        return 0
+
     if action == "logs":
+        n = int(args.lines if args.lines is not None else 30)
+        if not 1 <= n <= 100_000:
+            raise ValueError("--lines must be between 1 and 100000")
         lp = router_log_path(home)
-        if not lp.is_file():
+        tail = _read_log_tail(lp, n) if lp.is_file() else []
+        if args.json:
+            print(json.dumps(tail, indent=2))
+            return 0
+        if not tail:
             print(theme.dim("No router logs yet."))
             return 0
-        lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
-        tail = lines[-int(args.lines or 30) :]
         for ln in tail:
             print(ln)
         return 0
@@ -1629,17 +2107,36 @@ def cmd_router(args: argparse.Namespace) -> int:
         ("Status", status_badge),
         ("Endpoint", f"http://127.0.0.1:{st['port']}  {theme.dim('(loopback-only, 0600 secret)')}"),
         ("Auto-rotate", fo_badge),
+        ("Notify", theme.dim(str(st.get("notify") or "important"))),
     ]
     if st.get("running"):
         pro_s = f" ({st.get('proactive_swaps', 0)} proactive)" if st.get("proactive_swaps") else ""
+        infl = int(st.get("inflight") or 0)
+        infl_s = f" · {infl} in flight" if infl else ""
+        ver_s = f"v{st.get('version') or '?'}"
         meta.append(
             (
                 "Daemon",
-                f"pid {st['pid']} · {st.get('total_requests', 0)} reqs · {st.get('total_swaps', 0)} swaps{pro_s}",
+                f"pid {st['pid']} · {ver_s} · {st.get('total_requests', 0)} reqs · "
+                f"{st.get('total_swaps', 0)} swaps{pro_s}{infl_s}",
             )
         )
     for line in render_header(theme, "claude-hub Live Auth Router", f"v{__version__}", meta=meta):
         print(line)
+    if st.get("stale"):
+        print(
+            theme.yellow_bold("  ! ")
+            + theme.yellow(f"The running router is v{st.get('version')}, but claude-hub is v{__version__}. ")
+            + theme.dim("Run `claude-router restart` to load the new code.")
+        )
+        if "handover" not in (st.get("features") or []):
+            print(theme.dim("    (This old router cannot hand over live connections: restart when no session is mid-response.)"))
+    if st.get("unresponsive_pid"):
+        print(
+            theme.red_bold("  ✗ ")
+            + theme.red(f"Router pid {st['unresponsive_pid']} is alive but not answering. ")
+            + theme.dim("Run `claude-router restart --force`.")
+        )
 
     slots = [sl for sl in ((snap or {}).get("slots") or {}).values() if isinstance(sl, dict) and sl.get("alive")]
     if slots:
@@ -1696,6 +2193,65 @@ def cmd_router(args: argparse.Namespace) -> int:
             print(theme.dim("  Run `claude-router start` or launch `claude-pool` / `claude` (auto-starts)."))
         else:
             print(theme.dim("  Launch `claude-pool` (or `claude` / `claude-<acct>`) to connect automatically."))
+    return 0
+
+
+_NO_ASSET_REFRESH_CMDS = frozenset({"init", "sync", "statusline", "doctor", "uninstall"})
+_AUTO_ASSET_REFRESH = True
+
+
+def _refresh_generated_assets(cmd: str | None) -> None:
+    """After a claude-hub upgrade, rewrite the stale launcher/wrappers once (cheap stamp check).
+
+    The generated ``claude-profile`` launcher and ``claude-<acct>`` wrappers are copies written by
+    ``claude-hub sync``; without this they keep running old code until the user re-syncs.
+    """
+    if not _AUTO_ASSET_REFRESH or cmd in _NO_ASSET_REFRESH_CMDS or os.environ.get("CLAUDE_HUB_NO_AUTO_SYNC"):
+        return
+    try:
+        from claude_hub import sync as sync_mod
+
+        refresh = getattr(sync_mod, "ensure_generated_assets_current", None)
+        if refresh is None:
+            return
+        refreshed = refresh(resolve_home())
+    except Exception:
+        return
+    if refreshed and sys.stderr.isatty():
+        print(f"claude-hub: refreshed {', '.join(refreshed)} for v{__version__}", file=sys.stderr)
+
+
+def cmd_statusline(args: argparse.Namespace) -> int:
+    """`claude-hub statusline`: Claude Code statusLine command, or (--install) wire it into profiles."""
+    from claude_hub import statusline as sl
+
+    if not (args.install or args.uninstall):
+        return sl.main()
+    home = resolve_home()
+    theme = _make_theme(args)
+    reg = load_registry(home)
+    accounts = reg.get("accounts") or []
+    if args.account:
+        wanted = {a.strip() for a in args.account.split(",") if a.strip()}
+        unknown = wanted - {str(a.get("name")) for a in accounts}
+        if unknown:
+            raise ValueError(f"Unknown account(s): {', '.join(sorted(unknown))}")
+        accounts = [a for a in accounts if str(a.get("name")) in wanted]
+    dirs: list[pathlib.Path] = []
+    for acc in accounts:
+        d = pathlib.Path(str(acc.get("config_dir"))).expanduser()
+        if not any(same_path(d, x) for x in dirs):
+            dirs.append(d)
+    results = sl.install_statusline(dirs, home=home, force=args.force, uninstall=args.uninstall)
+    if args.json:
+        print(json.dumps(results, indent=2))
+        return 0
+    for r in results:
+        ok = r["result"].startswith(("installed", "removed", "already"))
+        mark = theme.green_bold("✓") if ok else theme.yellow("!")
+        print(f"{mark} {short_path(r['config_dir'], home)}: {r['result']}")
+    if not args.uninstall:
+        print(theme.dim("  Takes effect in new (or resumed) Claude Code sessions."))
     return 0
 
 
@@ -1765,20 +2321,48 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         return 0
-    rc = execute_handoff(plan, reg, home=home)
-    if rc == 0 and plan.live_switch and not args.json:
-        print(
-            f"\n{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}: "
-            f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
-            f"{theme.dim('(no restart — monitors, shells & context unaffected)')}"
+    if plan.live_switch:
+        # Same router call as execute_handoff's live path, but we need the result to verify it applied
+        res = execute_live_switch(
+            LiveSwitchPlan(
+                can_live_switch=True,
+                switch_all=False,
+                session_id=plan.session_id,
+                short_id=plan.short_id,
+                source_account=plan.source_account,
+                source_mode=plan.source_mode,
+                target_account=plan.target_account,
+                target_email=plan.target_email,
+                route_slot=plan.route_slot,
+                pid=None,
+                cwd=plan.cwd,
+                router_port=None,
+            ),
+            home=home,
         )
-    return rc
+        if not (res.get("switched") or []):
+            print(
+                f"{theme.red_bold('error:')} The router switched nothing for {plan.short_id}: no live route matched "
+                "(the session may have exited, or it was already moved). Check `claude-sessions`.",
+                file=sys.stderr,
+            )
+            return 1
+        if not args.json:
+            print(
+                f"\n{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}: "
+                f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
+                f"{theme.dim('(no restart — monitors, shells & context unaffected)')}"
+            )
+        return 0
+    return execute_handoff(plan, reg, home=home)
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
     theme = _make_theme(args)
+    for sd in {normalize_path(shared_dir(home)): shared_dir(home), normalize_path(reg["shared_dir"]): pathlib.Path(reg["shared_dir"])}.values():
+        _harden_shared_dir(sd)
 
     report = sync_all(
         reg,
@@ -1811,7 +2395,11 @@ def cmd_add(args: argparse.Namespace) -> int:
     if name in account_map(reg):
         raise ValueError(f"Account '{name}' already exists.")
 
-    cdir = pathlib.Path(args.config_dir).expanduser() if args.config_dir else (home / f".claude-{name}")
+    # Always store an absolute path: a relative one would resolve against whatever cwd claude-hub runs in
+    cdir = pathlib.Path(args.config_dir).expanduser().resolve() if args.config_dir else (home / f".claude-{name}")
+    conflict = _profile_dir_conflict(cdir, home, reg, account=name)
+    if conflict:
+        raise ValueError(f"Refusing to use {cdir} as a profile directory: {conflict}.")
     cdir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     if not (cdir / "settings.json").exists():
@@ -1821,7 +2409,11 @@ def cmd_add(args: argparse.Namespace) -> int:
                 shutil.copy2(src_s, cdir / "settings.json")
                 break
 
-    pri = args.priority or (max((a.get("priority", 0) for a in reg["accounts"]), default=0) + 1)
+    pri = (
+        args.priority
+        if args.priority is not None
+        else max((a.get("priority", 0) for a in reg["accounts"]), default=0) + 1
+    )
     disp = (args.display or name[:2]).upper()
     reg["accounts"].append(
         {
@@ -1846,16 +2438,66 @@ def cmd_add(args: argparse.Namespace) -> int:
     return 0
 
 
-def _assert_deletable_profile_dir(cdir: pathlib.Path, home: pathlib.Path) -> None:
-    """Guard `remove --delete-dir` against a corrupted registry pointing at precious directories."""
-    protected = [home, shared_dir(home), home / ".claude", bin_dir(home)]
-    if not cdir.is_absolute() or any(same_path(cdir, p) for p in protected) or same_path(cdir, cdir.anchor):
-        raise ValueError(f"Refusing to delete protected directory {cdir}.")
+def _guard_path_key(path: os.PathLike[str] | str) -> str:
+    """Comparable form of ``path``: symlinks resolved, normalized, case-folded on case-insensitive OSes."""
+    p = pathlib.Path(path).expanduser()
     try:
-        home.resolve().relative_to(cdir.resolve())
-    except ValueError:
-        return  # home is not inside cdir: safe
-    raise ValueError(f"Refusing to delete {cdir}: it contains your home directory.")
+        p = p.resolve()
+    except (OSError, RuntimeError):
+        p = p.absolute()
+    key = normalize_path(p)
+    return key.casefold() if (IS_MACOS or IS_WINDOWS) else key
+
+
+def _path_relation(a: os.PathLike[str] | str, b: os.PathLike[str] | str) -> str | None:
+    """Return "is", "is inside" or "contains" for how ``a`` relates to ``b`` (None if disjoint)."""
+    ka, kb = _guard_path_key(a), _guard_path_key(b)
+    if ka == kb:
+        return "is"
+    if ka.startswith(kb.rstrip(os.sep) + os.sep):
+        return "is inside"
+    if kb.startswith(ka.rstrip(os.sep) + os.sep):
+        return "contains"
+    return None
+
+
+def _profile_dir_conflict(
+    cdir: pathlib.Path, home: pathlib.Path, reg: dict[str, Any], *, account: str | None
+) -> str | None:
+    """Why ``cdir`` must not be (or be deleted as) ``account``'s profile directory, or None if safe.
+
+    Linking a profile's shared entries back into ~/.claude-shared (or deleting a directory that holds
+    it, the scratchpad, the wrappers or another account's profile) destroys data for every account.
+    """
+    protected: list[tuple[str, pathlib.Path, bool]] = [  # (label, path, profile may live inside it)
+        ("your home directory", home, True),
+        ("the shared state directory", shared_dir(home), False),
+        ("the shared state directory", pathlib.Path(reg.get("shared_dir") or shared_dir(home)), False),
+        ("the persistent scratchpad (tmpdir)", pathlib.Path(reg.get("tmpdir") or (shared_dir(home) / "tmp")), False),
+        ("the wrapper bin directory", bin_dir(home), False),
+    ]
+    if account != "default":
+        protected.append(("the default ~/.claude profile", home / ".claude", False))
+    for acc in reg.get("accounts", []):
+        if acc.get("name") != account and acc.get("config_dir"):
+            protected.append((f"the profile of account '{acc['name']}'", pathlib.Path(acc["config_dir"]), False))
+    for label, path, may_live_inside in protected:
+        rel = _path_relation(cdir, path)
+        if rel is None or (rel == "is inside" and may_live_inside):
+            continue
+        return f"it {rel} {label} ({path})"
+    return None
+
+
+def _assert_deletable_profile_dir(
+    cdir: pathlib.Path, home: pathlib.Path, reg: dict[str, Any] | None = None, account: str | None = None
+) -> None:
+    """Guard `remove --delete-dir` against a corrupted registry pointing at precious directories."""
+    if not cdir.is_absolute() or same_path(cdir, cdir.anchor):
+        raise ValueError(f"Refusing to delete protected directory {cdir}.")
+    conflict = _profile_dir_conflict(cdir, home, reg or {}, account=account)
+    if conflict:
+        raise ValueError(f"Refusing to delete {cdir}: {conflict}.")
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
@@ -1873,7 +2515,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
     acc = amap[name]
     cdir = pathlib.Path(acc["config_dir"])
     if args.delete_dir:
-        _assert_deletable_profile_dir(cdir, home)
+        _assert_deletable_profile_dir(cdir, home, reg, name)
 
     reg["accounts"] = [a for a in reg["accounts"] if a["name"] != name]
     save_registry(reg, home=home)
@@ -1914,7 +2556,11 @@ def cmd_token(args: argparse.Namespace) -> int:
         raise ValueError(f"Unknown account '{name}'. Available: {', '.join(account_map(reg))}")
 
     if args.from_stdin:
-        raw = sys.stdin.read()
+        if sys.stdin.isatty():
+            # Interactive terminal: never echo the secret into scrollback, and don't wait silently for EOF
+            raw = getpass.getpass(f"Paste the setup-token for {name} (input hidden): ")
+        else:
+            raw = sys.stdin.read()
         tf, mf, masked = save_account_token(reg, name, raw, home=home)
     elif args.file:
         raw = pathlib.Path(args.file).expanduser().read_text(encoding="utf-8")
@@ -1929,10 +2575,24 @@ def cmd_token(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     home = resolve_home()
-    reg = load_registry(home)
     theme = _make_theme(args)
-
-    report = run_doctor(reg, home=home, probe=args.probe, fix=args.fix)
+    try:
+        reg = load_registry(home)
+    except FileNotFoundError:
+        # Fresh install: report it as a FAIL (with JSON in --json mode) instead of aborting
+        reg = {"accounts": []}
+        report = DoctorReport(
+            checks=[
+                CheckResult(
+                    "FAIL",
+                    "registry",
+                    f"claude-hub is not initialized ({short_path(str(registry_path(home)), home)} is missing); "
+                    "run `claude-hub init --install-shell`",
+                )
+            ]
+        )
+    else:
+        report = run_doctor(reg, home=home, probe=args.probe, fix=args.fix)
 
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
@@ -2090,6 +2750,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         help="Auto-refresh dashboard every N seconds (default: 30)",
     )
     p_us.add_argument("--cached", action="store_true", help="Use cached usage data if <5m old")
+    p_us.add_argument("--refresh", action="store_true", help="Probe every account live (default: reuse telemetry <2m old)")
     p_us.add_argument("--local", action="store_true", help="Show local shared session/task/scratchpad telemetry (zero network unless --live)")
     p_us.add_argument("--live", action="store_true", help="Combine live API quotas with --local summary")
     p_us.add_argument("--zero-cost", action="store_true", help="Prefer the interactive login's /api/oauth/usage endpoint (macOS Keychain or .credentials.json; 0 tokens)")
@@ -2157,7 +2818,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         action="append",
         help="Comma-separated (or repeated) account names to pool interchangeably (default: all accounts)",
     )
-    p_pl.add_argument("-r", "--resume", default=None, help="Resume an existing session ID inside the unified pool")
+    p_pl.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const=RESUME_PICKER,
+        default=None,
+        metavar="ID",
+        help="Resume an existing session ID inside the unified pool (no ID: Claude Code's session picker)",
+    )
     p_pl.add_argument("--threshold", type=float, default=None, help="Proactive switch threshold %% before 100%% cap (50-99, default: 96)")
     p_pl.add_argument(
         "--policy",
@@ -2195,6 +2864,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "  claude-switch --to auto                      # Switch active session to best expiry-aware account\n"
             "  claude-switch 3e9e32c0 --to backup           # Next request from 3e9e32c0 bills to backup\n"
             "  claude-switch 3e9e32c0 --pool work,backup    # Pin session's auto-rotation pool live\n"
+            "  claude-switch --all --threshold 90           # Settings only: no --to never moves accounts\n"
             "  claude-switch --all --to backup              # Move ALL live routed sessions to backup\n"
             "  claude-switch 3e9e32c0 --to auto --dry-run   # Preview live switch without changing routes\n"
             "  claude-switch 3e9e32c0 --to backup --fallback-handoff\n"
@@ -2202,16 +2872,22 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         ),
     )
     p_sw.add_argument("session", nargs="?", default="latest", help="Session UUID, 8-char ID, slot ID, or 'latest'")
-    p_sw.add_argument("--to", default=None, help="Target account name (or 'auto' for smart expiry-aware selection)")
+    p_sw.add_argument(
+        "--to",
+        default=None,
+        help="Target account name (or 'auto' for smart expiry-aware selection); without it, "
+        "--pool/--threshold/--policy only update settings and the account stays the same",
+    )
     p_sw.add_argument("--pool", action="append", help="Update this session's auto-rotation pool (comma-separated, e.g. work,backup)")
     p_sw.add_argument("--threshold", type=float, default=None, help="Update this session's proactive switch threshold %% (50-99)")
     p_sw.add_argument("--policy", choices=list(VALID_ROUTING_POLICIES), default=None, help="Update this session's scheduling policy")
-    p_sw.add_argument("--all", action="store_true", help="Live-switch ALL currently routed sessions at once")
+    p_sw.add_argument("--all", action="store_true", help="Apply to ALL currently routed sessions at once")
     p_sw.add_argument("--probe-target", action="store_true", help="When --to auto, fetch fresh live quotas before picking")
     p_sw.add_argument(
         "--fallback-handoff",
         action="store_true",
-        help="If the session is not live-routed, automatically fall back to safe `claude-handoff`",
+        help="If the session is not live-routed, fall back to a safe `claude-handoff` (requires --to; "
+        "Claude Code flags for the relaunch go after `--`)",
     )
     p_sw.add_argument("--dry-run", action="store_true", help="Preview switch plan without modifying routes")
     p_sw.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -2220,7 +2896,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     # router (local loopback auth-routing daemon)
     p_rt = _add_sub(
         "router",
-        help="Manage the local loopback auth router (status, start, stop, failover, threshold, policy, logs)",
+        help="Manage the local loopback auth router (status, start, stop, restart, upgrade, failover, threshold, policy, notify, logs)",
         description=(
             "Manage claude-hub's local 127.0.0.1 auth-routing daemon. It powers `claude-pool`,\n"
             "in-place `claude-switch`, proactive pre-limit switching (default 96%) and automatic\n"
@@ -2243,7 +2919,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "  claude-router policy smart                   # smart (expiry-first) | headroom | priority\n"
             "  claude-router failover on                    # Enable proactive + HTTP 429/401 failover\n"
             "  claude-router failover off                   # Require manual `claude-switch` only\n"
-            "  claude-router restart                        # Restart daemon on same port (sessions keep working)\n"
+            "  claude-router restart                        # Load new code; zero-downtime handover when supported\n"
+            "  claude-router upgrade                        # Restart only if the running router is outdated\n"
+            "  claude-router notify important               # Desktop alerts: off | important | all | test\n"
             "  claude-router logs --lines 50                # Show recent switch & failover log entries"
         ),
     )
@@ -2251,19 +2929,73 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "action",
         nargs="?",
         default="status",
-        choices=["status", "routes", "start", "stop", "restart", "ensure", "failover", "threshold", "policy", "logs"],
+        choices=[
+            "status",
+            "routes",
+            "start",
+            "stop",
+            "restart",
+            "upgrade",
+            "ensure",
+            "failover",
+            "threshold",
+            "policy",
+            "notify",
+            "logs",
+        ],
         help="Router action (default: status)",
     )
-    p_rt.add_argument("value", nargs="?", default=None, help="Value for `failover` (on|off), `threshold` (50-99), or `policy` (smart|headroom|priority)")
+    p_rt.add_argument(
+        "value",
+        nargs="?",
+        default=None,
+        help="Value for `failover` (on|off), `threshold` (50-99), `policy` (smart|headroom|priority) "
+        "or `notify` (off|important|all|test)",
+    )
     p_rt.add_argument("--port", type=int, default=None, help="Bind port on 127.0.0.1 (default: 17842)")
     p_rt.add_argument("--threshold", type=float, default=None, help="Proactive pre-switch threshold %% (50-99, default: 96)")
     p_rt.add_argument("--policy", choices=list(VALID_ROUTING_POLICIES), default=None, help="Scheduling policy (smart|headroom|priority)")
     p_rt.add_argument("--auto-failover", dest="auto_failover", action="store_true", default=None, help="Enable proactive + HTTP 429/401 failover")
     p_rt.add_argument("--no-auto-failover", dest="auto_failover", action="store_false", help="Disable automatic failover")
     p_rt.add_argument("--lines", type=int, default=30, help="Number of log lines to display for `logs`")
+    p_rt.add_argument(
+        "--drain",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="`stop`: let in-flight responses finish for up to SECONDS (default: 30)",
+    )
+    p_rt.add_argument(
+        "--force",
+        action="store_true",
+        help="`stop`/`restart`: do not wait for in-flight responses; `upgrade`: restart even if current",
+    )
     p_rt.add_argument("--quiet", action="store_true", help="Suppress output (used by `router ensure`)")
     p_rt.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_rt.set_defaults(func=cmd_router)
+
+    # statusline (Claude Code statusLine command)
+    p_sl = _add_sub(
+        "statusline",
+        help="Claude Code status line: serving account, 5h/7d quota & ready accounts (--install to enable)",
+        description=(
+            "Prints a one-line status for Claude Code's `statusLine` setting: the account actually serving\n"
+            "this session (after live switches / failovers), its 5h and 7d utilization with reset countdowns,\n"
+            "and how many accounts are ready. Reads only local files (no network, no tokens), so it is fast."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-hub statusline --install              # Add to every profile's settings.json\n"
+            "  claude-hub statusline --install --account work,personal\n"
+            "  claude-hub statusline --uninstall            # Remove it again (only if claude-hub added it)"
+        ),
+    )
+    p_sl.add_argument("--install", action="store_true", help="Add the status line to each profile's settings.json")
+    p_sl.add_argument("--uninstall", action="store_true", help="Remove the claude-hub status line from profiles")
+    p_sl.add_argument("--account", default=None, help="Comma-separated accounts to (un)install for (default: all)")
+    p_sl.add_argument("--force", action="store_true", help="Replace an existing non-claude-hub statusLine")
+    p_sl.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_sl.set_defaults(func=cmd_statusline)
 
     # handoff / adopt
     def _add_handoff_flags(sp: argparse.ArgumentParser, *, default_bg: bool, default_attach: bool) -> None:
@@ -2271,8 +3003,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         sp.add_argument("--to", required=True, help="Target account name (or 'auto' for smart expiry-aware selection)")
         sp.add_argument("--bg", action="store_true", default=default_bg, help="Launch resumed session in target background daemon")
         sp.add_argument("--attach", action="store_true", default=default_attach, help="Attach terminal to target background session (implies --bg)")
-        sp.add_argument("--stop-source", action="store_true", help="Stop source BG/FG session first (saves active shell/monitor commands to scratchpad)")
-        sp.add_argument("--keep-source", action="store_true", help="Never stop source worker")
+        src_mode = sp.add_mutually_exclusive_group()
+        src_mode.add_argument("--stop-source", action="store_true", help="Stop source BG/FG session first (saves active shell/monitor commands to scratchpad)")
+        src_mode.add_argument("--keep-source", action="store_true", help="Never stop source worker")
         sp.add_argument("--fork", action="store_true", help="Fork session ID while keeping shared task list & scratchpad")
         sp.add_argument("--restart", action="store_true", help="Force process relaunch even if the session is live-routed")
         sp.add_argument("--safe-permissions", action="store_true", help="Opt out of default --dangerously-skip-permissions")
@@ -2447,50 +3180,110 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     return p, sp_map
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw = list(sys.argv[1:] if argv is None else argv)
+# Real Claude Code long flags: never reported as typos of our own flags when passed through
+_CLAUDE_CODE_FLAGS = frozenset(
+    (
+        "--add-dir", "--agent", "--agents", "--allowedTools", "--allowed-tools", "--append-system-prompt",
+        "--append-system-prompt-file", "--betas", "--chrome", "--no-chrome", "--continue",
+        "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--debug", "--debug-file",
+        "--disallowedTools", "--disallowed-tools", "--effort", "--fallback-model", "--file", "--fork-session",
+        "--from-pr", "--ide", "--include-partial-messages", "--input-format", "--json-schema",
+        "--max-budget-usd", "--max-turns", "--mcp-config", "--mcp-debug", "--model", "--name",
+        "--no-session-persistence", "--output-format", "--permission-mode", "--permission-prompt-tool",
+        "--plugin-dir", "--print", "--remote", "--replay-user-messages", "--resume", "--sandbox",
+        "--session-id", "--setting-sources", "--settings", "--strict-mcp-config", "--system-prompt",
+        "--system-prompt-file", "--teleport", "--tools", "--verbose", "--version", "--worktree",
+    )
+)  # fmt: skip
+# Things a session positional may legitimately be: 'latest', a router slot ID, or a (prefix of a) UUID
+_SESSION_QUERY_RE = re.compile(r"^(latest|p\d+-[\w.-]+|[0-9a-f][0-9a-f-]{5,})$", re.IGNORECASE)
+_GLOBAL_COLORS = ("auto", "always", "never")
 
-    # `claude-hub launch <account> [claude args...]` forwards every argument verbatim to Claude Code,
-    # so it must bypass argparse entirely (flags like `-p`/`--resume` belong to Claude, not us).
-    if raw and raw[0] in ("launch", "exec"):
-        from claude_hub.launcher import main as launch_main
 
-        return launch_main(raw[1:])
+def _scan_global_prefix(raw: list[str]) -> tuple[int, bool, str]:
+    """Skip leading global options; return (index of first other token, saw -h/--help, color)."""
+    i, saw_help, color = 0, False, "auto"
+    while i < len(raw):
+        tok = raw[i]
+        if tok in ("-h", "--help"):
+            saw_help = True
+            i += 1
+        elif tok == "--color" and i + 1 < len(raw) and raw[i + 1] in _GLOBAL_COLORS:
+            color = raw[i + 1]
+            i += 2
+        elif tok.startswith("--color=") and tok.split("=", 1)[1] in _GLOBAL_COLORS:
+            color = tok.split("=", 1)[1]
+            i += 1
+        else:
+            break
+    return i, saw_help, color
 
-    prepare_console()
-    parser, subparsers = build_parser()
-    passthrough: list[str] = []
-    if "--" in raw:
-        idx = raw.index("--")
-        passthrough = raw[idx + 1 :]
-        raw = raw[:idx]
 
-    args, unknown = parser.parse_known_args(raw)
+def _checked_passthrough(
+    args: argparse.Namespace,
+    unknown: list[str],
+    passthrough: list[str],
+    raw: list[str],
+    sub: argparse.ArgumentParser,
+) -> list[str]:
+    """Validate the arguments a pool/switch/handoff/adopt command would forward to Claude Code.
 
-    # Rich grouped help on no-args, -h/--help, or `help` subcommand
-    if args.cmd is None or (args.help and args.cmd is None):
-        theme = _make_theme(args)
-        print(render_help_overview(theme))
-        return 0
-    if args.cmd == "help":
-        return cmd_help(args, parser, subparsers)
+    Everything after ``--`` always passes through untouched. Unknown options before it pass through
+    too, except near-typos of our own flags (``--dryrun`` must never silently run the real thing).
+    """
+    ours = sorted({o for act in sub._actions for o in act.option_strings if o.startswith("--")})
+    for tok in unknown:
+        name = tok.split("=", 1)[0]
+        if not name.startswith("--") or name in _CLAUDE_CODE_FLAGS:
+            continue
+        match = difflib.get_close_matches(name, ours, n=1, cutoff=0.75)
+        if match:
+            sub.error(f"unrecognized option '{name}' (did you mean '{match[0]}'?). Pass Claude Code flags after `--`.")
 
-    if args.cmd in ("pool", "station", "handoff", "switch", "reroute", "adopt", "bg-adopt"):
-        args.extra = unknown + passthrough
-    elif unknown or passthrough:
-        parser.error(f"unrecognized arguments: {' '.join(unknown + passthrough)}")
+    # `handoff --to work --model opus` must not treat 'opus' (the --model value) as the session ID
+    extra = list(unknown)
+    sess = getattr(args, "session", None)
+    if isinstance(sess, str) and sess != "latest" and not _SESSION_QUERY_RE.match(sess):
+        for j in range(1, len(raw)):
+            prev = raw[j - 1]
+            if raw[j] == sess and prev in extra and prev.startswith("-") and "=" not in prev:
+                if any(not t.startswith("-") and _SESSION_QUERY_RE.match(t) for t in extra):
+                    sub.error(
+                        f"'{sess}' looks like the value of {prev}, not a session ID. "
+                        "Put Claude Code flags after `--`, e.g. `claude-hub handoff <ID> --to <acct> -- --model opus`."
+                    )
+                extra.insert(extra.index(prev) + 1, sess)
+                args.session = "latest"
+                break
 
-    if getattr(args, "attach", False):
-        args.bg = True
+    if args.cmd in ("switch", "reroute") and not getattr(args, "fallback_handoff", False) and (extra or passthrough):
+        sub.error(
+            f"unrecognized arguments: {' '.join(extra + passthrough)} "
+            "(a live switch takes no Claude Code flags; they only apply with --fallback-handoff)"
+        )
+    return extra + passthrough
 
+
+def _quiet_broken_pipe() -> None:
+    """Point stdout at devnull so the interpreter's exit-time flush cannot raise BrokenPipeError again."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+
+
+def _dispatch(func: Any, args: argparse.Namespace) -> int:
+    """Run a command with uniform error handling; flush inside the guard so a closed pipe exits quietly."""
     try:
-        return int(args.func(args))
+        rc = int(func(args))
+        if sys.stdout is not None:
+            sys.stdout.flush()
+        return rc
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:
         # Output piped into a closed reader (e.g. `claude-hub sessions | head`): exit quietly.
-        with contextlib.suppress(OSError):
-            sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - silence the interpreter's flush
+        _quiet_broken_pipe()
         return 0
     except (
         LookupError,
@@ -2507,7 +3300,68 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{theme.red_bold('error:')} {msg}", file=sys.stderr)
         if isinstance(exc, OSError) and not isinstance(exc, (FileNotFoundError, PermissionError)):
             print(theme.dim("  (set CLAUDE_HUB_DEBUG=1 for a full traceback)"), file=sys.stderr)
-        return 1
+        code = getattr(exc, "returncode", None)  # e.g. auth.SetupTokenError: propagate claude's status
+        return code if isinstance(code, int) and 0 < code < 256 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+
+    # `claude-hub launch <account> [claude args...]` forwards every argument verbatim to Claude Code,
+    # so it must bypass argparse entirely (flags like `-p`/`--resume` belong to Claude, not us).
+    # Leading global options (`--color X`, `-h`) may precede it.
+    first, top_help, top_color = _scan_global_prefix(raw)
+    if first < len(raw) and raw[first] in ("launch", "exec"):
+        from claude_hub.launcher import launch_help_text
+        from claude_hub.launcher import main as launch_main
+
+        if top_help:
+            print(launch_help_text())
+            return 0
+        return launch_main(raw[first + 1 :])
+
+    prepare_console()
+    parser, subparsers = build_parser()
+    passthrough: list[str] = []
+    if "--" in raw:
+        idx = raw.index("--")
+        passthrough = raw[idx + 1 :]
+        raw = raw[:idx]
+
+    def _show_help(a: argparse.Namespace) -> int:
+        return cmd_help(a, parser, subparsers)
+
+    if top_help:
+        # `claude-hub -h <command> ...` shows that command's help; it must never run the command
+        topic = raw[first] if first < len(raw) and not raw[first].startswith("-") else None
+        return _dispatch(_show_help, argparse.Namespace(color=top_color, topic=None if topic == "help" else topic))
+
+    try:
+        args, unknown = parser.parse_known_args(raw)
+    except SystemExit:
+        # argparse printed usage/help itself: make a closed pipe exit quietly here too
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:
+            _quiet_broken_pipe()
+        raise
+
+    # Rich grouped help on no-args, or the `help` subcommand
+    if args.cmd is None:
+        return _dispatch(_show_help, argparse.Namespace(color=getattr(args, "color", "auto"), topic=None))
+    if args.cmd == "help":
+        return _dispatch(_show_help, args)
+    _refresh_generated_assets(args.cmd)
+
+    if args.cmd in PASSTHROUGH_COMMANDS:
+        args.extra = _checked_passthrough(args, unknown, passthrough, raw, subparsers[args.cmd])
+    elif unknown or passthrough:
+        parser.error(f"unrecognized arguments: {' '.join(unknown + passthrough)}")
+
+    if getattr(args, "attach", False):
+        args.bg = True
+
+    return _dispatch(args.func, args)
 
 
 if __name__ == "__main__":
