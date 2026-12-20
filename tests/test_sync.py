@@ -345,10 +345,10 @@ def test_per_account_claude_md_symlink_is_preserved(isolated_env, tmp_path: path
 def test_rc_hook_marker_is_not_fooled_by_substrings(isolated_env):
     home = isolated_env["home"]
     (home / ".zshrc").write_text("# maybe try the oh-my-zsh plugin claude.zsh later\n", encoding="utf-8")
-    updated = install_shell_rc_hooks(isolated_env["reg"], home=home)
+    updated = install_shell_rc_hooks(isolated_env["reg"], home=home, shells=["zsh"])
     assert updated == [str(home / ".zshrc")]
     assert "source" in (home / ".zshrc").read_text(encoding="utf-8")
-    assert install_shell_rc_hooks(isolated_env["reg"], home=home) == []
+    assert install_shell_rc_hooks(isolated_env["reg"], home=home, shells=["zsh"]) == []
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX shells")

@@ -65,6 +65,8 @@ def test_empty_no_color_does_not_disable_color(monkeypatch):
 
     monkeypatch.delenv("CLICOLOR_FORCE", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
+    # CI's Windows runners have no console to enable ANSI processing on: pretend it worked.
+    monkeypatch.setattr("claude_hub.compat.enable_windows_vt_mode", lambda: True)
     monkeypatch.setenv("NO_COLOR", "")
     assert should_use_color("auto", stream=FakeTTY()) is True
     monkeypatch.setenv("NO_COLOR", "1")

@@ -416,7 +416,7 @@ def _safe_entries(names: list[Any]) -> list[str]:
 def save_registry(reg: dict[str, Any], home: pathlib.Path | None = None) -> pathlib.Path:
     rp = registry_path(home)
     # ensure_ascii=False: the POSIX launcher greps paths straight out of this file, and
-    # \uXXXX escapes would corrupt non-ASCII paths such as /Users/José.
+    # \uXXXX escapes would corrupt non-ASCII paths such as ~/Documents/José.
     atomic_write_text(rp, json.dumps(reg, indent=2, ensure_ascii=False) + "\n", mode=0o600, follow_symlinks=True)
     return rp
 
