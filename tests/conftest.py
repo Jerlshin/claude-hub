@@ -173,6 +173,8 @@ def isolated_env(
         monkeypatch.setenv("CLAUDE_HUB_BIN_DIR", str(bdir))
         monkeypatch.setenv("CLAUDE_HUB_CLAUDE_BIN", str(fake_claude_bin))
         monkeypatch.setenv("CLAUDE_HUB_PROXY", "0")
+        # Probes go through the mock `claude -p` (never the real usage API); production needs --cli-probe for this
+        monkeypatch.setenv("CLAUDE_HUB_PROBE_MODE", "cli")
         monkeypatch.setenv("NO_COLOR", "1")
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)

@@ -47,6 +47,16 @@ from claude_hub.usage import (
 from tests.conftest import wrapper
 
 
+def _wait_for(fn, timeout: float = 5.0, interval: float = 0.05):
+    """Poll ``fn`` until it returns a truthy value (the router persists usage off-thread)."""
+    deadline = time.monotonic() + timeout
+    result = fn()
+    while not result and time.monotonic() < deadline:
+        time.sleep(interval)
+        result = fn()
+    return result
+
+
 def _start_mock_anthropic_server():
     """Start a local mock Anthropic HTTP server recording Authorization tokens & returning SSE/JSON."""
     received: list[dict] = []
@@ -241,7 +251,7 @@ def test_router_live_switch_sse_isolation_and_passive_usage(isolated_env, tmp_pa
         assert '"acct":"default"' in body1
 
         # Passive usage cache must have been populated for `default` from SSE response headers!
-        u_def = get_cached_usage("default", home / ".claude", home=home)
+        u_def = _wait_for(lambda: get_cached_usage("default", home / ".claude", home=home))
         assert u_def is not None and u_def.five_hour_pct == 20.0 and u_def.seven_day_pct == 10.0
 
         # Request on sid_b sharing the same slot -> also served by default
@@ -311,7 +321,11 @@ def test_router_automatic_429_failover_and_toggle(isolated_env, capsys):
         assert json.loads(body)["served_by"] == "work"
 
         # Default is now cached as LIMITED
-        u_def = get_cached_usage("default", home / ".claude", home=home)
+        u_def = _wait_for(
+            lambda: (u := get_cached_usage("default", home / ".claude", home=home)) is not None
+            and u.status == "LIMITED"
+            and u
+        )
         assert u_def is not None and u_def.status == "LIMITED"
 
         # Next request for this session goes straight to pinned `work` (never retries `default`)
@@ -646,6 +660,9 @@ def test_proactive_96_switch_restricted_pool_and_claude_pool_cli(isolated_env, c
         assert st2["policy"] == "headroom"
 
         # Test `claude-pool --accounts default,work --threshold 94 --dry-run --json`
+        # (the router persists usage off the request path: wait until both accounts are on disk)
+        assert _wait_for(lambda: get_cached_usage("work", home / ".claude-work", home=home))
+        assert _wait_for(lambda: get_cached_usage("default", home / ".claude", home=home))
         assert main(["pool", "-a", "default,work", "--threshold", "94", "--dry-run", "--json"]) == 0
         p_out = json.loads(capsys.readouterr().out)
         assert p_out["pool_accounts"] == ["default", "work"]

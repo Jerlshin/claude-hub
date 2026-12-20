@@ -56,3 +56,45 @@ def test_no_color_honored(monkeypatch):
     assert should_use_color("auto") is False
     assert should_use_color("never") is False
     assert should_use_color("always") is True
+
+
+def test_empty_no_color_does_not_disable_color(monkeypatch):
+    class FakeTTY:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.delenv("CLICOLOR_FORCE", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    # CI's Windows runners have no console to enable ANSI processing on: pretend it worked.
+    monkeypatch.setattr("claude_hub.compat.enable_windows_vt_mode", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "")
+    assert should_use_color("auto", stream=FakeTTY()) is True
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert should_use_color("auto", stream=FakeTTY()) is False
+
+
+def test_truncate_ansi_keeps_styles_and_visible_width():
+    from claude_hub.ui import fit_lines, truncate_ansi
+
+    t = Theme(color=True)
+    styled = t.green("resets in 2h 30m (14:00)") + " " + t.cyan_bold("[bg:1 ⚡]")
+    out = truncate_ansi(styled, 12)
+    assert display_width(out) == 12
+    assert strip_ansi(out) == "resets in 2…"
+    assert out.endswith("\x1b[0m")  # colours never bleed into the next line
+    assert truncate_ansi(styled, 200) == styled
+    assert truncate_ansi("plain words here", 8) == truncate_text("plain words here", 8, word_boundary=False)
+    assert display_width(truncate_ansi(t.bold("日本語テキスト"), 5)) <= 5
+    assert truncate_ansi(styled, 0) == ""
+
+    lines = fit_lines([styled, "short"], 10)
+    assert all(display_width(ln) <= 10 for ln in lines) and lines[1] == "short"
+
+
+def test_render_table_truncates_styled_cells_to_column_width():
+    t = Theme(color=True)
+    cols = [Column("A", max_width=6), Column("NOTE", flex=True)]
+    rows = [([t.red("abcdefghijkl"), t.dim("x" * 200)], [t.yellow("y" * 300)])]
+    lines = render_table(t, cols, rows, width=60)
+    assert all(display_width(ln) <= 60 for ln in lines)
+    assert strip_ansi(lines[2]).startswith("abcde…  ")

@@ -191,3 +191,51 @@ def test_path_helpers_are_platform_neutral(tmp_path: pathlib.Path):
 
     assert decode_sanitized_cwd("") is None
     assert decode_sanitized_cwd("not-sanitized") is None
+
+
+def test_create_ssl_context_preserves_verification_without_x509_strict():
+    import ssl
+
+    from claude_hub.compat import create_ssl_context
+
+    ctx = create_ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        assert not (ctx.verify_flags & strict)
+
+
+def test_replace_link_is_atomic_and_refuses_real_dirs(tmp_path: pathlib.Path):
+    from claude_hub.compat import link_points_to, make_dir_link, replace_link
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    link = tmp_path / "link"
+    make_dir_link(link, a)
+    replace_link(link, b, directory=True)
+    assert link_points_to(link, b)
+    assert a.is_dir() and b.is_dir()
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "keep").write_text("x", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        replace_link(real, b, directory=True)
+    assert (real / "keep").read_text(encoding="utf-8") == "x"
+
+
+def test_paths_overlap_detects_same_nested_and_aliased_dirs(tmp_path: pathlib.Path):
+    from claude_hub.compat import make_dir_link, paths_overlap
+
+    shared = tmp_path / "shared"
+    (shared / "projects").mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    assert paths_overlap(shared, shared)
+    assert paths_overlap(shared / "projects", shared)
+    assert paths_overlap(shared, shared / "projects")
+    assert not paths_overlap(shared, other)
+    alias = tmp_path / "alias"
+    make_dir_link(alias, shared)
+    assert paths_overlap(alias / "projects", shared / "projects")

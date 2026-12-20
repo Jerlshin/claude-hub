@@ -14,9 +14,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
+      - name: Verify tag matches package version
+        run: |
+          PKG_VERSION="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/claude_hub/__init__.py)"
+          if [ -z "$PKG_VERSION" ] || [ "${GITHUB_REF_NAME#v}" != "$PKG_VERSION" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match claude_hub.__version__ (${PKG_VERSION:-unknown})"
+            exit 1
+          fi
+          echo "Releasing claude-hub ${PKG_VERSION}"
       - name: Run lint & test suite
         run: |
           uv venv --python 3.12
@@ -34,7 +44,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+            # Never silently replace assets of an existing release (checksums would change)
+            gh release upload "${GITHUB_REF_NAME}" dist/*
           else
             gh release create "${GITHUB_REF_NAME}" dist/* \
               --title "claude-hub ${GITHUB_REF_NAME}" \

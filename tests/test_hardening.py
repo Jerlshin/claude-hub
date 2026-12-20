@@ -142,7 +142,8 @@ def test_wrappers_and_loaders_use_detected_hub_entrypoint(isolated_env):
     ps1 = (home / ".claude-shared/shell/claude.ps1").read_text(encoding="utf-8")
     assert "function global:claude-work" in ps1
     assert "function global:claude-pool" in ps1
-    assert "@args" in ps1
+    assert "function global:__claudeHubArgs" in ps1
+    assert "__claudeHubArgs $args" in ps1
     bash = (home / ".claude-shared/shell/claude.bash").read_text(encoding="utf-8")
     assert "\r\n" not in bash
 
@@ -193,6 +194,38 @@ def test_powershell_rc_hook_is_idempotent(isolated_env, monkeypatch):
     assert first == [str(prof)]
     assert second == []
     assert prof.read_text(encoding="utf-8").count("claude.ps1") == 1
+
+
+def test_powershell_loader_preserves_comma_separated_args(isolated_env):
+    """PowerShell must not split `-a work,backup` into `-a work` plus prompt `backup`."""
+    import os
+    import shutil
+    import subprocess
+
+    ps_exe = shutil.which("pwsh") or shutil.which("powershell")
+    if not ps_exe:
+        pytest.skip("PowerShell not installed")
+
+    home = isolated_env["home"]
+    generate_shell_loaders(isolated_env["reg"], home=home)
+    ps1 = home / ".claude-shared/shell/claude.ps1"
+
+    env = os.environ.copy()
+    env["CLAUDE_HUB_HOME"] = str(home)
+    script = f". '{ps1}'; claude-pool -a work,backup --threshold 95 --dry-run --json"
+    res = subprocess.run(
+        [ps_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    plan = json.loads(res.stdout)
+    assert plan["pool_accounts"] == ["work", "backup"]
+    chosen_acc = next(a for a in isolated_env["reg"]["accounts"] if a["name"] == plan["initial_account"])
+    assert plan["command"] == account_command(chosen_acc, home)
+    assert plan["switch_threshold"] == 95.0
 
 
 def test_remove_delete_dir_keeps_shared_data_and_refuses_protected_dirs(isolated_env, capsys):
@@ -260,3 +293,83 @@ def test_usage_cache_updates_merge_instead_of_clobbering(isolated_env):
     assert set(cache) >= {"work", "backup"}
     update_usage_cache(remove=["work"], home=home)
     assert "work" not in load_usage_cache(home)
+
+
+# ---------------------------------------------------------------------------
+# v0.4.0 review fixes: launcher parsing & router liveness, protected wrapper names
+# ---------------------------------------------------------------------------
+
+
+def _run_profile(isolated_env, args, extra_env=None):
+    import os
+    import subprocess
+
+    env = dict(os.environ)
+    env.update(extra_env or {})
+    res = subprocess.run(
+        ["/bin/sh", str(isolated_env["bin_dir"] / "claude-profile"), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX launcher")
+def test_launcher_decodes_escaped_registry_paths(isolated_env, tmp_path):
+    rp = registry_path(isolated_env["home"])
+    data = json.loads(rp.read_text(encoding="utf-8"))
+    tmpdir = tmp_path / "José" / "tmp"
+    data["tmpdir"] = str(tmpdir)
+    rp.write_text(json.dumps(data, indent=2), encoding="utf-8")  # ensure_ascii=True -> \u00e9
+    assert "\\u00e9" in rp.read_text(encoding="utf-8")
+
+    out = _run_profile(isolated_env, ["work", "hello"])
+    assert out["CLAUDE_CODE_TMPDIR"] == str(tmpdir)
+    assert tmpdir.is_dir()
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX launcher")
+def test_launcher_trusts_router_endpoint_only_for_claude_hub_processes(isolated_env, tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    home = isolated_env["home"]
+    noop = tmp_path / "noop-hub"
+    noop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(noop, 0o755)
+    rdir = home / ".claude-shared/router"
+    rdir.mkdir(mode=0o700, exist_ok=True)
+    env = {"CLAUDE_HUB_PROXY": "1", "CLAUDE_HUB_EXE": str(noop)}
+
+    stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "unrelated-process"])
+    hub_like = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "claude_hub.router"])
+    try:
+        (rdir / "endpoint").write_text(f"{stranger.pid}:1:{'ab' * 16}\n", encoding="utf-8")
+        out = _run_profile(isolated_env, ["work", "hello"], env)
+        assert out["ANTHROPIC_BASE_URL"] is None, "a reused PID must not be trusted as the router"
+
+        (rdir / "endpoint").write_text(f"{hub_like.pid}:1:{'ab' * 16}\n", encoding="utf-8")
+        out = _run_profile(isolated_env, ["work", "hello"], env)
+        assert out["ANTHROPIC_BASE_URL"].startswith(f"http://127.0.0.1:1/r/{'ab' * 16}/work/")
+    finally:
+        for proc in (stranger, hub_like):
+            proc.kill()
+            proc.wait()
+
+
+def test_account_wrappers_refuse_protected_names(isolated_env):
+    from claude_hub.sync import write_account_wrapper
+
+    bdir = isolated_env["bin_dir"]
+    for bad in ("claude-hub", "claude-profile", "claude-pool", "claude", "../escape"):
+        with pytest.raises(ValueError):
+            write_account_wrapper(
+                {"name": "x", "wrapper": bad},
+                bdir=bdir,
+                profile_launcher=bdir / "claude-profile",
+                hub_cmd=["claude-hub"],
+            )

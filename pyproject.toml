@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -31,7 +31,6 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",
@@ -51,7 +50,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
-  "ruff>=0.6",
+  "ruff>=0.6,<1",
 ]
 
 [project.scripts]
@@ -73,8 +72,6 @@ packages = ["src/claude_hub"]
 [tool.hatch.build.targets.sdist]
 include = ["src", "tests", "docs", "scripts", "README.md", "CHANGELOG.md", "LICENSE", "SECURITY.md"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"src/claude_hub/assets/claude-profile.sh" = "claude_hub/assets/claude-profile.sh"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

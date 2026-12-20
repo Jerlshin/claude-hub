@@ -60,6 +60,23 @@ def secure_chmod(path: os.PathLike[str] | str, mode: int) -> None:
         os.chmod(path, mode)
 
 
+def create_ssl_context() -> Any:
+    """Create a verified TLS context compatible with OS root CAs on Python 3.13+.
+
+    Python 3.13 enabled ``ssl.VERIFY_X509_STRICT`` by default, which rejects many
+    corporate/enterprise root CAs in the OS trust store whose Basic Constraints
+    extension is not marked critical. Clearing only that flag preserves full chain
+    and hostname verification (``CERT_REQUIRED`` + ``check_hostname``).
+    """
+    import ssl
+
+    ctx = ssl.create_default_context()
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        ctx.verify_flags &= ~strict
+    return ctx
+
+
 def is_executable_file(path: os.PathLike[str] | str) -> bool:
     """Return True if ``path`` is a regular file the OS can execute."""
     p = os.fspath(path)
@@ -516,6 +533,20 @@ def _strip_win_prefix(raw: str) -> str:
     return raw
 
 
+def win_long_path(path: os.PathLike[str] | str) -> str:
+    """Return an extended-length ``\\\\?\\`` path on Windows so >260-char trees work without LongPathsEnabled.
+
+    Returns ``os.fspath(path)`` unchanged on POSIX.
+    """
+    p = os.fspath(path)
+    if not IS_WINDOWS or p.startswith(("\\\\?\\", "\\??\\")):
+        return p
+    abs_p = os.path.abspath(p)
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
 def read_link(path: os.PathLike[str] | str) -> pathlib.Path | None:
     """Return the absolute target of a symlink/junction, or None if ``path`` is not a link."""
     p = os.fspath(path)
@@ -608,6 +639,60 @@ def make_file_link(link: pathlib.Path, target: pathlib.Path) -> str:
     return "hardlink"
 
 
+def replace_link(link: pathlib.Path, target: pathlib.Path, *, directory: bool) -> str:
+    """Point an existing link (or a missing path) at ``target`` without a window where it is absent.
+
+    On POSIX a temporary symlink is renamed over ``link`` (atomic). Windows cannot rename over a
+    junction, so the old link is removed and recreated. Refuses to replace real files/directories.
+    """
+    link = pathlib.Path(link)
+    if os.path.lexists(link) and not is_link(link):
+        raise FileExistsError(f"Refusing to replace non-link {link} with a link")
+    if not IS_WINDOWS:
+        tmp = link.with_name(f".{link.name}.claude-hub-link-{os.getpid()}")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        os.symlink(str(target), str(tmp), target_is_directory=directory)
+        try:
+            os.replace(tmp, link)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return "symlink"
+    if os.path.lexists(link):
+        remove_link(link)
+    return make_dir_link(link, target) if directory else make_file_link(link, target)
+
+
+def paths_overlap(a: os.PathLike[str] | str, b: os.PathLike[str] | str) -> bool:
+    """True if ``a`` and ``b`` resolve to the same directory or one contains the other.
+
+    Symlinks (and junctions) are resolved; on case-insensitive filesystems or bind mounts the
+    parent chains are additionally compared by inode identity.
+    """
+    try:
+        ra = os.path.realpath(os.fspath(a))
+        rb = os.path.realpath(os.fspath(b))
+    except (OSError, ValueError):
+        return False
+    na, nb = normalize_path(ra), normalize_path(rb)
+    if na == nb:
+        return True
+    sep = os.sep
+    if na.startswith(nb.rstrip(sep) + sep) or nb.startswith(na.rstrip(sep) + sep):
+        return True
+    for inner, outer in ((ra, rb), (rb, ra)):
+        p = pathlib.Path(inner)
+        for cand in (p, *p.parents):
+            try:
+                if os.path.samefile(cand, outer):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 def _make_writable_and_retry(func: Any, path: str, _exc: Any) -> None:
     with contextlib.suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
@@ -616,7 +701,7 @@ def _make_writable_and_retry(func: Any, path: str, _exc: Any) -> None:
 
 def safe_rmtree(path: os.PathLike[str] | str) -> None:
     """Delete a directory tree WITHOUT following symlinks or junctions into shared data."""
-    p = os.fspath(path)
+    p = win_long_path(path)
     if is_link(p):
         remove_link(p)
         return

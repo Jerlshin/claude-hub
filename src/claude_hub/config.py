@@ -10,20 +10,35 @@ import shutil
 import sys
 from typing import Any
 
-from claude_hub.compat import IS_MACOS, IS_WINDOWS, is_executable_file, read_link, same_path
+from claude_hub.compat import (
+    IS_MACOS,
+    IS_WINDOWS,
+    is_executable_file,
+    is_link,
+    paths_overlap,
+    read_link,
+    same_path,
+)
 from claude_hub.paths import (
     IGNORED_PROFILE_DIRS,
+    ISOLATED_ENTRIES,
     SHARED_FILES,
     SHARED_SUBDIRS,
     account_wrapper_path,
     atomic_write_text,
     bin_dir,
+    looks_absolute,
     resolve_home,
     shared_dir,
 )
 
 SCHEMA_VERSION = 1
-ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,24}$")
+# ``\Z`` (not ``$``): ``$`` would also accept a trailing newline ("work\n").
+ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,24}\Z")
+# Shell function names / wrapper file names generated for an account.
+SAFE_COMMAND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+# Names allowed in ``shared_subdirs`` / ``shared_files`` (single path component).
+SAFE_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 RESERVED_ACCOUNT_NAMES: frozenset[str] = frozenset(
     {
@@ -45,6 +60,24 @@ RESERVED_ACCOUNT_NAMES: frozenset[str] = frozenset(
         "status",
         "launch",
         "exec",
+    }
+)
+
+# Executables in the claude-hub bin dir an account wrapper may never take the name of.
+RESERVED_BIN_NAMES: frozenset[str] = frozenset(
+    {
+        "claude",
+        "claude-hub",
+        "claude-profile",
+        "claude-pool",
+        "claude-accounts",
+        "claude-usage",
+        "claude-sessions",
+        "claude-switch",
+        "claude-router",
+        "claude-handoff",
+        "claude-adopt",
+        "claude-stop",
     }
 )
 
@@ -232,13 +265,17 @@ def discover_existing_accounts(
         entries = sorted(h.iterdir(), key=lambda p: p.name) if h.is_dir() else []
     except OSError:
         entries = []
+    sdir = shared_dir(h)
     for entry in entries:
-        if not entry.name.startswith(".claude-") or not entry.is_dir():
+        if not entry.name.startswith(".claude-") or entry.name in excluded:
             continue
-        if entry.name in excluded:
+        # Symlinked aliases (e.g. ~/.claude-x -> ~/.claude-shared) are never imported as accounts
+        if is_link(entry) or not entry.is_dir():
             continue
         suffix = entry.name[len(".claude-") :]
-        if not ACCOUNT_NAME_RE.match(suffix):
+        if not ACCOUNT_NAME_RE.match(suffix) or suffix in RESERVED_ACCOUNT_NAMES or suffix == "default":
+            continue
+        if f"claude-{suffix}" in RESERVED_BIN_NAMES or paths_overlap(entry, sdir):
             continue
         # Only import dirs that look like real Claude Code profiles
         markers = (
@@ -312,27 +349,52 @@ def normalize_registry(reg: dict[str, Any], home: pathlib.Path | None = None) ->
     h = home or resolve_home()
     sdir = shared_dir(h)
     reg.setdefault("schema_version", SCHEMA_VERSION)
-    reg.setdefault("claude_bin", detect_claude_binary(h))
+    if "claude_bin" not in reg:  # detection scans PATH: only when actually missing
+        reg["claude_bin"] = detect_claude_binary(h)
     reg.setdefault("shared_dir", str(sdir))
     reg.setdefault("tmpdir", str(sdir / "tmp"))
-    reg.setdefault("shared_subdirs", list(SHARED_SUBDIRS))
-    reg.setdefault("shared_files", list(SHARED_FILES))
+    for key in ("shared_dir", "tmpdir"):
+        val = os.path.expanduser(str(reg[key]))
+        if not looks_absolute(val):
+            raise ValueError(f"Registry field '{key}' must be an absolute path (got {reg[key]!r}).")
+        reg[key] = val
+
+    # Newly introduced shared subdirectories reach existing registries automatically;
+    # list a name in ``excluded_subdirs`` to keep it per-profile.
+    excluded = {str(x) for x in reg.get("excluded_subdirs", []) if isinstance(x, str)}
+    stored_subdirs = reg.get("shared_subdirs")
+    subdirs = list(stored_subdirs) if isinstance(stored_subdirs, list) else list(SHARED_SUBDIRS)
+    subdirs += [s for s in SHARED_SUBDIRS if s not in subdirs and s not in excluded]
+    reg["shared_subdirs"] = _safe_entries(subdirs)
+    stored_files = reg.get("shared_files")
+    reg["shared_files"] = _safe_entries(list(stored_files) if isinstance(stored_files, list) else list(SHARED_FILES))
+
     reg.setdefault("accounts", [])
     if not isinstance(reg["accounts"], list):
         raise ValueError("Registry field 'accounts' must be a list.")
-    cleaned: list[dict[str, Any]] = []
-    for acc in reg["accounts"]:
+    for idx, acc in enumerate(reg["accounts"]):
         if not isinstance(acc, dict) or not acc.get("name") or not acc.get("config_dir"):
-            continue
+            raise ValueError(
+                f"Registry account #{idx + 1} must be an object with 'name' and 'config_dir'; fix accounts.json."
+            )
         name = str(acc["name"])
+        if not (ACCOUNT_NAME_RE.match(name)):
+            raise ValueError(f"Registry account name {name!r} is invalid ([a-z0-9][a-z0-9_-]*, max 25 chars).")
         acc.setdefault("command", "claude" if name == "default" else f"claude-{name}")
         acc.setdefault("wrapper", f"claude-{name}")
+        for key in ("command", "wrapper"):
+            if not SAFE_COMMAND_RE.match(str(acc[key])):
+                raise ValueError(f"Registry account {name!r} has an unsafe {key!r} value {acc[key]!r}.")
+        if str(acc["wrapper"]) in RESERVED_BIN_NAMES:
+            raise ValueError(f"Registry account {name!r} uses reserved wrapper name {acc['wrapper']!r}.")
+        cdir = os.path.expanduser(str(acc["config_dir"]))
+        if not looks_absolute(cdir):
+            raise ValueError(f"Registry account {name!r} config_dir must be absolute (got {acc['config_dir']!r}).")
+        acc["config_dir"] = cdir
         acc.setdefault("export_config_dir", name != "default")
         acc.setdefault("email", "")
         acc.setdefault("display_name", name[:2].upper())
         acc.setdefault("priority", 99)
-        cleaned.append(acc)
-    reg["accounts"] = cleaned
     if "claude_md_target" not in reg:
         pdirs = [pathlib.Path(a["config_dir"]) for a in reg["accounts"]]
         md_target = _detect_claude_md_target(h, pdirs)
@@ -341,10 +403,50 @@ def normalize_registry(reg: dict[str, Any], home: pathlib.Path | None = None) ->
     return reg
 
 
+def _safe_entries(names: list[Any]) -> list[str]:
+    """Keep only single-component shared entry names that are never per-account secrets/state."""
+    out: list[str] = []
+    for raw in names:
+        name = str(raw)
+        if SAFE_ENTRY_RE.match(name) and name not in ISOLATED_ENTRIES and name not in out:
+            out.append(name)
+    return out
+
+
 def save_registry(reg: dict[str, Any], home: pathlib.Path | None = None) -> pathlib.Path:
     rp = registry_path(home)
-    atomic_write_text(rp, json.dumps(reg, indent=2) + "\n", mode=0o600)
+    # ensure_ascii=False: the POSIX launcher greps paths straight out of this file, and
+    # \uXXXX escapes would corrupt non-ASCII paths such as ~/Documents/José.
+    atomic_write_text(rp, json.dumps(reg, indent=2, ensure_ascii=False) + "\n", mode=0o600, follow_symlinks=True)
     return rp
+
+
+def validate_config_dir(
+    path: str | os.PathLike[str],
+    home: pathlib.Path | None = None,
+    reg: dict[str, Any] | None = None,
+) -> pathlib.Path:
+    """Validate a user-supplied account ``config_dir`` (e.g. ``claude-hub add --config-dir``).
+
+    Refuses relative paths, the home directory itself, anything overlapping the shared store
+    or tmpdir, and directories already used by (or nested in) another registered account.
+    """
+    h = home or resolve_home()
+    p = pathlib.Path(os.path.expanduser(os.fspath(path)))
+    if not p.is_absolute():
+        p = pathlib.Path(os.path.abspath(p))
+    if same_path(os.path.realpath(p), os.path.realpath(h)):
+        raise ValueError(f"Refusing config_dir {p}: it is your home directory.")
+    sdir = pathlib.Path(reg["shared_dir"]) if reg and reg.get("shared_dir") else shared_dir(h)
+    if paths_overlap(p, sdir):
+        raise ValueError(f"Refusing config_dir {p}: it overlaps the shared store {sdir}.")
+    if reg and reg.get("tmpdir") and paths_overlap(p, reg["tmpdir"]):
+        raise ValueError(f"Refusing config_dir {p}: it overlaps the persistent tmpdir.")
+    for acc in (reg or {}).get("accounts", []):
+        other = acc.get("config_dir")
+        if other and paths_overlap(p, other):
+            raise ValueError(f"Refusing config_dir {p}: it overlaps account {acc.get('name')!r} ({other}).")
+    return p
 
 
 def account_map(reg: dict[str, Any]) -> dict[str, dict[str, Any]]:
