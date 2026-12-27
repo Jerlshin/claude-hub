@@ -1666,6 +1666,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 return
             amap = account_map(reg)
             if to_acct:
+                if urllib.parse.urlparse(st.upstream).hostname != "127.0.0.1":
+                    self._send_json(409, {"error": "Use native profile handoff"})
+                    return
                 if to_acct not in amap:
                     self._send_json(400, {"error": f"Unknown account '{to_acct}'"})
                     return
@@ -1801,11 +1804,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         body: bytes,
         headers: dict[str, str],
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-        """Send one request upstream on a pooled connection, transparently replacing a stale one.
-
-        Only a connection that was idle in the pool is retried, and only when it failed before
-        any response byte arrived: the server closed it while idle, so it never saw the request.
-        """
+        """An upstream can accept a POST and close without returning a single byte."""
         pool = self.server.state.pool
         conn, reused = pool.acquire(key)
         try:
@@ -1813,7 +1812,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             return conn, conn.getresponse()
         except _STALE_CONN_ERRORS:
             _close_quietly(conn)
-            if not reused:
+            if not reused or self.command not in ("GET", "HEAD"):
                 raise
         conn = pool.new_connection(key)
         try:
@@ -1889,6 +1888,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         slot_id = parts[3]
         rest = parts[4] if len(parts) == 5 else ""
         upstream_parsed = urllib.parse.urlparse(st.upstream)
+        if upstream_parsed.hostname != "127.0.0.1":
+            self._send_json(403, {"error": "Subscription proxy disabled. Resume with a native profile."})
+            return
         base_prefix = upstream_parsed.path.rstrip("/")
         upstream_path = f"{base_prefix}/{rest}" if rest else (base_prefix or "/")
         if sep:
@@ -1964,11 +1966,11 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 if tok:
                     fwd_headers["Authorization"] = f"Bearer {tok}"
                 else:
-                    # Target account has no usable credentials: serve with the session's own
-                    # login rather than mislabel its usage as another account's.
-                    st._log("NO_TOKEN", slot=slot_id, acct=current_account, fallback=initial_account)
-                    current_account = initial_account
-                    tried.add(current_account)
+                    self._send_json(409, {"error": "Target credential unavailable. Check profile and resume."})
+                    return
+            elif current_account != initial_account:
+                self._send_json(409, {"error": "Cannot verify the switched credential."})
+                return
 
             conn: http.client.HTTPConnection | None = None
             reusable = False
@@ -2089,7 +2091,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                         502,
                         {
                             "type": "error",
-                            "error": {"type": "api_error", "message": f"claude-hub router: upstream {type(exc).__name__}: {exc}"},
+                            "error": {"type": "api_error", "message": f"claude-hub router: upstream {type(exc).__name__}. Acceptance unknown. Inspect session before resuming."},
                         },
                     )
                 return

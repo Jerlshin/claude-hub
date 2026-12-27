@@ -11,10 +11,7 @@ stays the default because it starts a few milliseconds faster, but both share id
    ``--keychain``/``--login``, ``CLAUDE_AUTH_MODE=keychain``, ``setup-token`` or
    ``auth login|logout`` is used.
 4. Point ``CLAUDE_CODE_TMPDIR`` at the persistent shared scratchpad (never a link).
-5. Route API traffic through the loopback router unless disabled or an external
-   ``ANTHROPIC_BASE_URL`` is configured.
-6. Pass ``--dangerously-skip-permissions`` by default for sessions (opt out with
-   ``--safe-permissions`` or ``CLAUDE_HUB_SKIP_PERMISSIONS=0``).
+5. Native permissions and routing by default.
 """
 
 from __future__ import annotations
@@ -149,8 +146,8 @@ def _resolve_claude_bin(env: Mapping[str, str], reg: dict[str, Any], home: pathl
 
 def _parse_leading_flags(args: list[str], env: Mapping[str, str]) -> tuple[list[str], str, str, str]:
     auth_mode = env.get("CLAUDE_AUTH_MODE", "auto") or "auto"
-    use_proxy = env.get("CLAUDE_HUB_PROXY", "1") or "1"
-    skip_perms = env.get("CLAUDE_HUB_SKIP_PERMISSIONS", "1") or "1"
+    use_proxy = env.get("CLAUDE_HUB_PROXY", "0") or "0"
+    skip_perms = env.get("CLAUDE_HUB_SKIP_PERMISSIONS", "0") or "0"
     rest = list(args)
     while rest:
         flag = rest[0]
@@ -234,7 +231,8 @@ def build_launch(
 
     out_env["CLAUDE_CODE_TMPDIR"] = str(tmp)
     out_env["CLAUDE_ACCOUNT_PROFILE"] = account
-    out_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_HUB_SLOT", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"):
+        out_env.pop(key, None)
 
     first = rest[0] if rest else ""
     second = rest[1] if len(rest) > 1 else ""
@@ -250,6 +248,8 @@ def build_launch(
         except OSError:
             token = ""
         if token:
+            if (base := out_env.get("ANTHROPIC_BASE_URL")) and not ROUTER_URL_RE.match(base):
+                raise LaunchError("Refusing to inject a setup token into an external gateway. Unset ANTHROPIC_BASE_URL.", 1)
             out_env["CLAUDE_CODE_OAUTH_TOKEN"] = token
 
     is_mgmt = first in MGMT_COMMANDS
@@ -264,7 +264,7 @@ def build_launch(
     preset_slot = out_env.pop("CLAUDE_HUB_SLOT_FOR_EXEC", "")
     spec = LaunchSpec(account=account, argv=[], env=out_env, profile_dir=profile_dir)
 
-    if not skip_proxy:
+    if not skip_proxy and re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", out_env.get("CLAUDE_HUB_API_BASE", "")):
         ep = _router_endpoint(home)
         if ep is None and ensure_router:
             try:
@@ -282,7 +282,7 @@ def build_launch(
             spec.routed = True
             spec.slot = slot
 
-    inject = not is_mgmt and skip_perms.strip().lower() not in FALSY
+    inject = not is_mgmt and skip_perms in ("1", "yes", "true", "on")
     if inject:
         for arg in rest:
             if arg in PERMISSION_FLAGS or arg.startswith("--permission-mode="):
@@ -333,10 +333,7 @@ For each launch it:
     (CLAUDE_CONFIG_DIR, unset for the default ~/.claude profile)
   • injects only that account's 1-year token, unless the interactive login is requested
   • points CLAUDE_CODE_TMPDIR at the persistent shared scratchpad
-  • routes API traffic through the local claude-hub router so the session can be
-    live-switched (skipped with --direct, CLAUDE_HUB_PROXY=0 or a custom ANTHROPIC_BASE_URL)
-  • adds --dangerously-skip-permissions, except for management commands or when you pass
-    --safe-permissions or your own permission flag
+  • uses native Claude Code permissions and authentication by default
 
 claude-hub flags (must come right after the account; everything else goes to Claude Code):
   --login, --keychain       use Claude Code's interactive login (macOS Keychain, or

@@ -172,6 +172,9 @@ def isolated_env(
         monkeypatch.setenv("CLAUDE_HUB_HOME", str(home))
         monkeypatch.setenv("CLAUDE_HUB_BIN_DIR", str(bdir))
         monkeypatch.setenv("CLAUDE_HUB_CLAUDE_BIN", str(fake_claude_bin))
+        monkeypatch.setenv("CLAUDE_HUB_API_BASE", "http://127.0.0.1:1")
+        monkeypatch.setenv("CLAUDE_HUB_NO_KEYCHAIN", "1")
+        monkeypatch.setenv("CLAUDE_HUB_NO_NOTIFY", "1")
         monkeypatch.setenv("CLAUDE_HUB_PROXY", "0")
         # Probes go through the mock `claude -p` (never the real usage API); production needs --cli-probe for this
         monkeypatch.setenv("CLAUDE_HUB_PROBE_MODE", "cli")

@@ -409,7 +409,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
-        return 0
+        return int(bool(report.skipped_accounts))
 
     for note in notices:
         print(theme.yellow(note))
@@ -450,7 +450,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"    pwsh : . {sh_dir}/claude.ps1")
     for warning in report.warnings:
         print(f"  {theme.yellow_bold('!')} {warning}")
-    return 0
+    return int(bool(report.skipped_accounts))
 
 
 def _shell_reload_hint() -> str:
@@ -1095,13 +1095,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     live_usage: dict[str, AccountUsage] = {}
     cli_probes = {}
-    if args.probe:
-        # Header-only HTTP usage probes by default; the CLI probe runs a full `claude -p` per account
-        use_cli = _cli_probe_requested(args.cli_probe)
-        if use_cli:
-            cli_probes = probe_accounts_concurrent(accounts, home=home)
-        else:
-            live_usage, _ = fetch_all_usage(accounts, home=home, use_cache=False)
+    if args.probe or args.cli_probe:
+        cli_probes = probe_accounts_concurrent(accounts, home=home)
 
     json_rows: list[dict[str, Any]] = []
     table_rows: list[tuple[list[str], list[str]]] = []
@@ -2243,16 +2238,17 @@ def cmd_statusline(args: argparse.Namespace) -> int:
         if not any(same_path(d, x) for x in dirs):
             dirs.append(d)
     results = sl.install_statusline(dirs, home=home, force=args.force, uninstall=args.uninstall)
+    code = int(any(r["result"].startswith("skipped") for r in results))
     if args.json:
         print(json.dumps(results, indent=2))
-        return 0
+        return code
     for r in results:
         ok = r["result"].startswith(("installed", "removed", "already"))
         mark = theme.green_bold("✓") if ok else theme.yellow("!")
         print(f"{mark} {short_path(r['config_dir'], home)}: {r['result']}")
     if not args.uninstall:
         print(theme.dim("  Takes effect in new (or resumed) Claude Code sessions."))
-    return 0
+    return code
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:
@@ -2373,7 +2369,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
-        return 0
+        return int(bool(report.skipped_accounts))
 
     print(
         f"{theme.green_bold('✓')} Synced {report.accounts_synced} accounts "
@@ -2383,7 +2379,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     )
     for w in report.warnings:
         print(f"  {theme.yellow('!')} {w}", file=sys.stderr)
-    return 0
+    return int(bool(report.skipped_accounts))
 
 
 def cmd_add(args: argparse.Namespace) -> int:

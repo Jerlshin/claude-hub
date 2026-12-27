@@ -1129,7 +1129,7 @@ def _start_bg_and_attach(
             f"Run `{' '.join(launcher)} agents` to find it, then `{' '.join(launcher)} attach <id>`.",
             file=sys.stderr,
         )
-        return 0
+        return 1
     return _launch_account_process([*launcher, "attach", bg_id], launcher, account, env, home)
 
 
@@ -1398,7 +1398,7 @@ def build_handoff_plan(
         extra_clean = extra_clean[1:]
 
     respawn = [] if no_flags else [str(x) for x in (sess.get("respawn_flags") or [])]
-    if safe_permissions:
+    if safe_permissions or os.environ.get("CLAUDE_HUB_SKIP_PERMISSIONS") != "1":
         respawn = _strip_unsafe_permission_flags(respawn)
     if respawn:
         cmd.extend(_merge_respawn_flags(respawn, extra_clean))
@@ -1539,6 +1539,8 @@ def execute_handoff(plan: HandoffPlan, reg: dict[str, Any], *, home: pathlib.Pat
         _require_live_switch(res, f"session {plan.short_id}")
         return 0
 
+    if not os.path.isdir(plan.cwd):
+        raise RuntimeError("Original working directory is missing. Restore it before handoff.")
     tmpdir = pathlib.Path(reg["tmpdir"])
     sync_legacy_session_tmp(tmpdir, plan.session_id, plan.cwd)
 

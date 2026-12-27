@@ -438,7 +438,7 @@ def test_safe_permissions_strips_bypass_flags_from_respawn_flags(isolated_env, t
     assert plan.command[plan.command.index("--model") + 1] == "opus"
 
     unsafe = build_handoff_plan(isolated_env["reg"], session_query=sid[:8], to_account="default", home=home)
-    assert "--dangerously-skip-permissions" in unsafe.command
+    assert "--dangerously-skip-permissions" not in unsafe.command
 
 
 def test_detect_bg_session_id_never_guesses_from_arbitrary_hex():

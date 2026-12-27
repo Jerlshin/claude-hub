@@ -83,9 +83,10 @@ def test_launcher_keychain_flag_and_auth_commands_bypass_1yr_token(run_account):
 
 
 def test_launcher_skip_permissions_default_and_opt_outs(run_account):
-    # Default interactive/session invocation injects --dangerously-skip-permissions
+    # Explicit opt-in injects --dangerously-skip-permissions
     d = run_account("work", ["--hello"])
-    assert d["args"] == ["--dangerously-skip-permissions", "--hello"]
+    assert d["args"] == ["--hello"]
+    assert run_account("work", ["--skip-permissions", "--hello"])["args"] == ["--dangerously-skip-permissions", "--hello"]
 
     # Already passed -> never duplicated
     dup = run_account("work", ["--dangerously-skip-permissions", "--hello"])
@@ -146,7 +147,7 @@ def test_build_launch_is_side_effect_free_and_validates_names(isolated_env):
     spec = build_launch("work", ["--direct", "--hello"], env=dict(os.environ))
     assert spec.account == "work"
     assert spec.routed is False
-    assert spec.argv[-2:] == ["--dangerously-skip-permissions", "--hello"]
+    assert spec.argv[-1:] == ["--hello"] and "--dangerously-skip-permissions" not in spec.argv
     assert spec.env["CLAUDE_CONFIG_DIR"] == str(isolated_env["home"] / ".claude-work")
     assert "CLAUDE_HUB_EXE" not in spec.env
 
@@ -160,6 +161,7 @@ def test_build_launch_consumes_one_shot_slot_and_replaces_inherited_router_url(i
     env = dict(os.environ)
     env.update(
         {
+            "CLAUDE_HUB_API_BASE": "http://127.0.0.1:1",
             "CLAUDE_HUB_PROXY": "1",
             "CLAUDE_HUB_SLOT_FOR_EXEC": "p1-pool-x",
             "ANTHROPIC_BASE_URL": "http://127.0.0.1:9/r/old/default/p0-0",
@@ -172,7 +174,9 @@ def test_build_launch_consumes_one_shot_slot_and_replaces_inherited_router_url(i
     assert "CLAUDE_HUB_SLOT_FOR_EXEC" not in spec.env
 
     external = dict(env, ANTHROPIC_BASE_URL="https://gateway.example/anthropic")
-    spec_ext = build_launch("work", ["--hello"], env=external)
+    with pytest.raises(LaunchError):
+        build_launch("work", ["--hello"], env=external)
+    spec_ext = build_launch("work", ["--login", "--hello"], env=external)
     assert spec_ext.routed is False
     assert spec_ext.env["ANTHROPIC_BASE_URL"] == "https://gateway.example/anthropic"
 

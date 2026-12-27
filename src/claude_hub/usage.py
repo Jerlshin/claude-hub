@@ -1081,6 +1081,8 @@ def fetch_account_usage(
     mdl = model or os.environ.get("CLAUDE_HUB_USAGE_MODEL") or DEFAULT_USAGE_MODEL
     now = time.time()
 
+    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base):
+        raise ValueError("Use native statusline readings or explicit claude-hub status --cli-probe")
     file_token = read_token_file(cdir)
 
     # Optional zero-cost path: try the stored OAuth login's `/api/oauth/usage` first when there is
@@ -1180,6 +1182,9 @@ def fetch_all_usage(
     t0 = time.monotonic()
     now = time.time()
     results: dict[str, AccountUsage] = {}
+    base = api_base or os.getenv("CLAUDE_HUB_API_BASE", "")
+    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base):
+        return load_cached_usage_map(accounts, home=home), 0.0
     to_fetch: list[dict[str, Any]] = []
     ttl = max_age if max_age is not None else (USAGE_CACHE_TTL_SECONDS if use_cache else None)
     skip = set(skip_probe)

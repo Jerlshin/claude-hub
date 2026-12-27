@@ -13,12 +13,7 @@
 #   3. Injects the profile's 1-year oauth_token only into the exec'd claude process,
 #      unless --keychain/--login, CLAUDE_AUTH_MODE=keychain, setup-token or auth login|logout is used.
 #   4. Sets CLAUDE_CODE_TMPDIR to a real (non-symlink) 0700 persistent shared scratchpad dir.
-#   5. Routes API traffic through the local loopback `claude-hub` router (unless --direct,
-#      CLAUDE_HUB_PROXY=0, or an external custom ANTHROPIC_BASE_URL is set) so running
-#      sessions support live account switching without a restart, proactive pre-limit rotation (default 96%),
-#      and automatic HTTP 429/401 failover.
-#   6. Passes --dangerously-skip-permissions by default for interactive/resumed sessions
-#      (opt out anytime with --safe-permissions or CLAUDE_HUB_SKIP_PERMISSIONS=0).
+#   5. Native permissions and routing by default.
 set -eu
 
 if [ $# -lt 1 ]; then
@@ -93,8 +88,8 @@ router_pid_ok() {
 
 # Parse optional leading wrapper flags (--keychain, --direct, --safe-permissions, --skip-permissions)
 USE_KEYCHAIN="${CLAUDE_AUTH_MODE:-auto}"
-USE_PROXY="${CLAUDE_HUB_PROXY:-1}"
-USE_SKIP_PERMS="${CLAUDE_HUB_SKIP_PERMISSIONS:-1}"
+USE_PROXY="${CLAUDE_HUB_PROXY:-0}"
+USE_SKIP_PERMS="${CLAUDE_HUB_SKIP_PERMISSIONS:-0}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --keychain|--login)
@@ -189,7 +184,7 @@ export CLAUDE_CODE_TMPDIR="$SHARED_TMP"
 export CLAUDE_ACCOUNT_PROFILE="$ACCOUNT"
 
 # Always clear inherited global CLAUDE_CODE_OAUTH_TOKEN so no shell env var can hijack profiles
-unset CLAUDE_CODE_OAUTH_TOKEN
+unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_HUB_SLOT ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
 
 # Inject profile's 1-year oauth_token unless Keychain or auth-management command requested
 TOKEN_FILE="$PROFILE_DIR/oauth_token"
@@ -218,7 +213,11 @@ esac
 # Local loopback live-switching router (zero-restart account swap, proactive 96% rotation & 429 failover)
 # Respects external custom ANTHROPIC_BASE_URL, skips non-inference management commands, and
 # gracefully falls back to direct mode if the router cannot bind.
-SKIP_PROXY=0
+SKIP_PROXY=1
+case "${CLAUDE_HUB_API_BASE:-}" in
+  http://127.0.0.1:*)
+    case "${CLAUDE_HUB_API_BASE##*:}" in ''|*[!0-9]*) ;; *) SKIP_PROXY=0 ;; esac ;;
+esac
 if [ "$USE_PROXY" = "0" ] || [ "$USE_PROXY" = "false" ] || [ "$USE_PROXY" = "off" ] || [ "$USE_PROXY" = "no" ] || [ "$IS_MGMT_CMD" -eq 1 ]; then
   SKIP_PROXY=1
 fi
@@ -229,6 +228,10 @@ if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
       unset ANTHROPIC_BASE_URL
       ;;
     *)
+      if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+        echo "Refusing to inject a setup token into an external gateway. Unset ANTHROPIC_BASE_URL." >&2
+        exit 1
+      fi
       # External custom API base URL (e.g. corporate gateway / LiteLLM) -> preserve untouched
       SKIP_PROXY=1
       ;;
@@ -288,10 +291,9 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
   fi
 fi
 
-# Inject --dangerously-skip-permissions by default for interactive/resumed sessions
-# (unless --safe-permissions, CLAUDE_HUB_SKIP_PERMISSIONS=0, mgmt command, or explicit permission flag passed)
 INJECT_SKIP_PERMS=0
-if [ "$IS_MGMT_CMD" -eq 0 ] && [ "$USE_SKIP_PERMS" != "0" ] && [ "$USE_SKIP_PERMS" != "false" ] && [ "$USE_SKIP_PERMS" != "off" ] && [ "$USE_SKIP_PERMS" != "no" ]; then
+case "$USE_SKIP_PERMS" in 1|true|yes|on) ;; *) USE_SKIP_PERMS=0 ;; esac
+if [ "$IS_MGMT_CMD" -eq 0 ] && [ "$USE_SKIP_PERMS" != "0" ]; then
   INJECT_SKIP_PERMS=1
   for ARG in "$@"; do
     case "$ARG" in

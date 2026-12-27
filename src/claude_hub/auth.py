@@ -253,13 +253,13 @@ def _classify_probe_output(returncode: int, combined: str) -> tuple[str, str]:
         if not ll or ll.startswith("ignoring "):
             continue
         if "limit" in ll or "resets" in ll:
-            return ("LIMITED", line.strip())
+            return ("LIMITED", "Claude reported a usage limit")
         if "failed to authenticate" in ll or "not logged in" in ll or "unauthorized" in ll:
-            return ("ERROR", line.strip())
+            return ("ERROR", "Claude authentication failed")
     for line in combined.splitlines():
         s = line.strip()
         if s and not s.lower().startswith("ignoring "):
-            return ("ERROR", s)
+            return ("ERROR", f"Claude exited with status {returncode}")
     return ("ERROR", f"exit code {returncode}")
 
 
@@ -385,6 +385,11 @@ def save_account_token(
     home: pathlib.Path | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, str]:
     """Validate, deduplicate, and atomically store a 1-year OAuth token (0o600)."""
+    with locked(shared_dir(home or resolve_home()) / "setup"):
+        return _save_token(reg, account_name, raw_token, home=home)
+
+
+def _save_token(reg, account_name, raw_token, *, home):
     token = validate_oauth_token_format(raw_token)
     acc = next((a for a in reg["accounts"] if a["name"] == account_name), None)
     if acc is None:
