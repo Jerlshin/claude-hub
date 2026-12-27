@@ -564,6 +564,8 @@ def _require_live_switch(result: dict[str, Any], label: str) -> dict[str, Any]:
             "been started with --direct, or already be on that account). Use "
             "`claude-handoff <id> --to <account> --restart` to relaunch it instead."
         )
+    if all(e.get("from_account")==e.get("to_account") for e in switched if isinstance(e,dict)):
+        raise RuntimeError("Route already points to this account. No account changed.")
     if not any(isinstance(e, dict) and e.get("pid") and pid_alive(e.get("pid")) for e in switched):
         raise RuntimeError(
             f"The router updated {label}, but no live Claude process is attached to it, so nothing will use "
@@ -759,8 +761,7 @@ def build_live_switch_plan(
             f"`claude-handoff {short} --to {target_name} --stop-source`"
         )
         notices.append(
-            "Future sessions launched via `claude` / `claude-<acct>` connect to the local router automatically "
-            "and support instant zero-restart `claude-switch`."
+            "Native sessions use direct authentication. Confirm the next response after resuming."
         )
 
     return LiveSwitchPlan(
@@ -1004,10 +1005,12 @@ def detect_bg_session_id(
         return exp[:8]
     uuids = [u.lower() for u in UUID_RE.findall(stdout or "")]
     uuids = [u for u in uuids if u != exp]
+    if len(set(uuids))>1:
+        return None
     if uuids:
         return uuids[0][:8]
     new_jobs = sorted(jobs_after - jobs_before)
-    if len(new_jobs) == 1:
+    if len(new_jobs) == 1 and re.fullmatch("[0-9a-f]{8}",new_jobs[0]):
         return new_jobs[0]
     shorts = {s for s in _SHORT_ID_RE.findall((stdout or "").lower()) if s != exp[:8]}
     if len(shorts) == 1:
@@ -1436,6 +1439,13 @@ def execute_handoff(plan: HandoffPlan, reg: dict[str, Any], *, home: pathlib.Pat
     sync_legacy_session_tmp(tmpdir, plan.session_id, plan.cwd)
 
     if plan.stop_source:
+        target = account_map(reg)[plan.target_account]
+        check = decide([target],h,session=plan.session_id,model=requested_model(plan.command),threshold=99)
+        if not check["selected"]:
+            raise Unavailable(check)
+        projects = pathlib.Path(reg["shared_dir"])/"projects"
+        if not any(f.is_file() and f.stat().st_size for f in projects.glob(f"*/{plan.session_id}.jsonl")):
+            raise RuntimeError("No shared transcript found. Source left running.")
         if plan.live_children:
             note = write_handoff_continuity_note(
                 tmpdir,
@@ -1451,8 +1461,7 @@ def execute_handoff(plan: HandoffPlan, reg: dict[str, Any], *, home: pathlib.Pat
     env = os.environ.copy()
     env.update(plan.env_overrides)
 
-    target_cwd = plan.cwd if os.path.isdir(plan.cwd) else os.getcwd()
-    os.chdir(target_cwd)
+    os.chdir(plan.cwd)
     launcher = plan.target_launcher or [plan.target_wrapper]
 
     if plan.bg:

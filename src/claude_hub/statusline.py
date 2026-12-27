@@ -187,7 +187,7 @@ def render_statusline(
     cache = cache if isinstance(cache, dict) else {}
 
     usage = _usage_from_stdin(payload)
-    if usage is None:
+    if usage is None and slot:
         entry = cache.get(serving)
         if isinstance(entry, dict):
             usage = {
@@ -220,7 +220,7 @@ def render_statusline(
     else:
         parts.append(_paint("quota: no data yet", DIM, color))
 
-    if len(names) > 1:
+    if len(names) > 1 and slot:
         ready = [n for n in names if isinstance(cache.get(n), dict) and _eligible(cache[n], threshold, cur)]
         unknown = [n for n in names if not isinstance(cache.get(n), dict)]
         summary = f"{len(ready)}/{len(names)} ready"

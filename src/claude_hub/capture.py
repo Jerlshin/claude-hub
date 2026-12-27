@@ -160,6 +160,7 @@ def capture(payload, *, status=False):
     if (
         not acc
         or not is_full_session_id(sid)
+        or os.getenv("CLAUDE_HUB_PROBING")
         or os.getenv("CLAUDE_HUB_SLOT")
         or os.getenv("ANTHROPIC_BASE_URL")
     ):
@@ -194,7 +195,9 @@ def capture(payload, *, status=False):
             if values:
                 legacy = AccountUsage(
                     account=name,
-                    status="OK",
+                    status="LIMITED"
+                    if any((v or 0) >= 100 for k, v in values.items() if k.endswith("_pct"))
+                    else "OK",
                     source="native statusline",
                     checked_at=now,
                     token_fp=generation,
@@ -206,6 +209,20 @@ def capture(payload, *, status=False):
             model = ingest(db, transcript, sid, name, project, now, kind == "started") or model
         if kind != "status" or model:
             reason = failure(payload) if kind == "failed" else None
+            if (
+                kind == "failed"
+                and reason in ("expired", "revoked", "authentication")
+                and generation
+            ):
+                db.execute(
+                    "INSERT OR REPLACE INTO windows VALUES(?,?,?,?,?,?,?,?,?)",
+                    (name, "auth", generation, 100, None, now, "native authentication", 0, False),
+                )
+            if kind == "completed":
+                db.execute(
+                    "DELETE FROM windows WHERE account=? AND name='auth' AND generation=?",
+                    (name, generation),
+                )
             if kind in ("completed", "failed", "cancelled"):
                 db.execute("DELETE FROM offsets WHERE session=?", (sid,))
             event(

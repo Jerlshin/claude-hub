@@ -79,6 +79,7 @@ from claude_hub.sessions import (
     find_recent_transcripts,
     format_live_children_badge,
     format_tasks_plain,
+    pid_alive,
     serialize_session,
 )
 from claude_hub.stop import build_stop_plan, execute_stop
@@ -592,6 +593,10 @@ def _render_usage_once(
         policy=str(rcfg.get("policy", "smart")),
         threshold=float(rcfg.get("switch_threshold", 96.0)),
     )
+    from claude_hub.admission import decide
+    decision = decide(accounts,home,policy=rcfg["policy"],threshold=rcfg["switch_threshold"])
+    best_acc = next((a for a in accounts if a["name"]==decision["selected"]),None)
+    best_u = usage_map.get(best_acc["name"]) if best_acc else None
     fleet = compute_fleet_summary(accounts, usage_map)
 
     if args.json:
@@ -599,6 +604,7 @@ def _render_usage_once(
             "version": __version__,
             "elapsed_seconds": elapsed,
             "fleet": fleet,
+            "decision": decision,
             "accounts": [usage_map[a["name"]].to_dict() for a in accounts if a["name"] in usage_map],
             "recommended": best_acc["name"] if best_acc else None,
             "next_reset": {"accounts": soonest[0], "reset_at": soonest[1]} if soonest else None,
@@ -641,7 +647,7 @@ def _render_usage_once(
         oldest = max((u.age() for u in usage_map.values() if u.checked_at > 0), default=0.0)
         age_s = f"{int(oldest)}s" if oldest < 120 else f"{int(oldest // 60)}m"
         source_note = f"cached telemetry (oldest {age_s} ago)" + (
-            "" if watch_state is not None else theme.dim("  · --refresh to probe live")
+            "" if watch_state is not None else theme.dim("  · native status line")
         )
     elif n_reused == 0:
         source_note = f"live concurrent ({elapsed:.2f}s)"
@@ -923,6 +929,7 @@ def _render_usage_once(
     # 3. Actionable Recommendation & Proactive Live Switch Hint
     print()
     if best_acc and best_u:
+        print(theme.dim("  "+decision["reason"]))
         h5 = f"{int(round(100 - (best_u.five_hour_pct or 0)))}% 5h" if best_u.five_hour_pct is not None else ""
         h7 = f"{int(round(100 - (best_u.seven_day_pct or 0)))}% 7d" if best_u.seven_day_pct is not None else ""
         headroom = " · ".join(x for x in (h5, h7) if x)
@@ -1045,18 +1052,14 @@ def cmd_usage(args: argparse.Namespace) -> int:
     return rc
 
 
-def _cli_probe_requested(flag: bool = False) -> bool:
-    """CLI (`claude -p`) probes are slow and spend real tokens: only on `--cli-probe` or CLAUDE_HUB_PROBE_MODE=cli."""
-    return bool(flag) or os.environ.get("CLAUDE_HUB_PROBE_MODE", "").strip().lower() == "cli"
-
-
 def _keychain_login_present(acc: dict[str, Any]) -> bool | None:
     """Whether Claude Code's macOS Keychain login item exists for ``acc``.
 
     Looks up item metadata only (no ``-w``/``-g``), so it never reads the secret or triggers a
     Keychain prompt. Returns None when unknown (not macOS, or the lookup itself failed).
     """
-    if not IS_MACOS:
+    from claude_hub.auth import keychain_lookups_disabled
+    if not IS_MACOS or keychain_lookups_disabled():
         return None
     if not acc.get("export_config_dir", True):
         svc = "Claude Code-credentials"
@@ -1087,7 +1090,6 @@ def cmd_status(args: argparse.Namespace) -> int:
     accounts = sorted(reg["accounts"], key=lambda a: a.get("priority", 99))
     router_st = get_router_status(home)
 
-    live_usage: dict[str, AccountUsage] = {}
     cli_probes = {}
     if args.probe or args.cli_probe:
         cli_probes = probe_accounts_concurrent(accounts, home=home)
@@ -1115,7 +1117,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             live_parts.append(theme.green_bold(f"fg:{live_fg}"))
         live_cell = " ".join(live_parts) if live_parts else theme.dim("·")
 
-        usage_res = live_usage.get(name) or get_cached_usage(name, cdir, home=home)
+        usage_res = None if name in cli_probes else get_cached_usage(name, cdir, home=home)
         probe_res = cli_probes.get(name) or (None if usage_res else get_cached_probe(name, cdir, home=home))
         if usage_res and usage_res.cached:
             has_cached_telemetry = True
@@ -1135,7 +1137,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 job_block = s["detail"]
                 break
 
-        status_code = "READY"
+        status_code = "UNVERIFIED"
         status_note = ""
         sublines: list[str] = []
         quota_cell = theme.dim("·")
@@ -1173,8 +1175,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             status_cell = theme.badge_warn("LIMITED")
             status_note = _compact_limit_msg(job_block)
         elif auth_kind == "1yr-token":
-            status_code = "READY"
-            status_cell = theme.badge_muted("1yr ready")
+            status_code = "UNVERIFIED"
+            status_cell = theme.badge_muted("1yr present")
         elif auth_kind == "none":
             status_code = "NO_AUTH"
             status_cell = theme.badge_warn("no login")
@@ -1243,7 +1245,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             f"{theme.dim('·')} {fo}  {theme.dim(f'· {slots_n} live routed')}"
         )
     else:
-        router_line = theme.dim("standby (auto-starts on launch; run `claude-router start`)")
+        router_line = theme.dim("native (router not required)")
 
     meta_items = [
         ("Shared state", short_path(reg["shared_dir"], home)),
@@ -1272,9 +1274,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if not args.probe:
         hint = (
-            "Tip: run `claude-usage` for live 5h/7d progress bars, or `claude-accounts --probe` to refresh."
+            "Tip: run `claude-usage` for observed 5h/7d progress bars, or `claude-accounts --probe` to refresh."
             if has_cached_telemetry
-            else "Tip: run `claude-usage` or `claude-accounts --probe` for live 5h/7d quota & auth checks."
+            else "Tip: run `claude-usage` or `claude-accounts --probe` for observed quotas or paid native checks."
         )
         print(theme.dim(f"\n{hint}"))
     return 0
@@ -1742,7 +1744,7 @@ def _switch_settings_only(
 
     res = router_request(home, "POST", "/_hub/switch", payload, timeout=3.0)
     switched_list = res.get("switched") or []
-    if not switched_list:
+    if not switched_list or not any(e.get("pid") and pid_alive(e["pid"]) for e in switched_list):
         err = f"The router updated nothing for {short}: no live route matched (the session may have exited)."
         if args.json:
             print(json.dumps({"plan": plan_d, "result": res, "error": err}, indent=2))
@@ -1859,7 +1861,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
     kept = f" — {badge}, scratchpad & context untouched" if badge else " — process, scratchpad & context untouched"
     if plan.switch_all:
         print(
-            f"{theme.green_bold('✓')} Live-switched {theme.bold(str(len(switched_list)))} routed session(s) "
+            f"{theme.green_bold('✓')} Updated route for {theme.bold(str(len(switched_list)))} routed session(s) "
             f"→ {theme.green_bold(plan.target_account)} {theme.dim('(in place — no restart)')}"
         )
         for sw in switched_list:
@@ -1869,11 +1871,11 @@ def cmd_switch(args: argparse.Namespace) -> int:
     else:
         pid_s = f" (pid {plan.pid})" if plan.pid else ""
         print(
-            f"{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}{theme.dim(pid_s)}: "
+            f"{theme.green_bold('✓')} Updated route for {theme.cyan_bold(plan.short_id)}{theme.dim(pid_s)}: "
             f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
             f"{theme.dim(f'(no restart{kept})')}"
         )
-        print(theme.dim("  Next API call in that Claude session will automatically use the new account."))
+        print(theme.dim("  Pin updated. Check the next response for serving evidence."))
     return 0
 
 
@@ -1920,10 +1922,16 @@ def cmd_router(args: argparse.Namespace) -> int:
     if value and action not in ("failover", "threshold", "policy", "notify"):
         raise ValueError(f"`claude-router {action}` takes no value (got '{value}')")
 
+    if action in ("start","ensure","restart","upgrade"):
+        current = get_router_status(home)
+        if not str(current.get("upstream","")).startswith("http://127.0.0.1:"):
+            raise RuntimeError("Subscription routing is disabled. Use native launch or handoff. Stop legacy routers when idle.")
     if action == "ensure":
         # Called by every routed launch. A router left running from an older claude-hub version is
         # upgraded here, but only via zero-downtime handover, so streaming sessions never notice.
         st = ensure_router_running(home, upgrade_stale=True)
+        if st.get("stale"):
+            raise RuntimeError("Router is still outdated. Finish routed sessions and stop it when idle.")
         if not getattr(args, "quiet", False):
             if args.json:
                 print(json.dumps(st, indent=2))
@@ -1952,7 +1960,7 @@ def cmd_router(args: argparse.Namespace) -> int:
         )
         if st.get("stale"):
             print(theme.yellow(f"  ! Already running v{st.get('version')} (this is v{__version__}): run `claude-router restart`."))
-        print(theme.dim("  New `claude` / `claude-<acct>` / `claude-pool` sessions connect automatically."))
+        print(theme.dim("  Native profiles bypass the test router."))
         return 0
 
     if action == "stop":
@@ -1985,6 +1993,8 @@ def cmd_router(args: argparse.Namespace) -> int:
             policy=args.policy,
             graceful=not args.force,
         )
+        if st.get("stale") or st.get("version") != __version__:
+            raise RuntimeError("Router version did not change to the installed version.")
         if args.json:
             print(json.dumps(st, indent=2))
             return 0
@@ -2021,7 +2031,7 @@ def cmd_router(args: argparse.Namespace) -> int:
             return 0
         print(
             f"{theme.green_bold('✓')} Proactive pre-limit switch threshold set to {theme.cyan_bold(f'{tval:g}%')} "
-            f"{theme.dim('(rotates accounts BEFORE hitting 100% on 5h or 7d)')}"
+            f"{theme.dim('(native admission ceiling, including reserve)')}"
         )
         return 0
 
@@ -2192,9 +2202,9 @@ def cmd_router(args: argparse.Namespace) -> int:
     else:
         print(theme.dim("  No live routed sessions connected yet."))
         if not st.get("running"):
-            print(theme.dim("  Run `claude-router start` or launch `claude-pool` / `claude` (auto-starts)."))
+            print(theme.dim("  Native profile sessions do not require a router."))
         else:
-            print(theme.dim("  Launch `claude-pool` (or `claude` / `claude-<acct>`) to connect automatically."))
+            print(theme.dim("  Native profiles bypass the test router."))
     return 0
 
 
@@ -2352,7 +2362,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             return 1
         if not args.json:
             print(
-                f"\n{theme.green_bold('✓')} Live-switched {theme.cyan_bold(plan.short_id)}: "
+                f"\n{theme.green_bold('✓')} Updated route for {theme.cyan_bold(plan.short_id)}: "
                 f"{theme.bold(plan.source_account or 'default')} → {theme.green_bold(plan.target_account)} "
                 f"{theme.dim('(no restart — monitors, shells & context unaffected)')}"
             )
@@ -2769,7 +2779,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "  claude-usage --watch 15         # Auto-refresh every 15s\n"
             "  claude-usage --cached           # Instant output using <5m cached data\n"
             "  claude-usage --local            # Local session/task/scratchpad stats (0 network)\n"
-            "  claude-usage --zero-cost        # Prefer the login's usage endpoint (0 tokens)"
+            "  claude-usage --zero-cost        # Compatibility flag for passive readings"
         ),
     )
     p_us.add_argument("--compact", action="store_true", help="Use compact 1-line-per-account table instead of dual-window graph")
@@ -2782,11 +2792,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         metavar="SECONDS",
         help="Auto-refresh dashboard every N seconds (default: 30)",
     )
-    p_us.add_argument("--cached", action="store_true", help="Use cached usage data if <5m old")
-    p_us.add_argument("--refresh", action="store_true", help="Probe every account live (default: reuse telemetry <2m old)")
+    p_us.add_argument("--cached", action="store_true", help="Show cached readings")
+    p_us.add_argument("--refresh", action="store_true", help="Reload local readings. Use status --probe for a paid check")
     p_us.add_argument("--local", action="store_true", help="Show local shared session/task/scratchpad telemetry (zero network unless --live)")
-    p_us.add_argument("--live", action="store_true", help="Combine live API quotas with --local summary")
-    p_us.add_argument("--zero-cost", action="store_true", help="Prefer the interactive login's /api/oauth/usage endpoint (macOS Keychain or .credentials.json; 0 tokens)")
+    p_us.add_argument("--live", action="store_true", help="Combine local quota readings with --local summary")
+    p_us.add_argument("--zero-cost", action="store_true", help="Compatibility flag. Native quota reads are passive")
     p_us.add_argument("--account", help="Check a single account")
     p_us.add_argument("--json", action="store_true", help="Emit machine-readable JSON (includes fleet aggregates)")
     p_us.set_defaults(func=cmd_usage)
@@ -2861,30 +2871,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sw = _add_sub(
         "switch",
         aliases=("reroute",),
-        help="Move a running session to another account (or change its pool) in place, without restarting it",
-        description=(
-            "Switch a running Claude Code session to another account (or update its failover pool)\n"
-            "live via the local loopback auth router, with no restart.\n\n"
-            "Everything inside the running Claude Code session is unaffected:\n"
-            "  • Running background shells & monitors keep streaming uninterrupted\n"
-            "  • Scratchpad, conversation context, thinking state & subagents stay intact\n"
-            "  • The very next API request in that window bills against the new account\n\n"
-            "Works for every session launched via `claude`, `claude-<acct>`, `claude-pool` or\n"
-            "`claude-hub launch` (marked ⚡ in `claude-sessions`). For sessions started with --direct\n"
-            "or before the router was running, it lists their running shells/monitors and suggests\n"
-            "safe `claude-handoff` options (or pass --fallback-handoff)."
-        ),
-        epilog=(
-            "Examples:\n"
-            "  claude-switch --to auto                      # Switch active session to best expiry-aware account\n"
-            "  claude-switch 3e9e32c0 --to backup           # Next request from 3e9e32c0 bills to backup\n"
-            "  claude-switch 3e9e32c0 --pool work,backup    # Pin session's auto-rotation pool live\n"
-            "  claude-switch --all --threshold 90           # Settings only: no --to never moves accounts\n"
-            "  claude-switch --all --to backup              # Move ALL live routed sessions to backup\n"
-            "  claude-switch 3e9e32c0 --to auto --dry-run   # Preview live switch without changing routes\n"
-            "  claude-switch 3e9e32c0 --to backup --fallback-handoff\n"
-            "                                               # Hot-swap if routed, else safe fork handoff"
-        ),
+        help="Change local test routes or plan a native handoff",
+        description="Only the local test router can change a pin with no restart. A pin is not proof "
+                    "of service. Native Claude Code needs handoff or fork. Use --fallback-handoff "
+                    "with --to to request this explicitly.",
     )
     p_sw.add_argument("session", nargs="?", default="latest", help="Session UUID, 8-char ID, slot ID, or 'latest'")
     p_sw.add_argument(
@@ -2897,7 +2887,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sw.add_argument("--threshold", type=float, default=None, help="Update this session's proactive switch threshold %% (50-99)")
     p_sw.add_argument("--policy", choices=list(VALID_ROUTING_POLICIES), default=None, help="Update this session's scheduling policy")
     p_sw.add_argument("--all", action="store_true", help="Apply to ALL currently routed sessions at once")
-    p_sw.add_argument("--probe-target", action="store_true", help="When --to auto, fetch fresh live quotas before picking")
+    p_sw.add_argument("--probe-target", action="store_true", help="When --to auto, run paid native checks before picking")
     p_sw.add_argument(
         "--fallback-handoff",
         action="store_true",
@@ -2912,20 +2902,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_rt = _add_sub(
         "router",
         help="Manage the local loopback auth router (status, start, stop, restart, upgrade, failover, threshold, policy, notify, logs)",
-        description=(
-            "Manage claude-hub's local 127.0.0.1 auth-routing daemon. It powers `claude-pool`,\n"
-            "in-place `claude-switch`, proactive pre-limit switching (default 96%) and automatic\n"
-            "HTTP 429/401 failover. It starts automatically on the first routed launch.\n\n"
-            "Scheduling Policies:\n"
-            "  • smart (default) — prioritizes spending tokens whose weekly/5h window expires soonest\n"
-            "                      while respecting weekly caps and avoiding accounts at >= threshold\n"
-            "  • headroom        — picks the account with lowest peak 5h/7d utilization\n"
-            "  • priority        — follows strict user-configured `claude-hub priority` order\n\n"
-            "Security & Reliability:\n"
-            "  • Binds only to 127.0.0.1 and requires a random per-host secret (stored 0600)\n"
-            "  • Negligible overhead: TLS context and registry/token reads are cached\n"
-            "  • Keeps its port, secret & routes across restarts, so running sessions keep working"
-        ),
+        description="Manage the 127.0.0.1 loopback test router and native admission policy and threshold. "
+                    "Subscription profiles use Claude Code directly.",
         epilog=(
             "Examples:\n"
             "  claude-router                                # Show status, threshold, policy & live slots\n"
@@ -2992,12 +2970,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     # statusline (Claude Code statusLine command)
     p_sl = _add_sub(
         "statusline",
-        help="Claude Code status line: serving account, 5h/7d quota & ready accounts (--install to enable)",
-        description=(
-            "Prints a one-line status for Claude Code's `statusLine` setting: the account actually serving\n"
-            "this session (after live switches / failovers), its 5h and 7d utilization with reset countdowns,\n"
-            "and how many accounts are ready. Reads only local files (no network, no tokens), so it is fast."
-        ),
+        help="Record native quota and display profile utilization",
+        description="Install the native status line. A profile label cannot verify billing identity.",
         epilog=(
             "Examples:\n"
             "  claude-hub statusline --install              # Add to every profile's settings.json\n"
@@ -3025,7 +2999,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         sp.add_argument("--restart", action="store_true", help="Force process relaunch even if the session is live-routed")
         sp.add_argument("--safe-permissions", action="store_true", help="Disable any inherited permission bypass")
         sp.add_argument("--no-flags", action="store_true", help="Do not carry over model/effort/permission respawn flags")
-        sp.add_argument("--probe-target", action="store_true", help="When --to auto, check candidate accounts live")
+        sp.add_argument("--probe-target", action="store_true", help="When --to auto, run paid native checks")
         sp.add_argument("--dry-run", action="store_true", help="Preview handoff plan without modifying state or launching")
         sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON plan")
 
@@ -3187,7 +3161,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         ),
         epilog="Examples:\n  claude-hub doctor\n  claude-hub doctor --fix --probe\n  claude-hub doctor --json",
     )
-    p_dr.add_argument("--probe", action="store_true", help="Run concurrent live API & quota probes")
+    p_dr.add_argument("--probe", action="store_true", help="Run native prompts (spends quota)")
     p_dr.add_argument("--fix", action="store_true", help="Repair links, wrappers and permissions (runs `sync`) before auditing")
     p_dr.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_dr.set_defaults(func=cmd_doctor)

@@ -87,3 +87,23 @@ def test_expired_access_needs_native_grant(isolated_env):
             )
         )
         assert decide([a], h, now=NOW)["accounts"][0]["eligible"] == renew
+
+
+def test_wait_for_weekly_reset_and_explicit_headroom(isolated_env, monkeypatch, capsys):
+    import time
+
+    accounts = isolated_env["reg"]["accounts"]
+    a = accounts[0]
+    h = isolated_env["home"]
+    reading(h, a, seven_day=(98, 2), five_hour=(20, 7200))
+    assert not decide([a], h, now=NOW)["selected"]
+    assert decide([a], h, now=NOW, threshold=99)["selected"] == a["name"]
+    clock = [NOW]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr("claude_hub.cli.execute_pool", lambda *a, **kw: 0)
+    assert main(["pool", "-a", a["name"], "--wait", "5", "--json"]) == 0
+    output = capsys.readouterr()
+    assert "Waiting" in output.err
+    assert clock[0] == NOW + 2
+    assert json.loads(output.out)["decision"]["accounts"][0]["windows"][1]["state"] == "reset"

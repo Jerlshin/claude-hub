@@ -2191,6 +2191,10 @@ def router_request(
     *,
     timeout: float = 2.0,
 ) -> dict[str, Any]:
+    if path == "/_hub/switch":
+        health = router_request(home, "GET", "/_hub/health", timeout=timeout)
+        if health.get("version")!=__version__ or urllib.parse.urlparse(health.get("upstream","")).hostname!="127.0.0.1":
+            raise RuntimeError("Only the current loopback test router supports switching. Use native handoff.")
     ep = _read_endpoint(home)
     if not ep:
         raise RuntimeError("claude-hub router is not running. Start it with `claude-hub router start`.")

@@ -128,6 +128,7 @@ def window(key, pct, reset, seen, source, model, now, delta=0, unavailable=False
         observed=seen or None,
         source=source,
         state=state,
+        freshness="unknown" if not seen else "fresh" if 0 <= now - seen <= FRESH else "stale",
         delta=delta if state == "fresh" else 0,
     )
 
@@ -165,6 +166,8 @@ def evaluate(
     if policy == "priority":
         score = 0
     note = f"{policy}, {busy} pending, {reserve:g}pp reserve"
+    if certainty == 2 and not reasons:
+        note += f", {headroom:g}pp to ceiling"
     if hours is not None:
         note += f", weekly reset in {hours:.1f}h"
     if certainty < 2:
@@ -178,6 +181,8 @@ def evaluate(
         ready_at=max(deadlines) if not blocked and deadlines and all(deadlines) else None,
         windows=windows,
         pending=busy,
+        reserve=reserve,
+        usable_points=round(headroom, 1) if certainty == 2 and not reasons else None,
         rank=[certainty, round(score, 3)],
         threshold=threshold,
     )
@@ -203,6 +208,13 @@ def decide(
     cache = load_usage_cache(home)
     rows = []
     with database(home, write=reserve) as db:
+        if not model and session:
+            previous = db.execute(
+                "SELECT model FROM events WHERE session=? AND model IS NOT NULL AND outcome IN ('status','completed','failed') ORDER BY id DESC LIMIT 1",
+                (session,),
+            ).fetchone()
+            if previous:
+                model = previous[0]
         busy = Counter(extra_busy or {})
         busy.update(r[0] for r in db.execute("SELECT account FROM leases WHERE until>?", (now,)))
         busy.update(
@@ -225,6 +237,8 @@ def decide(
             data = cache.get(name, {})
             if data.get("token_fp", "") != fp:
                 data = {}
+            if data.get("source") == "native statusline":
+                data = {}  # the compatibility cache cannot timestamp partial windows independently
             seen = _opt_float(data.get("checked_at")) or 0
             claim = str(data.get("representative_claim") or "")
             by_key = {}
@@ -252,6 +266,9 @@ def decide(
                 "SELECT * FROM windows WHERE account=? AND generation=?", (name, fp)
             ):
                 key = r["name"]
+                if key == "auth":
+                    blocked = f"run claude-hub token {name}"
+                    continue
                 if r["seen"] >= (by_key.get(key, {}).get("observed") or 0):
                     by_key[key] = window(
                         key,
@@ -268,8 +285,9 @@ def decide(
                 by_key["five_hour"] = window(
                     "five_hour", None, None, 0, "profile", model, now, unavailable=True
                 )
-            probe = get_cached_probe(name, Path(a["config_dir"]), home=home)
-            if probe and probe.status != "OK" and probe.probed_at >= seen:
+            seen = max([seen] + [w["observed"] or 0 for w in by_key.values()])
+            probe = get_cached_probe(name, Path(a["config_dir"]), home=home, now=now)
+            if probe and probe.token_fp == fp and probe.status != "OK" and probe.probed_at >= seen:
                 blocked = blocked or f"probe {probe.status}"
             if data.get("status") == "REVOKED":
                 blocked = (
@@ -289,6 +307,8 @@ def decide(
                 retry=_opt_float(data.get("retry_until")),
             )
             row["credential"] = kind
+            row["blocked"] = blocked or None
+            row["retry_until"] = _opt_float(data.get("retry_until"))
             row["rank"].append(-int(a.get("priority", 99)))
             rows.append(row)
         best = max((r for r in rows if r["eligible"]), key=lambda r: r["rank"], default=None)

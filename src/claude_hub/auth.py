@@ -207,12 +207,13 @@ def get_cached_probe(
     *,
     home: pathlib.Path | None = None,
     ttl: float = PROBE_CACHE_TTL_SECONDS,
+    now: float | None = None,
 ) -> ProbeResult | None:
     cache = load_probe_cache(home)
     entry = cache.get(account)
     if not isinstance(entry, dict):
         return None
-    now = time.time()
+    now = time.time() if now is None else now
     try:
         probed_at = float(entry.get("probed_at") or 0.0)
     except (TypeError, ValueError):
@@ -288,6 +289,7 @@ def probe_account(
     # Probe the account itself: never through the local router, whose proactive switching or
     # 429 failover could answer with a *different* account (and which it would otherwise start).
     env = os.environ.copy()
+    env["CLAUDE_HUB_PROBING"] = "1"
     env["CLAUDE_HUB_PROXY"] = "0"
     env.pop("CLAUDE_HUB_SLOT_FOR_EXEC", None)
     try:

@@ -123,3 +123,25 @@ def test_handoff_fork_leaves_real_child_and_files(isolated_env, tmp_path):
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def test_unconfirmed_fork_attach_is_an_error(isolated_env, monkeypatch):
+    from claude_hub.handoff import _start_bg_and_attach
+
+    monkeypatch.setattr(
+        "claude_hub.handoff._run_bg", lambda cmd, env: subprocess.CompletedProcess(cmd, 0, "", "")
+    )
+    assert (
+        _start_bg_and_attach(
+            ["mock"],
+            ["mock"],
+            "work",
+            {},
+            isolated_env["home"],
+            isolated_env["reg"],
+            attach=True,
+            expected_sid=isolated_env["session_id"],
+            forked=True,
+        )
+        == 1
+    )

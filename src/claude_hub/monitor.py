@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import textwrap
 import time
 
-from .admission import decide
+from .admission import decide, evaluate
 from .compat import console_keys
 from .config import load_registry
 from .ledger import database
@@ -108,9 +109,12 @@ def snapshot(home, reg, model):
         records.setdefault(e["session"], {})
     sessions = []
     for sid, s in records.items():
-        last = states.get(sid, {})
+        recent_event = next((e for e in recent if e["session"] == sid), {})
+        last = states.get(sid, recent_event)
         live = bool(s.get("fg_live") or s.get("bg_live"))
         outcome = last.get("outcome") or s.get("status") or "unknown"
+        if outcome == "status":
+            outcome = "observed"
         if outcome == "started":
             outcome = "pending" if live else "unconfirmed"
         profile = last.get("account") or s.get("account")
@@ -124,13 +128,49 @@ def snapshot(home, reg, model):
                 if entry.get("credential") == "setup"
                 else f"claude-hub launch {profile} --login auth login"
             )
+        observed_model = models.get(sid)
+        account = next((r for r in capacity["accounts"] if r["account"] == profile), None)
+        capacity_note = None
+        if account and observed_model:
+            active = [
+                dict(
+                    w,
+                    applies=w["state"] != "unavailable"
+                    and (
+                        w["scope"] in ("account", "shared")
+                        or w["scope"] in re.split(r"[^a-z0-9]+", observed_model.lower())
+                    ),
+                )
+                for w in account["windows"]
+            ]
+            assessment = evaluate(
+                profile,
+                active,
+                threshold=account["threshold"],
+                busy=account["pending"],
+                now=time.time(),
+                blocked=account["blocked"],
+                retry=account["retry_until"],
+            )
+            if not assessment["eligible"]:
+                capacity_note = assessment["reason"]
+            elif assessment["usable_points"] is not None:
+                capacity_note = f"{assessment['usable_points']:g}pp to ceiling"
+            else:
+                capacity_note = "quota uncertain"
         sessions.append(
             dict(
                 session=sid,
                 live=live,
                 profile=profile,
-                model=models.get(sid),
+                model=observed_model,
+                capacity=capacity_note,
                 evidence="native hook" if last else "process or job" if s else "unknown",
+                serving_identity_verified=False,
+                process_profile=s.get("account"),
+                last_response_profile=last.get("account")
+                if outcome in ("completed", "observed")
+                else None,
                 outcome=outcome,
                 error=last.get("reason"),
                 last_at=last.get("at") or s.get("updated_at"),
@@ -152,7 +192,7 @@ def clean(text):
 
 def summary(tab, r):
     if tab == 0:
-        return f"{'LIVE' if r['live'] else 'off '} {r['session'][:8]}  {r['profile'] or '?'}  {r['model'] or '?'}  {r['outcome']} {r['error'] or ''}  {stamp(r['last_at'])}"
+        return f"{'LIVE' if r['live'] else 'off '} {r['session'][:8]}  {r['profile'] or '?'}  {r['outcome']} {r['error'] or ''}  {r['model'] or '?'}  {r['capacity'] or ''}  {stamp(r['last_at'])}"
     if tab == 1:
         parts = []
         for w in r["windows"]:

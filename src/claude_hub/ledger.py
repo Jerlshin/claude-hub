@@ -85,7 +85,7 @@ def event(
         ),
     )
     if row.lastrowid % 256 == 0:
-        db.execute("DELETE FROM offsets WHERE at < ?",(time.time()-7*86400,))
+        db.execute("DELETE FROM offsets WHERE at < ?", (time.time() - 7 * 86400,))
         db.execute("DELETE FROM events WHERE id <= ?", (row.lastrowid - 50000,))
         db.execute(
             "DELETE FROM messages WHERE at < (SELECT at FROM messages ORDER BY at DESC LIMIT 1 OFFSET 100000)"

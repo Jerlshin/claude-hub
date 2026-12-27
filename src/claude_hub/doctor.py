@@ -409,7 +409,7 @@ def run_doctor(
             "FAIL",
             "router",
             f"Router process {unresponsive} is alive but not answering health checks; new sessions would hang "
-            "(restart with `claude-router restart`)",
+            "(finish legacy sessions and stop it when idle)",
         )
     elif rst.get("running"):
         fo = "on" if rst.get("auto_failover") else "off"
@@ -425,13 +425,13 @@ def run_doctor(
                 "WARN",
                 "router",
                 f"Running router is v{rst.get('version') or '?'} but claude-hub is v{__version__} "
-                "(restart with `claude-router restart`)",
+                "(finish legacy sessions and stop it when idle)",
             )
     else:
         add(
             "PASS",
             "router",
-            "Live router standby (auto-starts on next `claude` launch, or run `claude-hub router start`)",
+            "Native mode. No local router required.",
         )
 
     # 8. Shell integration
