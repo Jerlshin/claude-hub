@@ -11,10 +11,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from claude_hub.admission import Unavailable, decide, requested_model
 from claude_hub.auth import (
-    get_cached_probe,
     is_quota_block_likely_stale,
-    probe_account,
+    probe_accounts_concurrent,
 )
 from claude_hub.compat import (
     IS_WINDOWS,
@@ -22,7 +22,7 @@ from claude_hub.compat import (
     terminate_process,
     wait_for_exit,
 )
-from claude_hub.config import account_command, account_has_credentials, account_map
+from claude_hub.config import account_command, account_map
 from claude_hub.paths import (
     atomic_write_text,
     claude_tmp_roots,
@@ -32,7 +32,6 @@ from claude_hub.paths import (
 )
 from claude_hub.router import (
     clamp_threshold,
-    ensure_router_running,
     get_router_status,
     load_router_config,
     query_router_routes,
@@ -57,23 +56,13 @@ from claude_hub.usage import (
     DEFAULT_ROUTING_POLICY,
     DEFAULT_SWITCH_THRESHOLD,
     VALID_ROUTING_POLICIES,
-    AccountUsage,
-    fetch_account_usage,
-    get_cached_usage,
-    select_best_account,
 )
 
 MIN_PREFIX_HEX = 6
 _QUERY_RE = re.compile(r"^[0-9a-f][0-9a-f-]*$")
-PROBE_MODE_ENV = "CLAUDE_HUB_PROBE_MODE"
 SOURCE_STOP_TIMEOUT = 10.0
 
 _UNSAFE_PERMISSION_FLAGS = frozenset({"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"})
-
-
-def _cli_probe_mode() -> bool:
-    """True when quota probes should run the Claude CLI (`-p`) instead of the usage API."""
-    return os.environ.get(PROBE_MODE_ENV, "").strip().lower() == "cli"
 
 
 def parse_account_list(raw_values: list[str] | None, amap: dict[str, Any]) -> list[str] | None:
@@ -118,12 +107,14 @@ class PoolPlan:
     notices: list[str] = field(default_factory=list)
     target_launcher: list[str] = field(default_factory=list)
     fork: bool = False
+    decision: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "initial_account": self.initial_account,
             "initial_email": self.initial_email,
             "selection_reason": self.selection_reason,
+            "decision": self.decision,
             "pool_accounts": self.pool_accounts,
             "all_accounts_mode": self.all_accounts_mode,
             "switch_threshold": self.switch_threshold,
@@ -447,6 +438,7 @@ def pick_auto_target(
     pool: list[str] | None = None,
     policy: str | None = None,
     threshold: float | None = None,
+    model: str = "",
 ) -> str:
     """Choose the optimal eligible account using the intelligent expiry-aware scheduler."""
     h = home or resolve_home()
@@ -471,59 +463,14 @@ def pick_auto_target(
             blocked_from_jobs.add(acct)
 
     allowed = set(pool) if pool else None
-    eligible_accs: list[dict[str, Any]] = []
-    usage_map: dict[str, AccountUsage] = {}
-    cli_probe = _cli_probe_mode()
-
-    for acc in sorted(reg.get("accounts", []), key=lambda a: a.get("priority", 99)):
-        name = acc["name"]
-        if source_account and name == source_account:
-            continue
-        if allowed is not None and name not in allowed:
-            continue
-        cdir = pathlib.Path(acc["config_dir"])
-        if not account_has_credentials(acc, h):
-            continue
-
-        usage_cached = get_cached_usage(name, cdir, home=h)
-        if usage_cached and usage_cached.status in ("LIMITED", "REVOKED", "ERROR"):
-            continue
-
-        cached = get_cached_probe(name, cdir, home=h)
-        if cached and cached.status in ("LIMITED", "REVOKED", "ERROR"):
-            continue
-        if not cached and not usage_cached and name in blocked_from_jobs:
-            continue
-
-        if probe:
-            if cli_probe:
-                res = probe_account(acc, home=h)
-                if res.status != "OK":
-                    continue
-            else:
-                ures = fetch_account_usage(acc)
-                if ures.status != "OK":
-                    continue
-                usage_cached = ures
-
-        eligible_accs.append(acc)
-        if usage_cached is not None:
-            usage_map[name] = usage_cached
-
-    if eligible_accs:
-        chosen, _ = select_best_account(
-            eligible_accs,
-            usage_map,
-            pool=pool,
-            policy=eff_policy,
-            threshold=eff_threshold,
-        )
-        if chosen:
-            return str(chosen["name"])
-
-    raise RuntimeError(
-        "No eligible non-blocked backup account found. Run `claude-usage` or pass `--to <account>` explicitly."
-    )
+    candidates = [a for a in reg["accounts"] if a["name"] != source_account
+                  and (not allowed or a["name"] in allowed) and a["name"] not in blocked_from_jobs]
+    if probe:
+        probe_accounts_concurrent(candidates,home=h)
+    result = decide(candidates,h,policy=eff_policy,threshold=eff_threshold,model=model)
+    if result["selected"]:
+        return result["selected"]
+    raise Unavailable(result)
 
 
 def _merge_respawn_flags(respawn_flags: list[str], extra: list[str]) -> list[str]:
@@ -882,6 +829,7 @@ def build_pool_plan(
     extra: list[str] | None = None,
     home: pathlib.Path | None = None,
     cwd: str | None = None,
+    reserve: bool = False,
 ) -> PoolPlan:
     """Build a launch plan for a unified multi-account pooled Claude Code session."""
     h = home or resolve_home()
@@ -907,43 +855,8 @@ def build_pool_plan(
     if attach:
         bg = True
 
-    # Build usage map (zero extra tokens unless --probe explicitly requested)
-    usage_map: dict[str, AccountUsage] = {}
-    usable_accs: list[dict[str, Any]] = []
-    cli_probe = _cli_probe_mode()
-    for acc in pool_accs:
-        name = acc["name"]
-        cdir = pathlib.Path(acc["config_dir"])
-        if not account_has_credentials(acc, h):
-            continue
-        u = get_cached_usage(name, cdir, home=h)
-        if probe:
-            if cli_probe:
-                res = probe_account(acc, home=h)
-                if res.status != "OK":
-                    continue
-            else:
-                u = fetch_account_usage(acc)
-        if u is not None:
-            usage_map[name] = u
-        usable_accs.append(acc)
-
-    chosen, sel_reason = select_best_account(
-        usable_accs or pool_accs,
-        usage_map,
-        pool=pool_names,
-        policy=eff_policy,
-        threshold=eff_threshold,
-    )
-    if not chosen:
-        # All pool accounts appear LIMITED/REVOKED — fall back to highest-priority account in pool with a warning
-        chosen = sorted(pool_accs, key=lambda a: a.get("priority", 99))[0]
-        sel_reason = "fallback (all pool accounts currently limited/unauthenticated)"
-
-    init_name = str(chosen["name"])
-    target_launcher = account_command(chosen, h)
-    target_wrapper = target_launcher[0] if len(target_launcher) == 1 else f"claude-hub launch {init_name}"
-
+    if probe:
+        probe_accounts_concurrent(pool_accs,home=h)
     notices: list[str] = []
     sess_cwd = cwd or os.getcwd()
     resume_sid: str | None = None
@@ -964,6 +877,16 @@ def build_pool_plan(
                 "(stop it first to continue the exact session ID)."
             )
 
+    if not os.path.isdir(sess_cwd):
+        raise RuntimeError("Original working directory is missing. Restore it before resume.")
+    result = decide(pool_accs,h,model=requested_model(extra),policy=eff_policy,
+                    threshold=eff_threshold,reserve=reserve,session=resume_sid,project=sess_cwd)
+    if not result["selected"]:
+        raise Unavailable(result)
+    init_name = result["selected"]
+    chosen = amap[init_name]
+    target_launcher = account_command(chosen,h)
+    target_wrapper = target_launcher[0] if len(target_launcher)==1 else f"claude-hub launch {init_name}"
     cmd: list[str] = list(target_launcher)
     if safe_permissions:
         cmd.append("--safe-permissions")
@@ -981,24 +904,20 @@ def build_pool_plan(
 
     env_overrides: dict[str, str] = {
         "CLAUDE_CODE_TMPDIR": reg["tmpdir"],
-        "CLAUDE_HUB_PROXY": "1",
+        "CLAUDE_HUB_PROXY": "0",
     }
     if pin_task_list and resume_sid:
         env_overrides["CLAUDE_CODE_TASK_LIST_ID"] = resume_sid
 
-    pool_label = "all accounts" if all_mode else ", ".join(pool_names)
-    notices.insert(
-        0,
-        f"Unified pool active ({pool_label}) — auto-rotates at {int(round(eff_threshold))}% "
-        f"using `{eff_policy}` expiry-aware scheduling (no restart; monitors & shells stay alive).",
-    )
-    if not safe_permissions:
-        notices.append("Launching with --dangerously-skip-permissions (default; pass --safe-permissions to opt out).")
+    notices.insert(0,"Native session. Admission applies at launch only. Use handoff to change profiles.")
+    if fork_resume:
+        notices.append("Partial continuity. New ID and scratchpad. Live children remain on the original process.")
 
     return PoolPlan(
         initial_account=init_name,
         initial_email=str(chosen.get("email") or ""),
-        selection_reason=sel_reason,
+        selection_reason=result["reason"],
+        decision=result,
         pool_accounts=[] if all_mode else pool_names,
         all_accounts_mode=all_mode,
         switch_threshold=eff_threshold,
@@ -1134,45 +1053,14 @@ def _start_bg_and_attach(
 
 
 def execute_pool(plan: PoolPlan, reg: dict[str, Any], *, home: pathlib.Path | None = None) -> int:
-    """Start router, register the pooled slot with pool/threshold/policy, and exec Claude Code."""
+    """Start the chosen native profile. Never register a speculative route."""
     h = home or resolve_home()
-    ensure_router_running(h)
-
     if plan.resume_session_id:
         sync_legacy_session_tmp(pathlib.Path(reg["tmpdir"]), plan.resume_session_id, plan.cwd)
 
-    target_cwd = plan.cwd if os.path.isdir(plan.cwd) else os.getcwd()
-    stamp = int(time.time()) % 100000
-    if plan.bg:
-        # The hub exits (or becomes `claude attach`) once the worker starts, so this process is not
-        # the session: register without a PID so the router keeps the slot alive by activity instead.
-        slot_id = f"bgpool-{os.getpid()}-{stamp}"
-        slot_pid: int | None = None
-    else:
-        slot_id = f"p{os.getpid()}-pool-{stamp}"  # exec keeps this PID for Claude Code itself
-        slot_pid = os.getpid()
-
-    router_request(
-        h,
-        "POST",
-        "/_hub/register",
-        {
-            "slot": slot_id,
-            "initial_account": plan.initial_account,
-            "pid": slot_pid,
-            "cwd": target_cwd,
-            "session_id": plan.resume_session_id or "",
-            "pooled": True,
-            "pool_accounts": plan.pool_accounts or None,
-            "switch_threshold": plan.switch_threshold,
-            "policy": plan.policy,
-        },
-        timeout=3.0,
-    )
-
+    target_cwd = plan.cwd
     env = os.environ.copy()
     env.update(plan.env_overrides)
-    env["CLAUDE_HUB_SLOT_FOR_EXEC"] = slot_id
     if plan.safe_permissions:
         env["CLAUDE_HUB_SKIP_PERMISSIONS"] = "0"
 
@@ -1236,7 +1124,7 @@ def build_handoff_plan(
         bg = True
 
     if to_account == "auto":
-        target_name = pick_auto_target(reg, src_acc, live_sessions, home=h, probe=probe_target)
+        target_name = pick_auto_target(reg, src_acc, live_sessions, home=h, probe=probe_target, model=requested_model(extra) or requested_model(sess.get("respawn_flags")))
     else:
         target_name = to_account.strip().lower()
         if target_name not in amap:
@@ -1410,6 +1298,9 @@ def build_handoff_plan(
     if pin_task_list:
         env_overrides["CLAUDE_CODE_TASK_LIST_ID"] = resume_sid
 
+    notices.append("Partial continuity. This starts a new process. Live children, cache and signed thinking cannot transfer.")
+    if use_fork:
+        notices.append("Fork has a new session ID and scratchpad. Source files stay under "+resume_sid)
     return HandoffPlan(
         session_id=sid,
         short_id=short,

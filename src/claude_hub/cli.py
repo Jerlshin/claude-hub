@@ -326,7 +326,7 @@ def _carry_over_registry(old: dict[str, Any], new: dict[str, Any], home: pathlib
         prev = old_accounts.get(acc["name"])
         if not prev:
             continue
-        for key in ("priority", "display_name"):
+        for key in ("priority", "display_name", "five_hour_applicable"):
             if key in prev:
                 acc[key] = prev[key]
         if prev.get("email") and not acc.get("email"):
@@ -1587,19 +1587,32 @@ def cmd_pool(args: argparse.Namespace) -> int:
         extra = ["--resume", *extra]
     args.extra = extra
 
-    plan = build_pool_plan(
-        reg,
-        accounts_raw=args.accounts,
-        resume_query=resume_query,
-        bg=args.bg,
-        attach=args.attach,
-        safe_permissions=args.safe_permissions,
-        threshold=args.threshold,
-        policy=args.policy,
-        probe=args.probe,
-        extra=getattr(args, "extra", None),
-        home=home,
-    )
+    from claude_hub.admission import Unavailable
+    if not 0 <= args.wait <= 86400:
+        raise ValueError("--wait must be between 0 and 86400 seconds")
+    if args.threshold is not None and not 50 <= args.threshold <= 99:
+        raise ValueError("--threshold must be between 50 and 99")
+    deadline = time.monotonic()+args.wait
+    delay = 1
+    while True:
+        try:
+            plan = build_pool_plan(reg,accounts_raw=args.accounts,resume_query=resume_query,
+                bg=args.bg,attach=args.attach,safe_permissions=args.safe_permissions,
+                threshold=args.threshold,policy=args.policy,probe=args.probe,extra=args.extra,
+                home=home,reserve=not args.dry_run)
+            break
+        except Unavailable as exc:
+            args.probe = False
+            until = exc.result["ready_at"]
+            left = deadline-time.monotonic()
+            if args.dry_run or not until or left<=0 or until-time.time()>left:
+                if args.json:
+                    print(json.dumps(exc.result,indent=2))
+                    return 1
+                raise
+            print(f"{exc}. Waiting. Ctrl-C cancels.",file=sys.stderr,flush=True)
+            time.sleep(min(left,delay,max(0.05,until-time.time())))
+            delay = min(60,delay*2)
 
     if args.json:
         print(json.dumps(plan.to_dict(), indent=2))
@@ -1614,12 +1627,12 @@ def cmd_pool(args: argparse.Namespace) -> int:
         perms_str = (
             theme.yellow("safe prompts (--safe-permissions)")
             if plan.safe_permissions
-            else theme.green("--dangerously-skip-permissions (default)")
+            else theme.yellow("bypass requested in environment") if os.environ.get("CLAUDE_HUB_SKIP_PERMISSIONS")=="1" else "Claude defaults"
         )
         items = [
             ("Pool", pool_str),
             ("Starting", f"{theme.green_bold(plan.initial_account)}  {theme.dim(f'({plan.selection_reason})')}"),
-            ("Auto-rotate", f"at {theme.bold(f'{int(round(plan.switch_threshold))}%')}  {theme.dim(f'· policy: {plan.policy} · live switch, no restart')}"),
+            ("Admission", f"{plan.switch_threshold:g}% · {plan.policy} · native"),
             ("Permissions", perms_str),
             ("Workspace", short_path(plan.cwd, home)),
         ]
@@ -2706,8 +2719,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         description="Display every configured Claude Code account, auth source, live session count, local router status, and cached or live 5h/7d quotas.",
         epilog="Examples:\n  claude-accounts\n  claude-accounts --probe\n  claude-accounts --json",
     )
-    p_st.add_argument("--probe", action="store_true", help="Run concurrent live API & quota check")
-    p_st.add_argument("--cli-probe", action="store_true", help="Probe via Claude CLI subprocess instead of direct HTTP")
+    p_st.add_argument("--probe", action="store_true", help="Run native prompts (spends quota)")
+    p_st.add_argument("--cli-probe", action="store_true", help="Alias for --probe (spends quota)")
     p_st.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_st.set_defaults(func=cmd_status)
 
@@ -2823,7 +2836,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         metavar="ID",
         help="Resume an existing session ID inside the unified pool (no ID: Claude Code's session picker)",
     )
-    p_pl.add_argument("--threshold", type=float, default=None, help="Proactive switch threshold %% before 100%% cap (50-99, default: 96)")
+    p_pl.add_argument("--wait", type=int,default=0,metavar="SECONDS",help="Wait for known resets before launch (0..86400)")
+    p_pl.add_argument("--threshold", type=float, default=None, help="Admission ceiling in percent including reserve (50-99, default 96)")
     p_pl.add_argument(
         "--policy",
         choices=list(VALID_ROUTING_POLICIES),
@@ -2832,8 +2846,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     )
     p_pl.add_argument("--bg", action="store_true", help="Launch pooled session in background daemon")
     p_pl.add_argument("--attach", action="store_true", help="Attach terminal to background pooled session (implies --bg)")
-    p_pl.add_argument("--safe-permissions", action="store_true", help="Opt out of default --dangerously-skip-permissions")
-    p_pl.add_argument("--probe", action="store_true", help="Fetch live usage across pool accounts before picking starting account")
+    p_pl.add_argument("--safe-permissions", action="store_true", help="Disable any inherited permission bypass")
+    p_pl.add_argument("--probe", action="store_true", help="Run one native prompt per candidate (spends quota)")
     p_pl.add_argument("--dry-run", action="store_true", help="Preview pool plan without launching Claude Code")
     p_pl.add_argument("--json", action="store_true", help="Emit machine-readable JSON plan")
     p_pl.set_defaults(func=cmd_pool)
@@ -3004,7 +3018,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         src_mode.add_argument("--keep-source", action="store_true", help="Never stop source worker")
         sp.add_argument("--fork", action="store_true", help="Fork session ID while keeping shared task list & scratchpad")
         sp.add_argument("--restart", action="store_true", help="Force process relaunch even if the session is live-routed")
-        sp.add_argument("--safe-permissions", action="store_true", help="Opt out of default --dangerously-skip-permissions")
+        sp.add_argument("--safe-permissions", action="store_true", help="Disable any inherited permission bypass")
         sp.add_argument("--no-flags", action="store_true", help="Do not carry over model/effort/permission respawn flags")
         sp.add_argument("--probe-target", action="store_true", help="When --to auto, check candidate accounts live")
         sp.add_argument("--dry-run", action="store_true", help="Preview handoff plan without modifying state or launching")
