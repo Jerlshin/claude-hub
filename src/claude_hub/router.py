@@ -140,8 +140,6 @@ FLUSH_INTERVAL = 0.5
 LOGIN_TOKEN_TTL = 60.0
 # Bound on remembered session -> account pins (oldest pins are forgotten first).
 MAX_SESSION_ROUTES = 500
-# Non-quota 429s (no "rejected" unified status) are retried on at most this many other accounts.
-MAX_THROTTLE_HOPS = 1
 ROUTER_FEATURES = ("handover", "drain", "cas-switch", "keepalive")
 
 _STALE_CONN_ERRORS: tuple[type[BaseException], ...] = (
@@ -1564,16 +1562,26 @@ class AuthRouterServer(http.server.ThreadingHTTPServer):
         self.drain_timeout = DEFAULT_DRAIN_TIMEOUT
         if inherited_socket is None:
             super().__init__(server_address, AuthRouterHandler)
+            self.socket.setblocking(False)
             return
         # Serve on a listening socket handed over by the previous router process (zero-downtime
         # upgrade): it is already bound and listening, so skip bind/listen entirely.
         super().__init__(inherited_socket.getsockname()[:2], AuthRouterHandler, bind_and_activate=False)
         self.socket.close()
         self.socket = inherited_socket
+        self.socket.setblocking(False)
         host, port = inherited_socket.getsockname()[:2]
         self.server_address = (host, port)
         self.server_name = str(host)
         self.server_port = int(port)
+
+    def get_request(self):
+        # A shared listener can become readable in both selectors during handover.
+        # The losing accept must return to serve_forever so shutdown can drain it.
+        # TCPServer catches BlockingIOError. Only accepted streams should block.
+        client, address = self.socket.accept()
+        client.setblocking(True)
+        return client, address
 
     def server_bind(self) -> None:
         """Bind loopback socket directly without blocking on reverse DNS (socket.getfqdn)."""
