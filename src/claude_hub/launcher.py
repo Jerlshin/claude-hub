@@ -252,6 +252,7 @@ def build_launch(
                 raise LaunchError("Refusing to inject a setup token into an external gateway. Unset ANTHROPIC_BASE_URL.", 1)
             out_env["CLAUDE_CODE_OAUTH_TOKEN"] = token
 
+    out_env["CLAUDE_HUB_AUTH_SOURCE"] = "setup" if out_env.get("CLAUDE_CODE_OAUTH_TOKEN") else "login"
     is_mgmt = first in MGMT_COMMANDS
     skip_proxy = use_proxy.strip().lower() in FALSY or is_mgmt
     base_url = out_env.get("ANTHROPIC_BASE_URL", "")

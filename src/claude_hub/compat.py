@@ -776,3 +776,29 @@ def enable_windows_vt_mode() -> bool:
         return ok_any
     except (OSError, AttributeError):
         return False
+
+
+@contextlib.contextmanager
+def console_keys():
+    """Single-key input, restoring terminal settings even on interruption."""
+    if IS_WINDOWS:
+        import msvcrt
+
+        def read():
+            key = msvcrt.getwch()
+            if key in ("\x00", "\xe0"):
+                return {"H": "k", "P": "j", "M": "\t"}.get(msvcrt.getwch(), "")
+            return key
+
+        yield read
+    else:
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            yield lambda: sys.stdin.read(1)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)

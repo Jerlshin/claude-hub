@@ -455,9 +455,9 @@ def test_non_routed_fg_live_switch_and_handoff_protection(isolated_env, tmp_path
 
 
 def test_rich_help_overview_and_subcommand_help(isolated_env, capsys):
-    assert main([]) == 0
+    assert main(["help"]) == 0
     out = capsys.readouterr().out
-    assert "Pool accounts in one session" in out
+    assert "Pool accounts at launch" in out
     assert "claude-hub launch" in out and "--login" in out
     assert "claude-pool" in out
     assert "claude-switch" in out

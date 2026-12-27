@@ -318,11 +318,18 @@ def main(argv: list[str] | None = None) -> int:
                     payload = loaded
     except (OSError, ValueError):
         payload = {}
+    warning = ""
+    if os.environ.get("CLAUDE_ACCOUNT_PROFILE"):
+        try:
+            from claude_hub.capture import capture
+            capture(payload, status=True)
+        except Exception:
+            warning = " | observation not saved"
     color = not os.environ.get("NO_COLOR")
     try:
         line = render_statusline(payload, color=color)
     except Exception as exc:  # a status line must never crash or print a traceback
         line = f"claude-hub: {type(exc).__name__}"
-    sys.stdout.write(line + "\n")
+    sys.stdout.write(line + warning + "\n")
     sys.stdout.flush()
     return 0

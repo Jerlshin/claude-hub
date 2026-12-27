@@ -197,9 +197,11 @@ elif [ "${1:-}" = "auth" ] && { [ "${2:-}" = "login" ] || [ "${2:-}" = "logout" 
   SKIP_TOKEN=1
 fi
 
+export CLAUDE_HUB_AUTH_SOURCE=login
 if [ "$SKIP_TOKEN" -eq 0 ] && [ -s "$TOKEN_FILE" ]; then
   CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
   export CLAUDE_CODE_OAUTH_TOKEN
+  export CLAUDE_HUB_AUTH_SOURCE=setup
 fi
 
 # Detect non-session management subcommands (never inject router or --dangerously-skip-permissions)

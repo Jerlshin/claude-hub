@@ -191,7 +191,7 @@ def render_help_overview(theme: Theme) -> str:
 
     lines = [
         f"{theme.bold('claude-hub')}  {theme.dim(f'v{__version__}')}  "
-        f"{theme.dim('— one pool, every account, zero restarts · macOS · Linux · Windows')}",
+        f"{theme.dim('— native Claude Code profiles and session recovery · macOS · Linux · Windows')}",
         rule,
         "",
         section("USAGE"),
@@ -199,15 +199,21 @@ def render_help_overview(theme: Theme) -> str:
         f"  {theme.cyan('claude-hub launch')} {theme.bold('<account>')} {theme.dim('[claude args…]')}"
         f"     {theme.dim(f'(same as {wrapper})')}",
         "",
+        section("DAILY"),
+        row("overview [--model NAME]", "", "Running sessions, outcomes and capacity"),
+        row("tui", "", "Interactive session and quota monitor"),
+        row("history [--period daily]", "", "Observed tokens and API estimates"),
+        row("observe --install", "", "Record native turn outcomes and usage"),
+        "",
         section("SET UP"),
         row("init [--install-shell]", "", "Discover profiles, build shared state & wrappers"),
         row("add <name> [email]", "", "Create an account profile and its wrapper"),
         row("token <account>", "", "Mint or store the account's 1-year setup-token (0600)"),
         row("launch <acct> [args]", wrapper, "Run Claude Code as an account; args pass through"),
         "",
-        section("POOL, SWITCH & QUOTAS", "(sessions keep running: shells, monitors & context stay alive)"),
-        row("pool [-a a,b]", "claude-pool", "One session backed by all (or selected) accounts"),
-        row("switch [ID] --to <X>", "claude-switch", "Move a running session to another account in place"),
+        section("POOL, SWITCH & QUOTAS", "(native admission at launch)"),
+        row("pool [-a a,b]", "claude-pool", "Choose an eligible starting profile"),
+        row("switch [ID] --to <X>", "claude-switch", "Local test router only"),
         row("usage [--watch]", "claude-usage", "Fleet capacity, 5h/7d quota graph & recommendation"),
         row("status [--probe]", "claude-accounts", "Accounts, auth source, live sessions & quota status"),
         row("sessions [--all]", "claude-sessions", "Sessions, routing (⚡), running shells & monitors"),
@@ -234,27 +240,15 @@ def render_help_overview(theme: Theme) -> str:
         ex("claude-hub add work you@company.com", "add another account"),
         ex("claude-hub token work", "1-year token (or: claude-work auth login)"),
         "",
-        heading("2. Pool accounts in one session"),
-        f"     {theme.dim('Rotates to the next account before a cap is hit (default 96% of the 5h or 7d window),')}",
-        f"     {theme.dim('spends the quota that resets soonest first (smart policy) and retries 429/401s:')}",
-        ex("claude-pool", "every healthy account"),
-        ex("claude-pool -a work,backup --threshold 95", "only these accounts, rotate at 95%"),
-        ex("claude-pool --resume 3e9e32c0", "continue an existing session in the pool"),
-        "",
-        heading("3. Watch quotas and switch a running session"),
-        ex("claude-usage --watch", "live 5h/7d dashboard"),
-        ex("claude-sessions", "⚡ marks live-switchable sessions"),
-        ex("claude-switch 3e9e32c0 --to backup", "next request bills to backup"),
-        ex("claude-switch --to auto", "best account for the latest session"),
-        ex("claude-switch 3e9e32c0 --pool work,backup", "limit its rotation pool"),
-        "",
-        heading("4. Tune the router"),
-        ex("claude-router status", "port, threshold, policy & live slots"),
-        ex("claude-router threshold 96", "pre-switch threshold (50-99)"),
+        heading("2. Pool accounts at launch"),
+        ex("claude-pool -a work,backup --threshold 95", "admit below 95% including reserve"),
+        ex("claude-pool --resume 3e9e32c0", "resume or fork on an eligible profile"),
+        heading("3. Check progress"),
+        ex("claude-hub overview --model fable", "see profile and remaining options"),
+        ex("claude-hub history --period weekly", "retained observations"),
+        heading("4. Review admission settings"),
+        ex("claude-router threshold 96", "admission ceiling (50-99)"),
         ex("claude-router policy smart", "smart | headroom | priority"),
-        ex("claude-router failover on", "proactive + 429/401 failover (or off)"),
-        ex("claude-router notify important", "desktop alerts (off | important | all)"),
-        ex("claude-router restart", "load new code without dropping live streams"),
         "",
         heading("5. Sessions started with --direct, or already stopped"),
         ex("claude-handoff 3e9e32c0 --to backup --fork", "keep the old window, continue on backup"),
@@ -262,7 +256,7 @@ def render_help_overview(theme: Theme) -> str:
         ex("claude-adopt 3e9e32c0 --to backup", "resume in backup's background daemon"),
         "",
         heading("6. Launch flags (any claude-<acct> wrapper or claude-hub launch)"),
-        f"     {theme.dim('Sessions start with --dangerously-skip-permissions unless you opt out:')}",
+        f"     {theme.dim('Permission bypass requires explicit --dangerously-skip-permissions or opt-in.')}",
         ex("claude-work --safe-permissions", "keep permission prompts (also: claude-pool)"),
         ex("claude-work --login", "interactive login instead of the 1-year token"),
         ex("claude-work --direct", "bypass the router for this run"),
@@ -2204,7 +2198,7 @@ def cmd_router(args: argparse.Namespace) -> int:
     return 0
 
 
-_NO_ASSET_REFRESH_CMDS = frozenset({"init", "sync", "statusline", "doctor", "uninstall"})
+_NO_ASSET_REFRESH_CMDS = frozenset({"init", "sync", "statusline", "observe", "doctor", "uninstall"})
 _AUTO_ASSET_REFRESH = True
 
 
@@ -2672,6 +2666,36 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             sp_map[al] = sp
         return sp
 
+    def monitor(args):
+        from claude_hub.monitor import command
+        return command(args)
+
+    for name in ("overview","tui","history"):
+        view = _add_sub(name,help="Local session, capacity and activity observations")
+        view.add_argument("--json",action="store_true")
+        if name != "history":
+            view.add_argument("--model",default="",help="Check admission for this model")
+        else:
+            view.add_argument("--group",choices=["account","session","project","model"],default="account")
+        if name != "overview":
+            view.add_argument("--period",choices=["daily","weekly","monthly","yearly"],default="daily")
+        view.set_defaults(func=monitor)
+
+    def observe(args):
+        from claude_hub.capture import capture, install
+        home = resolve_home()
+        if args.install or args.uninstall:
+            install(load_registry(home),home,args.uninstall)
+        else:
+            capture(json.load(sys.stdin))
+        return 0
+
+    obs = _add_sub("observe",help="Capture Claude Code turn outcomes from native hooks")
+    actions = obs.add_mutually_exclusive_group()
+    actions.add_argument("--install",action="store_true")
+    actions.add_argument("--uninstall",action="store_true")
+    obs.set_defaults(func=observe)
+
     # help
     p_hl = _add_sub(
         "help",
@@ -2797,29 +2821,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_pl = _add_sub(
         "pool",
         aliases=("station",),
-        help="Launch one Claude Code session backed by all (or selected) accounts, with automatic rotation",
-        description=(
-            "Start a unified Claude Code session backed by your entire multi-account quota pool\n"
-            "(or a specific subset of 2-3 accounts via `-a/--accounts`).\n\n"
-            "How it works:\n"
-            "  • Launches with `--dangerously-skip-permissions` by default (pass `--safe-permissions` to opt out)\n"
-            "  • Picks the optimal starting account using expiry-first (`smart`) scheduling\n"
-            "  • Rotates to the next account in the pool before a cap is hit\n"
-            "    (default threshold: 96% of either the 5h or 7d window), without restarting Claude Code\n"
-            "  • Retries unexpected HTTP 429/401 responses on the next eligible account transparently\n"
-            "  • Running monitors, background shells, subagents & scratchpad are unaffected"
-        ),
-        epilog=(
-            "Examples:\n"
-            "  claude-pool                                   # Pool ALL configured accounts automatically\n"
-            "  claude-pool -a work,backup                    # Interchangeably pool work + backup\n"
-            "  claude-pool -a work,backup,team --threshold 95\n"
-            "                                                # Pool 3 accounts, pre-switch at 95%\n"
-            "  claude-pool --resume 3e9e32c0                 # Resume an existing session inside the pool\n"
-            "  claude-pool --safe-permissions                # Use standard permission prompts instead\n"
-            "  claude-pool --dry-run                         # Preview chosen account & pool config\n"
-            "  claude-pool -- --model opus --effort high     # Pass any Claude Code flags through"
-        ),
+        help="Choose a native profile before launching Claude Code",
+        description="Choose a profile once. Default admission ceiling is 96 percent including reserve. "
+                    "Use --threshold 99 to accept less runway. No subscription proxy or replay.",
+        epilog="Example: claude-hub pool -a work,backup --wait 7200 -- --model opus",
     )
     p_pl.add_argument(
         "-a",
@@ -3357,6 +3362,8 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
     # Rich grouped help on no-args, or the `help` subcommand
+    if args.cmd is None and registry_path(resolve_home()).is_file():
+        return _dispatch(subparsers["overview"].get_default("func"), parser.parse_args(["overview"]))
     if args.cmd is None:
         return _dispatch(_show_help, argparse.Namespace(color=getattr(args, "color", "auto"), topic=None))
     if args.cmd == "help":
