@@ -2363,7 +2363,7 @@ def _start_router_locked(
     deadline = time.monotonic() + wait_timeout
     while time.monotonic() < deadline:
         st = get_router_status(h)
-        if st.get("running") and st.get("pid") == proc.pid:
+        if st.get("running") and (IS_WINDOWS or st.get("pid") == proc.pid):
             # Embedded callers can outlive a detached router. Reap the child
             # explicitly rather than relying on the next unrelated Popen.
             threading.Thread(target=proc.wait, name="router-reaper", daemon=True).start()
