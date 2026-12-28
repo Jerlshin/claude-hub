@@ -379,6 +379,8 @@ def detect_session_children(
         if not cleaned:
             continue
         kind = _classify_child_kind(cleaned)
+        if re.search(r"(?i)sk-ant-|bearer |password|api[_-]?key|token[ =]|authorization:|/r/[0-9a-f]{16}", cleaned):
+            cleaned = "[sensitive command hidden]"
         result.setdefault(ppid, []).append(
             {
                 "pid": pid,
@@ -659,10 +661,6 @@ def collect_sessions(
         if aname not in rec["accounts_seen"]:
             rec["accounts_seen"].append(aname)
 
-    # One process-table snapshot per call (Windows' table is slow; its per-PID check is cheap)
-    procs: list[ProcInfo] = [] if IS_WINDOWS else process_table()
-    alive = _liveness_probe(procs)
-
     roster_rows: list[tuple[str, str, dict[str, Any]]] = []
     sess_rows: list[tuple[str, dict[str, Any]]] = []
     job_rows: list[tuple[str, pathlib.Path, dict[str, Any], float]] = []
@@ -714,6 +712,10 @@ def collect_sessions(
                 continue
             if isinstance(st, dict):
                 job_rows.append((aname, sub, st, mtime))
+
+    # Avoid a process table scan on idle machines.
+    procs = process_table() if not IS_WINDOWS and (sess_rows or roster_rows) else []
+    alive = _liveness_probe(procs)
 
     # Batched start-time lookup: a recorded procStart that no longer matches means the PID was recycled
     want = [w.get("pid") for _, _, w in roster_rows if w.get("procStart") and alive(w.get("pid"))]

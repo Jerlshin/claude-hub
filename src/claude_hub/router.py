@@ -1,31 +1,7 @@
-"""Local loopback auth-routing daemon for zero-restart Claude Code account switching & pooling.
+"""Loopback fixture transport and legacy daemon lifecycle.
 
-How it works:
-  1. ``claude-profile`` sets ``ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/r/<secret>/<acct>/<slot>``.
-  2. When a session has NOT been switched, the router passes its ``Authorization`` header
-     straight through to ``https://api.anthropic.com`` (100% compatible with both 1-year
-     setup-tokens and interactive macOS Keychain OAuth).
-  3. On every request, the router observes ``X-Claude-Code-Session-Id`` (automatically
-     binding the session UUID to its live slot) and Anthropic's ``anthropic-ratelimit-unified-*``
-     response headers (keeping the local usage cache & history fresh with zero extra API calls).
-  4. **Proactive pre-limit switching (default 96%)**: Before sending an inference request — and
-     immediately after a 200 response whose 5h or 7d utilization reaches ``switch_threshold`` —
-     the router pre-switches the session to the best eligible account in its pool using the
-     expiry-aware scheduler (``smart`` policy: spend expiring weekly/5h tokens first while
-     respecting weekly caps).
-  5. **Reactive HTTP 429 / 401 failover**: If a burst still hits HTTP 429 (or 401 revoked),
-     the router retries transparently on the next eligible account in the pool before headers
-     are sent to Claude Code — keeping monitors, background shells, thinking & context untouched.
-
-Security & performance guarantees:
-  - Binds strictly to ``127.0.0.1`` with a ``0600`` random hex secret (``hmac.compare_digest``).
-  - Never logs tokens, secrets, or prompt/response bodies; rotates ``router.log`` at 1 MB.
-  - Keeps a small pool of keep-alive upstream TLS connections (no handshake per request),
-    mtime-caches registry/tokens, and persists usage/routes from a background thread so the
-    request path never waits on disk.
-  - Restarts are graceful: a stopping router closes its listener first and lets in-flight
-    streams finish; on POSIX ``handover`` passes the listening socket to a new router process
-    so upgrades never refuse a connection.
+The native launcher does not use a subscription proxy. Only a local mock can
+exercise routing, rejection handling, timing, and POSIX listener handover.
 """
 
 from __future__ import annotations
@@ -140,8 +116,6 @@ FLUSH_INTERVAL = 0.5
 LOGIN_TOKEN_TTL = 60.0
 # Bound on remembered session -> account pins (oldest pins are forgotten first).
 MAX_SESSION_ROUTES = 500
-# Non-quota 429s (no "rejected" unified status) are retried on at most this many other accounts.
-MAX_THROTTLE_HOPS = 1
 ROUTER_FEATURES = ("handover", "drain", "cas-switch", "keepalive")
 
 _STALE_CONN_ERRORS: tuple[type[BaseException], ...] = (
@@ -653,6 +627,7 @@ class RouterState:
         self.lock = threading.RLock()
         self.usage_lock = threading.Lock()
         self._log_lock = threading.Lock()
+        self.manual: set[str] = set()
         self.session_routes: dict[str, str] = {}
         self.slots: dict[str, dict[str, Any]] = {}
         self.ssl_context = create_ssl_context()
@@ -896,6 +871,7 @@ class RouterState:
         try:
             data = json.loads(rp.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                self.manual = set(data.get("manual") or [])
                 sr = data.get("session_routes")
                 sl = data.get("slots")
                 if isinstance(sr, dict):
@@ -926,6 +902,7 @@ class RouterState:
                     break
                 if old_sid not in live:
                     del self.session_routes[old_sid]
+                    self.manual.discard(old_sid)
                     overflow -= 1
 
     def _persist_routes_now(self) -> None:
@@ -935,6 +912,7 @@ class RouterState:
             payload = json.dumps(
                 {
                     "updated_at": time.time(),
+                    "manual": sorted(self.manual),
                     "session_routes": self.session_routes,
                     "slots": self.slots,
                 },
@@ -1156,9 +1134,6 @@ class RouterState:
 
         with self.lock:
             if switch_all:
-                if to_account:
-                    for sid_k in list(self.session_routes):
-                        self.session_routes[sid_k] = to_account
                 for sl_id, entry in list(self.slots.items()):
                     pid = entry.get("pid")
                     if pid and not self.pid_alive_cached(pid):
@@ -1173,7 +1148,9 @@ class RouterState:
                         entry["policy"] = norm_pol
                     target_final = to_account or prev
                     if to_account:
+                        entry["manual"] = True
                         entry["active_account"] = to_account
+                        self.manual.update(entry.get("session_ids") or [])
                         for esid in entry.get("session_ids") or []:
                             self.session_routes[esid] = to_account
                         if entry.get("session_id"):
@@ -1220,6 +1197,16 @@ class RouterState:
                     if session_id in sids and sl_id not in matched_slots:
                         matched_slots.append(sl_id)
 
+            if session_id and slot_id and slot_id in self.slots:
+                slot = self.slots[slot_id]
+                if session_id not in (slot.get("session_ids") or []) and session_id != slot.get("session_id"):
+                    return []
+            if reason == "manual" and not matched_slots:
+                return []
+            if to_account and reason != "manual" and (session_id in self.manual or any(self.slots[k].get("manual") for k in matched_slots)):
+                return []
+            if to_account and reason == "manual" and session_id:
+                self.manual.add(session_id)
             if expected_from is not None:
                 current = self.session_routes.get(session_id, "") if session_id else ""
                 if not current and matched_slots:
@@ -1270,6 +1257,10 @@ class RouterState:
                     entry["policy"] = norm_pol
                 target_final = to_account or prev
                 if to_account:
+                    if not session_id:
+                        entry["manual"] = reason=="manual"
+                        for esid in entry.get("session_ids") or []:
+                            self._pin_session(esid,to_account)
                     other_sids = [s for s in (entry.get("session_ids") or []) if s != session_id]
                     if not session_id or not other_sids:
                         entry["active_account"] = to_account
@@ -1377,7 +1368,7 @@ class RouterState:
             # A 429 that is not a quota rejection (burst/concurrency limit, long-context without
             # extra usage, ...): the parser records it as OK with a short retry cooldown, never
             # LIMITED. Without any unified headers there is nothing worth recording.
-            if not has_rl:
+            if not has_rl and not any(k.lower()=="retry-after" for k in headers):
                 return None
         elif status_code not in (401, 429) and not 200 <= status_code < 300:
             # 400/413/5xx/529 describe the request or the API, not this account's quota: keep any
@@ -1547,16 +1538,26 @@ class AuthRouterServer(http.server.ThreadingHTTPServer):
         self.drain_timeout = DEFAULT_DRAIN_TIMEOUT
         if inherited_socket is None:
             super().__init__(server_address, AuthRouterHandler)
+            self.socket.setblocking(False)
             return
         # Serve on a listening socket handed over by the previous router process (zero-downtime
         # upgrade): it is already bound and listening, so skip bind/listen entirely.
         super().__init__(inherited_socket.getsockname()[:2], AuthRouterHandler, bind_and_activate=False)
         self.socket.close()
         self.socket = inherited_socket
+        self.socket.setblocking(False)
         host, port = inherited_socket.getsockname()[:2]
         self.server_address = (host, port)
         self.server_name = str(host)
         self.server_port = int(port)
+
+    def get_request(self):
+        # A shared listener can become readable in both selectors during handover.
+        # The losing accept must return to serve_forever so shutdown can drain it.
+        # TCPServer catches BlockingIOError. Only accepted streams should block.
+        client, address = self.socket.accept()
+        client.setblocking(True)
+        return client, address
 
     def server_bind(self) -> None:
         """Bind loopback socket directly without blocking on reverse DNS (socket.getfqdn)."""
@@ -1666,8 +1667,14 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 return
             amap = account_map(reg)
             if to_acct:
+                if urllib.parse.urlparse(st.upstream).hostname != "127.0.0.1":
+                    self._send_json(409, {"error": "Use native profile handoff"})
+                    return
                 if to_acct not in amap:
                     self._send_json(400, {"error": f"Unknown account '{to_acct}'"})
+                    return
+                if pool_raw and to_acct not in pool_raw:
+                    self._send_json(400, {"error":"Target excluded by pool"})
                     return
                 if not st.get_account_token_cached(to_acct):
                     self._send_json(
@@ -1693,7 +1700,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 policy=sw_policy,
                 reason=str(body.get("reason") or "manual")[:80],
             )
-            self._send_json(200, {"ok": True, "to_account": to_acct, "switched": switched})
+            self._send_json(200, {"ok": bool(switched), "to_account": to_acct, "switched": switched, "confirmed_serving": False})
             return
 
         if self.command == "POST" and path == "/_hub/config":
@@ -1757,10 +1764,18 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
 
         if self.command == "POST" and path == "/_hub/handover":
             ok, result = _perform_handover(self.server, body)
-            self._send_json(200 if ok else 409, result)
-            if ok:
+            if not ok:
+                self._send_json(409, result)
+                return
+            # This is a handler thread. Keep the process alive through the reply
+            # but stop the old accept loop before acknowledging the successor.
+            st.begin_request()
+            try:
                 self.server.drain_timeout = HANDOVER_DRAIN_TIMEOUT
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                self.server.shutdown()
+                self._send_json(200, result)
+            finally:
+                st.end_request()
             return
 
         self._send_json(404, {"error": "not found"})
@@ -1768,9 +1783,20 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
     def _handle_proxy(self) -> None:
         st = self.server.state
         st.begin_request()
+        self._start = time.monotonic()
+        self._first = None
+        self._delivered = 0
+        self._writing = False
+        self._trace = {}
         try:
             self._proxy()
         finally:
+            if self._trace:
+                with contextlib.suppress(Exception):
+                    from claude_hub.ledger import database, event
+                    elapsed = (time.monotonic() - self._start)*1000
+                    with database(st.home,write=True) as db:
+                        event(db, **self._trace, total_ms=elapsed, first_ms=self._first, delivered=self._delivered)
             st.end_request()
 
     def _forward_headers(self, upstream_parsed: urllib.parse.ParseResult, body: bytes) -> dict[str, str]:
@@ -1801,11 +1827,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         body: bytes,
         headers: dict[str, str],
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-        """Send one request upstream on a pooled connection, transparently replacing a stale one.
-
-        Only a connection that was idle in the pool is retried, and only when it failed before
-        any response byte arrived: the server closed it while idle, so it never saw the request.
-        """
+        """An upstream can accept a POST and close without returning a single byte."""
         pool = self.server.state.pool
         conn, reused = pool.acquire(key)
         try:
@@ -1813,7 +1835,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             return conn, conn.getresponse()
         except _STALE_CONN_ERRORS:
             _close_quietly(conn)
-            if not reused:
+            if not reused or self.command not in ("GET", "HEAD"):
                 raise
         conn = pool.new_connection(key)
         try:
@@ -1855,22 +1877,22 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        read_fn = getattr(resp, "read1", resp.read)
+        # The downstream must see an abrupt close if upstream framing is incomplete.
+        while True:
+            chunk = resp.read1(65536)
+            if not chunk:
+                if resp.length and self.command != "HEAD":
+                    raise http.client.IncompleteRead(b"", resp.length)
+                break
+            self._writing = True
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk),chunk) if is_chunked else chunk)
+            self.wfile.flush()
+            self._delivered += len(chunk)
+            if self._first is None:
+                self._first = (time.monotonic()-self._start)*1000
+            self._writing = False
         if is_chunked:
-            while True:
-                chunk = read_fn(65536)
-                if not chunk:
-                    break
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
-        else:
-            while True:
-                chunk = read_fn(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
         self.wfile.flush()
 
     def _proxy(self) -> None:
@@ -1889,6 +1911,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         slot_id = parts[3]
         rest = parts[4] if len(parts) == 5 else ""
         upstream_parsed = urllib.parse.urlparse(st.upstream)
+        if upstream_parsed.hostname != "127.0.0.1":
+            self._send_json(403, {"error": "Subscription proxy disabled. Resume with a native profile."})
+            return
         base_prefix = upstream_parsed.path.rstrip("/")
         upstream_path = f"{base_prefix}/{rest}" if rest else (base_prefix or "/")
         if sep:
@@ -1907,7 +1932,17 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         in_auth = self.headers.get("Authorization") or ""
         in_auth_is_bearer = in_auth.lower().startswith("bearer ")
         spends_quota = self.command == "POST" and _is_quota_path(upstream_path, base_prefix)
-        failover_ok = st.auto_failover and spends_quota and in_auth_is_bearer
+        with st.lock:
+            slot = st.slots.get(slot_id,{})
+            manual = session_id in st.manual or slot.get("manual")
+        failover_ok = st.auto_failover and spends_quota and in_auth_is_bearer and not manual
+        if spends_quota:
+            model = None
+            with contextlib.suppress(ValueError, AttributeError, RecursionError):
+                from claude_hub.capture import model_id
+                model = model_id(json.loads(body).get("model"))
+            self._trace = dict(outcome="network", account=None, model=model, session=session_id or None,
+                               project=slot.get("cwd") or None, acceptance="not sent", attempts=0)
         base_headers = self._forward_headers(upstream_parsed, body)
         key = st.pool.key_for(upstream_parsed)
 
@@ -1954,7 +1989,6 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 st._log("PREFLIGHT_ERROR", slot=slot_id, err=type(exc).__name__)
 
         tried: set[str] = set()
-        throttle_hops = 0
         headers_sent = False
         while True:
             tried.add(current_account)
@@ -1962,49 +1996,49 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             if in_auth_is_bearer and current_account != initial_account:
                 tok = st.get_account_token_cached(current_account)
                 if tok:
+                    fwd_headers = {k:v for k,v in fwd_headers.items() if k.lower() not in ("authorization","x-api-key")}
                     fwd_headers["Authorization"] = f"Bearer {tok}"
                 else:
-                    # Target account has no usable credentials: serve with the session's own
-                    # login rather than mislabel its usage as another account's.
-                    st._log("NO_TOKEN", slot=slot_id, acct=current_account, fallback=initial_account)
-                    current_account = initial_account
-                    tried.add(current_account)
+                    self._send_json(409, {"error": "Target credential unavailable. Check profile and resume."})
+                    return
+            elif current_account != initial_account:
+                self._send_json(409, {"error": "Cannot verify the switched credential."})
+                return
 
             conn: http.client.HTTPConnection | None = None
             reusable = False
             try:
+                if spends_quota:
+                    self._trace.update(account=current_account, attempts=len(tried), acceptance="unknown")
                 conn, resp = self._send_upstream(key, upstream_path, body, fwd_headers)
+                if spends_quota:
+                    accepted = "accepted" if 200<=resp.status<300 else "rejected" if resp.status in (401,429) else "unknown"
+                    outcome = {529:"overload",503:"overload",401:"auth",429:"throttled"}.get(resp.status,"response" if accepted=="accepted" else "http error")
+                    self._trace.update(acceptance=accepted, outcome=outcome, reason=f"HTTP {resp.status}")
                 resp_hdrs = resp.getheaders()
                 hdr_dict = dict(resp_hdrs)
 
-                if failover_ok and resp.status in (429, 401):
+                if spends_quota and resp.status in (429, 401):
                     err_body = resp.read()
                     reusable = not resp.will_close
                     err_text = _decode_for_inspection(err_body, hdr_dict)
                     verdict = classify_upstream_failure(resp.status, hdr_dict, err_text)
                     st.update_usage_from_response(current_account, resp.status, hdr_dict, err_text)
                     swapped_token = current_account != initial_account
-                    wants_failover = (
+                    self._trace["outcome"] = "expired" if verdict=="auth" and "expired" in err_text.lower() else verdict
+                    wants_failover = failover_ok and not resp.getheader("Retry-After") and (
                         verdict in ("quota", "revoked")
                         or (verdict == "auth" and swapped_token)
-                        or (verdict == "throttled" and throttle_hops < MAX_THROTTLE_HOPS)
                     )
                     cand = None
                     if wants_failover:
                         cand = st.pick_best_account(
                             exclude=tried, pool=slot_pool, policy=slot_policy, threshold=slot_threshold
                         )
-                    if verdict == "auth" and swapped_token:
+                    if wants_failover and verdict == "auth" and swapped_token:
                         st.forget_login_token(current_account)
-                        if cand is None and initial_account not in tried:
-                            # The swapped-in credentials are stale: fall back to the session's own
-                            # login instead of handing Claude Code a 401 it would try to "fix"
-                            # by refreshing a token that is actually fine.
-                            cand = (initial_account, "", "swapped token rejected; using session's own login")
                     if cand is not None:
                         next_acct, _tok, why_picked = cand
-                        if verdict == "throttled":
-                            throttle_hops += 1
                         st._log(
                             "FAILOVER",
                             slot=slot_id,
@@ -2026,12 +2060,13 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 # A failover retry succeeded: pin the session/slot to the healthy account.
-                if current_account != target_account and 200 <= resp.status < 300:
+                if current_account != target_account and 200 <= resp.status < 300 and len(tried)>1:
                     st.record_switch(
                         to_account=current_account,
                         session_id=session_id or None,
                         slot_id=slot_id,
                         reason="auto-failover",
+                        expected_from=target_account,
                     )
 
                 parsed_usage = st.update_usage_from_response(current_account, resp.status, hdr_dict)
@@ -2074,6 +2109,12 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                                 st.notify_switch(current_account, next_acct, sw_why)
                 return
             except Exception as exc:
+                if spends_quota:
+                    if isinstance(exc,ConnectionRefusedError) and not headers_sent:
+                        self._trace["acceptance"]="not sent"
+                    if headers_sent:
+                        self._trace["outcome"]="client disconnected" if self._writing else "partial stream"
+                    self._trace["reason"]=type(exc).__name__ + ". Inspect before resuming"
                 if headers_sent and isinstance(exc, _CLIENT_GONE_ERRORS):
                     # Claude Code went away (Esc/cancel) or the upstream stream was cut mid-body.
                     self.close_connection = True
@@ -2089,7 +2130,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                         502,
                         {
                             "type": "error",
-                            "error": {"type": "api_error", "message": f"claude-hub router: upstream {type(exc).__name__}: {exc}"},
+                            "error": {"type": "api_error", "message": f"claude-hub router: upstream {type(exc).__name__}. Acceptance unknown. Inspect session before resuming."},
                         },
                     )
                 return
@@ -2142,6 +2183,10 @@ def router_request(
     *,
     timeout: float = 2.0,
 ) -> dict[str, Any]:
+    if path == "/_hub/switch":
+        health = router_request(home, "GET", "/_hub/health", timeout=timeout)
+        if health.get("version")!=__version__ or urllib.parse.urlparse(health.get("upstream","")).hostname!="127.0.0.1":
+            raise RuntimeError("Only the current loopback test router supports switching. Use native handoff.")
     ep = _read_endpoint(home)
     if not ep:
         raise RuntimeError("claude-hub router is not running. Start it with `claude-hub router start`.")
@@ -2318,7 +2363,10 @@ def _start_router_locked(
     deadline = time.monotonic() + wait_timeout
     while time.monotonic() < deadline:
         st = get_router_status(h)
-        if st.get("running"):
+        if st.get("running") and (IS_WINDOWS or st.get("pid") == proc.pid):
+            # Embedded callers can outlive a detached router. Reap the child
+            # explicitly rather than relying on the next unrelated Popen.
+            threading.Thread(target=proc.wait, name="router-reaper", daemon=True).start()
             return st
         if proc.poll() is not None:
             raise RuntimeError(f"claude-hub router exited during startup (code {proc.returncode}). Check {lp}")

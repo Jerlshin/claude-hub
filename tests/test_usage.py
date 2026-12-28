@@ -179,7 +179,7 @@ def test_cli_usage_pretty_json_local_and_help(isolated_env, mock_anthropic_serve
     assert "1/3 completed" in loc_out
 
     # Rich grouped help on no-args, -h, `help`, and `help usage`
-    assert main([]) == 0
+    assert main(["help"]) == 0
     h1 = capsys.readouterr().out
     assert "POOL, SWITCH & QUOTAS" in h1 and "claude-usage" in h1 and "EXAMPLES" in h1
     for stale in ("0ms", "Keychain login", "ZERO"):

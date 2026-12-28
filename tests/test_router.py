@@ -360,16 +360,16 @@ def test_launcher_auto_routes_respects_direct_and_external_base_url(isolated_env
         assert "/work/" in out1["ANTHROPIC_BASE_URL"]
         assert out1["CLAUDE_HUB_SLOT"].startswith("p")
 
-        # 2. --direct skips router even while router is running (and still injects skip-permissions)
+        # 2. --direct skips router even while router is running
         proc2 = subprocess.run([str(wrapper(bdir, "claude-work")), "--direct", "--hello"], env=env_on, capture_output=True, text=True, check=True)
         out2 = json.loads(proc2.stdout)
         assert out2["ANTHROPIC_BASE_URL"] is None
-        assert out2["args"] == ["--dangerously-skip-permissions", "--hello"]
+        assert out2["args"] == ["--hello"]
 
         # 3. External custom ANTHROPIC_BASE_URL is preserved untouched
         env_ext = dict(env_on)
         env_ext["ANTHROPIC_BASE_URL"] = "https://gateway.internal.example/anthropic"
-        proc3 = subprocess.run([str(wrapper(bdir, "claude-work")), "--hello"], env=env_ext, capture_output=True, text=True, check=True)
+        proc3 = subprocess.run([str(wrapper(bdir, "claude-work")), "--login", "--hello"], env=env_ext, capture_output=True, text=True, check=True)
         out3 = json.loads(proc3.stdout)
         assert out3["ANTHROPIC_BASE_URL"] == "https://gateway.internal.example/anthropic"
 
@@ -455,9 +455,9 @@ def test_non_routed_fg_live_switch_and_handoff_protection(isolated_env, tmp_path
 
 
 def test_rich_help_overview_and_subcommand_help(isolated_env, capsys):
-    assert main([]) == 0
+    assert main(["help"]) == 0
     out = capsys.readouterr().out
-    assert "Pool accounts in one session" in out
+    assert "Pool accounts at launch" in out
     assert "claude-hub launch" in out and "--login" in out
     assert "claude-pool" in out
     assert "claude-switch" in out
@@ -684,7 +684,7 @@ def test_proactive_96_switch_restricted_pool_and_claude_pool_cli(isolated_env, c
         jproc = json.loads(proc.stdout)
         assert jproc["CLAUDE_HUB_SLOT"] == "p99999-pool-one"
         assert "/p99999-pool-one" in jproc["ANTHROPIC_BASE_URL"]
-        assert "--dangerously-skip-permissions" in jproc["args"]
+        assert "--dangerously-skip-permissions" not in jproc["args"]
     finally:
         stop_router_daemon(home)
         srv.shutdown()

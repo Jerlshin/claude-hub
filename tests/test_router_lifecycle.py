@@ -269,7 +269,10 @@ def test_restart_hands_over_without_dropping_streams_or_routes(isolated_env, cap
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and _pid_alive(old_pid):
             time.sleep(0.05)
-        assert not _pid_alive(old_pid), "old router should exit once drained"
+        if _pid_alive(old_pid):
+            log = (home/".claude-shared/router/router.log").read_text(encoding="utf-8")
+            phases = [line.split("[")[1].split("]")[0] for line in log.splitlines() if "[" in line]
+            pytest.fail(f"old router should exit once drained, phases {phases[-10:]}")
         assert get_router_status(home)["pid"] == new["pid"]
     finally:
         stop_router_daemon(home, drain_timeout=0)
@@ -412,4 +415,32 @@ def test_statusline_cli_install_and_run(isolated_env, capsys, monkeypatch):
 
     assert main(["statusline", "--uninstall"]) == 0
     capsys.readouterr()
-    assert "statusLine" not in json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert "statusLine" not in json.loads(
+        (home / ".claude/settings.json").read_text(encoding="utf-8")
+    )
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX listener inheritance")
+def test_handover_second_accept_does_not_block(isolated_env):
+    import socket
+
+    from claude_hub.router import AuthRouterServer, RouterState
+
+    state = RouterState(
+        isolated_env["home"],
+        port=0,
+        secret="fixture",
+        upstream="http://127.0.0.1:1",
+        auto_failover=False,
+    )
+    with (
+        AuthRouterServer(("127.0.0.1", 0), state) as old,
+        AuthRouterServer(old.server_address, state, inherited_socket=old.socket.dup()) as successor,
+        socket.create_connection(old.server_address, timeout=3),
+    ):
+        assert not old.socket.getblocking() and not successor.socket.getblocking()
+        accepted, _ = successor.get_request()
+        with accepted:
+            assert accepted.getblocking()
+            with pytest.raises(BlockingIOError):
+                old.get_request()

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "claude-hub"
 dynamic = ["version"]
-description = "Cross-platform multi-account pool, zero-restart live auth router, unified quota dashboard & session handoff for Claude Code."
+description = "Local Claude Code profiles, quota-aware launches, session recovery and terminal usage history."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ keywords = [
   "linux",
 ]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
@@ -54,7 +54,7 @@ dev = [
 ]
 
 [project.scripts]
-claude-hub = "claude_hub.cli:main"
+claude-hub = "claude_hub.entry:main"
 
 [project.urls]
 Homepage = "https://github.com/Jerlshin/claude-hub"

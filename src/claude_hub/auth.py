@@ -70,6 +70,12 @@ def token_fingerprint(config_dir: pathlib.Path) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
+def _probe_fingerprint(config_dir: pathlib.Path) -> str:
+    if os.getenv("CLAUDE_AUTH_MODE", "").lower() in ("keychain", "login"):
+        return ""
+    return token_fingerprint(config_dir)
+
+
 def keychain_lookups_disabled() -> bool:
     """True when the macOS Keychain must not be touched (test runs or ``CLAUDE_HUB_NO_KEYCHAIN=1``)."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -142,7 +148,7 @@ def describe_auth_source(
     """
     tf = config_dir / "oauth_token"
     try:
-        if tf.is_file() and tf.stat().st_size > 0:
+        if os.getenv("CLAUDE_AUTH_MODE", "").lower() not in ("keychain", "login") and tf.is_file() and tf.stat().st_size > 0:
             meta = read_token_meta(config_dir)
             exp = meta.get("approx_expires")
             return ("1yr-token", exp)
@@ -207,19 +213,20 @@ def get_cached_probe(
     *,
     home: pathlib.Path | None = None,
     ttl: float = PROBE_CACHE_TTL_SECONDS,
+    now: float | None = None,
 ) -> ProbeResult | None:
     cache = load_probe_cache(home)
     entry = cache.get(account)
     if not isinstance(entry, dict):
         return None
-    now = time.time()
+    now = time.time() if now is None else now
     try:
         probed_at = float(entry.get("probed_at") or 0.0)
     except (TypeError, ValueError):
         return None
     if now - probed_at > ttl:
         return None
-    cur_fp = token_fingerprint(config_dir)
+    cur_fp = _probe_fingerprint(config_dir)
     if entry.get("token_fp", "") != cur_fp:
         # Token rotated or removed -> invalidate stale cache automatically
         return None
@@ -253,13 +260,13 @@ def _classify_probe_output(returncode: int, combined: str) -> tuple[str, str]:
         if not ll or ll.startswith("ignoring "):
             continue
         if "limit" in ll or "resets" in ll:
-            return ("LIMITED", line.strip())
+            return ("LIMITED", "Claude reported a usage limit")
         if "failed to authenticate" in ll or "not logged in" in ll or "unauthorized" in ll:
-            return ("ERROR", line.strip())
+            return ("ERROR", "Claude authentication failed")
     for line in combined.splitlines():
         s = line.strip()
         if s and not s.lower().startswith("ignoring "):
-            return ("ERROR", s)
+            return ("ERROR", f"Claude exited with status {returncode}")
     return ("ERROR", f"exit code {returncode}")
 
 
@@ -273,7 +280,7 @@ def probe_account(
     h = home or resolve_home()
     argv = account_command(acc, h)
     cdir = pathlib.Path(acc["config_dir"])
-    fp = token_fingerprint(cdir)
+    fp = _probe_fingerprint(cdir)
     now = time.time()
 
     if len(argv) == 1 and not pathlib.Path(argv[0]).is_file():
@@ -288,6 +295,7 @@ def probe_account(
     # Probe the account itself: never through the local router, whose proactive switching or
     # 429 failover could answer with a *different* account (and which it would otherwise start).
     env = os.environ.copy()
+    env["CLAUDE_HUB_PROBING"] = "1"
     env["CLAUDE_HUB_PROXY"] = "0"
     env.pop("CLAUDE_HUB_SLOT_FOR_EXEC", None)
     try:
@@ -309,7 +317,16 @@ def probe_account(
         status, msg = ("ERROR", str(exc))
 
     if status == "REVOKED":
-        msg = f"OAuth token revoked — run `claude-hub token {acc['name']}`"
+        action = f"token {acc['name']}" if fp else f"launch {acc['name']} --login auth login"
+        msg = f"Authorization revoked — run `claude-hub {action}`"
+    if status == "OK" and not fp:
+        from .ledger import database
+
+        with database(h, write=True) as db:
+            db.execute(
+                "DELETE FROM windows WHERE account=? AND name='auth' AND generation='' AND seen<=?",
+                (acc["name"], now),
+            )
 
     return ProbeResult(
         account=acc["name"],
@@ -385,6 +402,11 @@ def save_account_token(
     home: pathlib.Path | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, str]:
     """Validate, deduplicate, and atomically store a 1-year OAuth token (0o600)."""
+    with locked(shared_dir(home or resolve_home()) / "setup"):
+        return _save_token(reg, account_name, raw_token, home=home)
+
+
+def _save_token(reg, account_name, raw_token, *, home):
     token = validate_oauth_token_format(raw_token)
     acc = next((a for a in reg["accounts"] if a["name"] == account_name), None)
     if acc is None:

@@ -86,9 +86,9 @@ def _countdown(reset: float | None, now: float) -> str:
 
 
 def _window(pct: float | None, reset: float | None, now: float) -> tuple[float | None, float | None]:
-    """A window whose reset time has passed is empty again."""
+    """A passed reset invalidates a reading. It does not measure zero."""
     if reset and now >= reset:
-        return 0.0, None
+        return None, None
     return pct, reset
 
 
@@ -187,7 +187,7 @@ def render_statusline(
     cache = cache if isinstance(cache, dict) else {}
 
     usage = _usage_from_stdin(payload)
-    if usage is None:
+    if usage is None and slot:
         entry = cache.get(serving)
         if isinstance(entry, dict):
             usage = {
@@ -211,6 +211,8 @@ def render_statusline(
         for label, key in (("5h", "five_hour"), ("7d", "seven_day")):
             pct, reset = _window(usage.get(f"{key}_pct"), usage.get(f"{key}_reset"), cur)
             if pct is None:
+                if usage.get(f"{key}_reset") and usage[f"{key}_reset"] <= cur:
+                    parts.append(_paint(f"{label} reset", DIM, color))
                 continue
             seg = _paint(f"{label} {int(round(pct))}%", _color_for(pct, threshold, color), color)
             cd = _countdown(reset, cur)
@@ -220,7 +222,7 @@ def render_statusline(
     else:
         parts.append(_paint("quota: no data yet", DIM, color))
 
-    if len(names) > 1:
+    if len(names) > 1 and slot:
         ready = [n for n in names if isinstance(cache.get(n), dict) and _eligible(cache[n], threshold, cur)]
         unknown = [n for n in names if not isinstance(cache.get(n), dict)]
         summary = f"{len(ready)}/{len(names)} ready"
@@ -318,11 +320,18 @@ def main(argv: list[str] | None = None) -> int:
                     payload = loaded
     except (OSError, ValueError):
         payload = {}
+    warning = ""
+    if os.environ.get("CLAUDE_ACCOUNT_PROFILE"):
+        try:
+            from claude_hub.capture import capture
+            capture(payload, status=True)
+        except Exception:
+            warning = " | observation not saved"
     color = not os.environ.get("NO_COLOR")
     try:
         line = render_statusline(payload, color=color)
     except Exception as exc:  # a status line must never crash or print a traceback
         line = f"claude-hub: {type(exc).__name__}"
-    sys.stdout.write(line + "\n")
+    sys.stdout.write(line + warning + "\n")
     sys.stdout.flush()
     return 0

@@ -84,6 +84,7 @@ payload = {
     "ANTHROPIC_BASE_URL": os.environ.get("ANTHROPIC_BASE_URL"),
     "CLAUDE_HUB_SLOT": os.environ.get("CLAUDE_HUB_SLOT"),
     "HAS_OAUTH_TOKEN": bool(tok),
+    "setup_fp": os.environ.get("CLAUDE_HUB_SETUP_FP"),
     "OAUTH_TOKEN_TAG": tok if (tok and tok.startswith("sk-ant-oat01-test-")) else ("set" if tok else None),
 }
 print(json.dumps(payload))
@@ -168,10 +169,15 @@ def isolated_env(
         monkeypatch.setenv("PATH", str(bdir) + os.pathsep + os.environ.get("PATH", ""))
         monkeypatch.delenv("CLAUDE_HUB_EXE", raising=False)
         monkeypatch.delenv("CLAUDE_AUTH_MODE", raising=False)
+        monkeypatch.delenv("CLAUDE_HUB_AUTH_SOURCE", raising=False)
+        monkeypatch.delenv("CLAUDE_HUB_SETUP_FP", raising=False)
         monkeypatch.delenv("CLAUDE_HUB_SKIP_PERMISSIONS", raising=False)
         monkeypatch.setenv("CLAUDE_HUB_HOME", str(home))
         monkeypatch.setenv("CLAUDE_HUB_BIN_DIR", str(bdir))
         monkeypatch.setenv("CLAUDE_HUB_CLAUDE_BIN", str(fake_claude_bin))
+        monkeypatch.setenv("CLAUDE_HUB_API_BASE", "http://127.0.0.1:1")
+        monkeypatch.setenv("CLAUDE_HUB_NO_KEYCHAIN", "1")
+        monkeypatch.setenv("CLAUDE_HUB_NO_NOTIFY", "1")
         monkeypatch.setenv("CLAUDE_HUB_PROXY", "0")
         # Probes go through the mock `claude -p` (never the real usage API); production needs --cli-probe for this
         monkeypatch.setenv("CLAUDE_HUB_PROBE_MODE", "cli")

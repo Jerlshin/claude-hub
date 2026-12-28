@@ -132,7 +132,7 @@ def test_doctor_router_stale_and_unresponsive(isolated_env, monkeypatch):
         lambda h: {"running": True, "pid": 123, "port": 1, "version": "0.2.0", "stale": True, "unresponsive_pid": None},
     )
     rep = run_doctor(reg, home=home)
-    assert any(c.category == "router" and c.level == "WARN" and "claude-router restart" in c.message for c in rep.checks)
+    assert any(c.category == "router" and c.level == "WARN" and "stop it when idle" in c.message for c in rep.checks)
 
     monkeypatch.setattr(
         "claude_hub.doctor.get_router_status",

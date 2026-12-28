@@ -79,5 +79,5 @@ cat <<EOF
 ${BOLD}Next steps${RESET}
   1. claude-hub init --install-shell     # discover ~/.claude* profiles & hook your shell
   2. Reload your shell                   # exec \$SHELL  (or open a new terminal)
-  3. claude-hub doctor --probe           # verify links, permissions & every account's auth
+  3. claude-hub doctor                   # verify links and permissions
 EOF

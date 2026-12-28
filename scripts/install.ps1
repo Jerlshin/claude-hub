@@ -126,7 +126,7 @@ function Install-ClaudeHub {
     Write-Host 'Next steps' -ForegroundColor White
     Write-Host '  1. claude-hub init --install-shell --shell powershell   # discover profiles & hook your $PROFILE'
     Write-Host '  2. . $PROFILE                                            # reload (or open a new terminal)'
-    Write-Host '  3. claude-hub doctor --probe                             # verify links & every account''s auth'
+    Write-Host '  3. claude-hub doctor                                     # verify links and permissions'
     Write-Host ''
     Write-Host 'Note: if PowerShell refuses to load your profile, run:' -ForegroundColor DarkGray
     Write-Host '  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned' -ForegroundColor DarkGray

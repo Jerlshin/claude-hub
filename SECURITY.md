@@ -1,6 +1,10 @@
 # Security Policy
 
-## Secret Handling Guarantees
+## Trust boundary
+
+Use one trusted OS user per installation. All shared profiles can see common project history, memory, scripts and tool settings. Do not combine accounts whose data must remain separate. The local observation database holds sensitive metadata including session IDs and paths. Keep its parent directory private. Never sync authentication or machine state. Only use the legacy loopback transport in isolated synthetic environments. See [migration](docs/migration.md).
+
+## Secret handling
 
 `claude-hub` is designed around strict credential hygiene:
 
@@ -16,7 +20,9 @@
    - Router logs record only timestamps, slot/session IDs, account names, and HTTP status codes — never tokens, secrets, or prompt/response bodies.
 4. **Process-scoped injection**: both launchers (`claude-profile` and `claude-hub launch`) clear any inherited `CLAUDE_CODE_OAUTH_TOKEN` and inject the profile's token only into the launched `claude` process.
 5. **Link-safe deletion**: `claude-hub remove --delete-dir` removes links and junctions before deleting files, so it can never recurse into shared state, and refuses to delete protected directories.
-6. **Zero secret printing**: `claude-hub status`, `sessions`, `router`, `switch`, `doctor`, `handoff --dry-run`, `--json`, and probe caches never log, store, or display raw OAuth tokens (probe/usage caches store only a truncated SHA-256 fingerprint for cache invalidation on rotation).
+6. **Output hygiene**: `claude-hub status`, `sessions`, `router`, `switch`, `doctor`, `handoff --dry-run`, `--json`, and probe caches omit raw profile credentials (probe/usage caches store only a truncated SHA-256 fingerprint for cache invalidation on rotation).
+
+Child process arguments, debug output and user-supplied flags may themselves contain sensitive data. Avoid secrets in arguments, review continuity notes locally, and redact diagnostics.
 
 ## Auditing Your Installation
 
@@ -28,8 +34,8 @@ Security fixes are released for the latest minor version. Please upgrade before 
 
 | Version | Supported |
 |---|:---:|
-| 0.3.x | ✅ |
-| < 0.3 | ❌ |
+| 0.5.x | ✅ |
+| < 0.5 | ❌ |
 
 ## Reporting a Vulnerability
 
