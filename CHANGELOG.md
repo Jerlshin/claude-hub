@@ -2,6 +2,16 @@
 
 All notable changes to `claude-hub` will be documented in this file.
 
+## [0.5.0] - 2026-12-28
+
+[Migration from 0.4](docs/migration.md) · [Daily workflows](docs/workflows.md)
+
+- **Breaking defaults.** Launch through native Claude Code with standard permissions. Pool chooses a profile at launch. Subscription proxying, silent launch fallback, implicit permission bypass and raw subscription quota probes are disabled. Retire old routers when idle.
+- **Overnight recovery.** Install native observation hooks and status line to see profile, last observed model, turn outcome, quota, task and resume information. Bare `claude-hub` opens the overview after init. Use `help` for the command list and `tui` for keyboard navigation.
+- **Admission.** Apply model and shared windows when observed. Reserve headroom across concurrent launches and pending turns. `pool --wait` waits for known resets before starting. `--threshold 99` accepts less headroom explicitly.
+- **Usage.** Private bounded SQLite observations support daily through yearly reports by account, model, session and project. API estimates exclude missing prices and incomplete observations.
+- **Reliability.** Protect handoffs when the original directory, target capacity or transcript is missing. Fail ambiguous attachments. Reject unsafe POST replay in loopback tests, report interruptions, drain old listeners during handover and reap exited children.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

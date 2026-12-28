@@ -23,3 +23,34 @@ Isolated macOS Python 3.13 baseline with mock upstream passed 223, skipped 1.
 * [Sessions](https://code.claude.com/docs/en/how-claude-code-works) distinguishes append and fork. [Gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol) describes rejected signatures and native omission of thinking. Never rewrite thinking or guarantee cross-account cache or reasoning continuity.
 * [Rate limits](https://platform.claude.com/docs/en/api/rate-limits) describes transient 429 and retry-after. [Streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) and [pricing](https://platform.claude.com/docs/en/about-claude/pricing) inform cumulative usage and standard-price estimates. No inference after ambiguous acceptance.
 * [Maxpool](https://github.com/2solarmax/maxpool) ranks remaining capacity per time. Protect short runway first. [claude-swap](https://github.com/realiti4/claude-swap) reports cached login and revocation risks. Avoid global swaps and logout. [CC-Router](https://github.com/Foul-plastique636/CC-Router) rotates per request. Prefer a stable native session. [ccusage #901](https://github.com/ccusage/ccusage/issues/901) reports partial first records. Merge cumulative counts by response identity.
+
+## Candidate results, 2026-12-28
+
+Local Python 3.13 on Apple silicon, isolated temporary homes, 233 passed and one skipped. See the [PR checks](https://github.com/Jerlshin/claude-hub/pull/3/checks) for each OS and Python combination.
+
+| Area | Observed | Boundary |
+|---|---|---|
+| Selection | Six synthetic profiles, fixed-clock weekly and Fable resets, missing short window, zero, stale, expired, a busy expiring account and simultaneous admissions. A simulated wait admitted only after reset. | The 96% ceiling includes reserves. A previous profile can win close decisions. No guarantee about the next request size. |
+| Files and children | Real harmless child survived an executed mock-client fork. Original PID, transcript, task and scratch file bytes stayed intact. The child received no migration commands. New client had the expected cwd, task ID, tmp root and requested fork flags. Conflict, late append and backup tests pass. | Native fork creation, custom task lists and actual daemon adoption depend on Claude Code. |
+| Loopback | Same slot, session UUID and process with successful SSE bodies from two synthetic accounts. The second UUID stayed on the original account. A dropped reused POST reached upstream once, a broken chunked response delivered four bytes, 529 and transient 429 stopped. | No production subscription routing. No automatic retry after uncertain acceptance. Native client retries are outside hub control. |
+| Restart | During a slow eight-chunk mock stream a new PID took over the same port with a retained pin. Earlier macOS runs exposed a draining-process timeout. Made shared accepts nonblocking, stopped accepting before acknowledging, and reaped children explicitly. | POSIX listener handover only. Windows rebinds. Never upgrade the 0.4 subscription proxy under an active session. |
+| Installed entry points | Clean wheel and upgrade from verified 0.4.0 wheel. Preserved old usage readings, refreshed wrappers, detected stale mock daemon and changed PID/version on same port. Six concurrent pool launches excluded the Fable-limited profile. PTY checked 96 and 36 columns, tabs, filtering, detail, refresh and exit. | No real account, Keychain, API or user daemon used. Check actual login renewal, hook availability, native model labels and a real supervised resume on each client. |
+| Ledger | Native [hook events](https://code.claude.com/docs/en/hooks) and simulated status payloads recorded completion/failure, cumulative token maxima, zero cache writes and real coverage across all four reporting intervals. Prompt/body sentinel absent from DB. | Only observed turns are counted. No retrospective transcript import or cross-machine data transfer. |
+
+### Reproducing the performance comparison
+
+Run `python scripts/bench.py` using each wheel's installed Python in separate environments. The harness creates temporary profiles, a deterministic HTTP/1.1 SSE server, two events separated by a requested 10 ms sleep, and a loopback router with failover disabled. Twelve fresh CLI processes per command. Idle resident memory sampled after startup. Each workload uses six warmups then 120 new client connections with identical bodies, timing from request start to first body byte and complete response. Router connections can be reused upstream. One local run, no TLS or internet. Scheduler noise can dominate sub-millisecond differences.
+
+| Wheel | Version / pool dry-run JSON / status JSON, median ms | Idle router KiB |
+|---|---|---|
+| 0.4.0 | 97.40 / 139.74 / 218.77 | 36,992 |
+| 0.5.0 | 12.10 / 123.35 / 168.36 | 37,184 |
+
+| Wheel | Clients | First byte direct / proxy ms | Total direct / proxy ms | Proxy p95 first / total ms |
+|---|---:|---|---|---|
+| 0.4.0 | 1 | 0.52 / 0.88 | 12.53 / 13.15 | 1.71 / 13.91 |
+| 0.4.0 | 6 | 0.56 / 0.91 | 12.91 / 13.08 | 2.09 / 14.46 |
+| 0.5.0 | 1 | 0.51 / 0.86 | 12.94 / 13.15 | 1.84 / 13.89 |
+| 0.5.0 | 6 | 0.50 / 0.84 | 12.90 / 13.03 | 1.97 / 13.99 |
+
+The installed native overview also measured 118.5 ms median over five fresh processes in the clean six-profile fixture. Version checks now avoid loading the application, and idle session discovery skips a process-table scan. There is no material proxy bottleneck here to justify a second runtime. Keep Python. Native upstream latency and overnight completion rates were not measured.

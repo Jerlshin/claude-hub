@@ -66,57 +66,31 @@ Two behavior-identical launchers exist, and the test suite runs every launcher s
 - **macOS / Linux:** the POSIX `/bin/sh` launcher at `~/.local/bin/claude-profile` (sub-millisecond overhead). Each `claude-<account>` wrapper `exec`s it.
 - **Windows (and anywhere as a fallback):** the pure-Python launcher `claude-hub launch <account> [args…]`. The generated `claude-<account>.cmd` wrappers and PowerShell functions call it, and programmatic launches (handoff, pool, stop) on Windows call it in-process so arguments never pass through `cmd.exe` re-parsing. npm `claude.cmd` shims are resolved to the package's native binary for the same reason.
 
-Both launchers:
+Both launchers
 
 1. **Eliminates global lock-in**: Runs `unset CLAUDE_CODE_OAUTH_TOKEN` unconditionally so no stale global env var can leak across accounts.
-2. **Preserves `default` semantics**: Unsets `CLAUDE_CONFIG_DIR` for `default` so Claude Code continues reading `~/.claude.json` and its default login, while named accounts export `CLAUDE_CONFIG_DIR="$HOME/.claude-<name>"`. Claude Code stores interactive logins in the macOS Keychain (`Claude Code-credentials[-<sha256[:8]>]`) or, on Linux and Windows, in `<config_dir>/.credentials.json`; claude-hub reads both (never logging them) for zero-cost usage checks.
+2. **Preserves `default` semantics**: Unsets `CLAUDE_CONFIG_DIR` for `default` so Claude Code continues reading `~/.claude.json` and its default login, while named accounts export `CLAUDE_CONFIG_DIR="$HOME/.claude-<name>"`. Claude Code stores interactive logins in the macOS Keychain (`Claude Code-credentials[-<sha256[:8]>]`) or, on Linux and Windows, in `<config_dir>/.credentials.json`; native Claude Code owns refresh. The scheduler checks Keychain item metadata or grant availability and expiry metadata on disk.
 3. **Coexistence of 1-year tokens and interactive logins**:
    - Normally reads `<profile>/oauth_token` and passes `CLAUDE_CODE_OAUTH_TOKEN` **only** into the launched Claude Code process.
    - Skips token injection when `--login`/`--keychain`, `CLAUDE_AUTH_MODE=keychain`, `setup-token`, `auth login`, or `auth logout` is passed.
 
 ---
 
-## 4. Zero-Restart Live Account Router & Unified Pool (`claude-pool`, `claude-switch`, `claude-router`)
+## 4. What the hub can observe
 
-When `claude-profile` launches Claude Code (unless `--direct`, `CLAUDE_HUB_PROXY=0`, or an external custom `ANTHROPIC_BASE_URL` is set), it ensures the local loopback router daemon (`127.0.0.1:<port>`) is running, injects `--dangerously-skip-permissions` by default (unless `--safe-permissions`, `CLAUDE_HUB_SKIP_PERMISSIONS=0`, management subcommand, or an explicit permission flag is given), and exports:
+Native profile environments identify launch intent. [Claude hooks](https://code.claude.com/docs/en/hooks) report UserPromptSubmit, Stop, StopFailure and Interrupt. Profile and config directory must agree. An observed completion is evidence of a finished turn under a local profile. The hub cannot independently verify a billing principal, a login change inside a running client, or an external service's side effect. No PID or quota sample proves progress. Status line fields update only supplied windows. Native transient throttles may be indistinguishable from quota rejection.
 
-```
-ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/r/<0600-secret>/<initial-account>/p<pid>-<ts>
-```
+For a monitored prompt the hub records the current end of its own shared transcript. A later status or terminal hook reads new complete lines, restricted to the matching session under shared projects, at most the last 8 MiB per observation. Copied fork history, missing identifiers, unmonitored work and partial final lines are excluded. Native transcript formats, status line fields, daemon metadata, task-list IDs and scratchpad layout depend on the installed Claude Code version. Test these locally after upgrading Claude Code.
 
-How live zero-restart switching and pooling work:
+The local SQLite file is `~/.claude-shared/local/activity.sqlite3`. Schema version 1 uses short transactions, an immediate write transaction for decisions and reservations, and a three-second busy timeout. No prompt, response, raw error body or shell command belongs in the ledger. It contains profile names, local paths, model names, session IDs, outcomes, timing and counts, plus a short token fingerprint for invalidation. Keep it private. Roughly 50,000 events and 100,000 observed messages are retained, pruning every 256 events. Windows retain the last reading per profile, credential generation and key, replacing older generations. Legacy JSON is read in place. The quota cache and history remain available for existing commands.
 
-1. **Zero interference before switching**: When a session's active route matches its `<initial-account>`, the router passes the incoming `Authorization` header straight through to `https://api.anthropic.com` (works identically with 1-year setup-tokens, `--keychain` interactive logins, and API keys).
-2. **Automatic session binding & free quota tracking**: On every request, the router inspects `X-Claude-Code-Session-Id` (linking each session UUID even inside multi-worker `--bg` daemons) and passively refreshes `~/.claude-shared/.usage-cache.json` and `.usage-history.json` from Anthropic's `anthropic-ratelimit-unified-*` response headers.
-3. **Proactive pre-limit switching (default `96%`) & expiry-first scheduling (`smart` policy)**:
-   - Both **pre-flight** (before opening an upstream connection) and **post-response** (immediately after streaming an HTTP 200 whose `5h` or `7d` utilization reached `>= switch_threshold`), the router selects the next optimal account in the slot's pool (`pool_accounts` or all configured accounts).
-   - The `smart` scheduler ranks healthy accounts below `threshold` by weekly burn-to-expiry urgency (`remaining_7d / hours_to_7d_reset`) plus an active `5h` window completion bonus and an anti-thrash runway guard, automatically re-admitting accounts once their reset timestamp passes.
-   - Proactive switches only ever move to an account *below* the threshold (two accounts at 96% and 97% never ping-pong), and they are compare-and-swap: when parallel subagent requests of one session all observe the same threshold crossing, the session switches exactly once.
-   - Accounts with no usage data yet rank below every known healthy account. Usage knowledge is "sticky": an `OK`/`LIMITED` observation stays authoritative (expired windows count as reset), so a capped account is not retried just because a cache entry aged.
-4. **In-place live switching (`claude-switch`) & reactive HTTP 429/401 failover**: Manual switches (`POST /_hub/switch`) and reactive retries happen inside the *same* running `claude` process, with streamed responses forwarded unbuffered (`read1` + `flush`), so running monitors, background shells, thinking signatures, subagents, and scratchpad are unaffected. Failures are classified before acting:
-   - `quota`: a `429` whose overall or 5h/7d unified status is `rejected`. The account is marked `LIMITED` and the request moves to the next account. (`overage-status: rejected` is ignored: every account without extra usage reports it on every response.)
-   - `throttled`: any other `429` (burst limits, or a request no plan can serve). Retried on at most one other account; the account is never marked limited.
-   - `revoked`: a `401` for a revoked token. Fails over and is remembered for 6 hours.
-   - `auth`: any other `401`. Fails over only away from a token the router itself substituted; the cached login token is dropped and re-read.
-5. **Performance**: Upstream HTTPS connections are kept alive in a small per-host pool (45 s idle TTL, stale-socket check, one transparent retry on a reused connection), so most requests skip the TCP+TLS handshake. Token and registry files are mtime-cached; usage-cache, usage-history and `routes.json` writes happen on a background flusher (at most every 0.5 s) instead of on the request path. `router.log` rotates at 1 MB (`0600`).
-6. **Restart resilience & zero-downtime upgrades**: Port, `0600` secret and `routes.json` persist under `~/.claude-shared/router/` (`0700`). `claude-router stop` closes the listener first and lets in-flight responses drain (default 30 s). `claude-router restart` on macOS/Linux performs a **handover**: the running router flushes its state, starts the new code with the listening socket inherited (`pass_fds`), waits until the successor has written the endpoint file, and then drains its own in-flight streams for up to 15 minutes before exiting. The kernel queues new connections on the shared socket throughout, so no connection is ever refused. On Windows (no socket inheritance) the restart drains, then rebinds the same port. Each router reports its version and features on `/_hub/health`; `claude-router status` and `claude-hub doctor` flag a router running older code.
-7. **Notifications**: With `claude-router notify important` (default), the router posts a desktop notification (macOS Notification Center via `osascript`, Linux `notify-send`) when a session fails over because of a quota cap or revoked token, or when every account in a pool is exhausted; `all` also reports proactive switches. Notifications are fire-and-forget and rate-limited per event (10 minutes).
+History uses UTC calendar days, Monday weeks, months or years, by observation time. Coverage spans the first through last retained message, with possible gaps. Each assistant message ID (request ID fallback) is hashed and counted once across profiles and shared transcripts. Repeated cumulative counts use the largest observed value per field. Distinct responses count individually even in a failed turn. Error events add no invented tokens. Unknown counts remain null, and aggregates total only known fields. The [standard API price snapshot](https://platform.claude.com/docs/en/about-claude/pricing) checked 2026-12-27 covers exact Sonnet 4.5/4.6, Opus 4.5–4.8 and Haiku 4.5 IDs at $3, $5 and $1 per million input respectively. Output, cache creation and reads use 5×, 1.25× and 0.1× input, assuming five-minute writes. Incomplete or unpriced rows are excluded from the estimate. Subscription invoices, discounts and extra fees are outside the estimate.
 
----
+Only the local test transport measures response first-byte time, elapsed request time, attempt count, acceptance and body bytes delivered. Native CLI traffic bypasses this transport. Internal retries, individual request timing and some interruption causes are unknown in native mode. A live client and an unmatched prompt-start hook indicate a pending turn. Check [workflows](workflows.md) for recovery.
 
-## 5. Safe Foreground & Background Session Handoff (Legacy / `--direct` / Stopped Sessions)
+## 5. Machine boundaries
 
-For stopped sessions or pre-router / `--direct` processes whose API endpoint points directly to `api.anthropic.com`, `claude-handoff` provides safe cross-account process resumption:
-
-1. **Session & CWD Resolution**: Resolves full UUID, 8-char prefix, slot ID, or `latest` across all profiles' daemon rosters, active `sessions/*.json`, `jobs/*/state.json`, live router slots, and shared `projects/` transcripts (with greedy filesystem path decoding if a transcript was pruned).
-2. **Live Child Shell & Monitor Inspection**: Scans active child processes of both `FG-LIVE` and `BG-LIVE` Claude PIDs via a single process-table pass (`/proc` on Linux, `ps` on macOS, CIM/Toolhelp32 on Windows), unwrapping Claude Code's shell-snapshot boilerplate to detect and classify active background shells and monitors (excluding MCP servers).
-3. **Legacy Scratchpad Sync & Continuity Snapshots**: Copies newer scratchpad files from the OS temp root (`/private/tmp/claude-<uid>/`, `/tmp/claude-<uid>/`, or `%TEMP%\claude`) into `~/.claude-shared/tmp/` (APFS copy-on-write on macOS). When `--stop-source` is used on a non-routed session with active shells/monitors, writes `handoff-continuity-<id>.md` into the shared scratchpad with every running PID and exact command before stopping.
-4. **In-Flight Shell & FG Protection**:
-   - Live BG/FG sessions with active shells/monitors are kept alive and safely forked (`--fork-session` + pinned `CLAUDE_CODE_TASK_LIST_ID`) unless `--stop-source` is explicitly passed.
-   - Quota-blocked BG workers with **0** in-flight child commands are cleanly stopped before resuming the exact session ID.
-5. **Background Adoption (`claude-adopt` / `--bg --attach`)**: Launches `--bg --resume <session-id>` on the target account's daemon with preserved `respawnFlags` (`--model`, `--effort`, `--permission-mode`) and immediately attaches your terminal.
-
----
+`sync` reconciles profiles on one machine. It keeps divergent siblings and local merge backups. There is no network sync or machine import. Do not mirror the shared directory. A future export could carry immutable token observations keyed by response ID, with maxima on duplicate imports. Transcript branches, tasks, plans and memory would need explicit conflict copies for offline edits, a manifest of hashes, temporary staging and atomic publish after verification. Keep credentials, account mappings, user settings, paths, scratch state, PIDs, locks, sockets, live jobs, local DB and router state on their originating machine.
 
 ## 6. Cross-Platform Design
 
