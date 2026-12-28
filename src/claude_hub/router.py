@@ -1,31 +1,7 @@
-"""Local loopback auth-routing daemon for zero-restart Claude Code account switching & pooling.
+"""Loopback fixture transport and legacy daemon lifecycle.
 
-How it works:
-  1. ``claude-profile`` sets ``ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/r/<secret>/<acct>/<slot>``.
-  2. When a session has NOT been switched, the router passes its ``Authorization`` header
-     straight through to ``https://api.anthropic.com`` (100% compatible with both 1-year
-     setup-tokens and interactive macOS Keychain OAuth).
-  3. On every request, the router observes ``X-Claude-Code-Session-Id`` (automatically
-     binding the session UUID to its live slot) and Anthropic's ``anthropic-ratelimit-unified-*``
-     response headers (keeping the local usage cache & history fresh with zero extra API calls).
-  4. **Proactive pre-limit switching (default 96%)**: Before sending an inference request — and
-     immediately after a 200 response whose 5h or 7d utilization reaches ``switch_threshold`` —
-     the router pre-switches the session to the best eligible account in its pool using the
-     expiry-aware scheduler (``smart`` policy: spend expiring weekly/5h tokens first while
-     respecting weekly caps).
-  5. **Reactive HTTP 429 / 401 failover**: If a burst still hits HTTP 429 (or 401 revoked),
-     the router retries transparently on the next eligible account in the pool before headers
-     are sent to Claude Code — keeping monitors, background shells, thinking & context untouched.
-
-Security & performance guarantees:
-  - Binds strictly to ``127.0.0.1`` with a ``0600`` random hex secret (``hmac.compare_digest``).
-  - Never logs tokens, secrets, or prompt/response bodies; rotates ``router.log`` at 1 MB.
-  - Keeps a small pool of keep-alive upstream TLS connections (no handshake per request),
-    mtime-caches registry/tokens, and persists usage/routes from a background thread so the
-    request path never waits on disk.
-  - Restarts are graceful: a stopping router closes its listener first and lets in-flight
-    streams finish; on POSIX ``handover`` passes the listening socket to a new router process
-    so upgrades never refuse a connection.
+The native launcher does not use a subscription proxy. Only a local mock can
+exercise routing, rejection handling, timing, and POSIX listener handover.
 """
 
 from __future__ import annotations
@@ -1788,10 +1764,18 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
 
         if self.command == "POST" and path == "/_hub/handover":
             ok, result = _perform_handover(self.server, body)
-            self._send_json(200 if ok else 409, result)
-            if ok:
+            if not ok:
+                self._send_json(409, result)
+                return
+            # This is a handler thread. Keep the process alive through the reply
+            # but stop the old accept loop before acknowledging the successor.
+            st.begin_request()
+            try:
                 self.server.drain_timeout = HANDOVER_DRAIN_TIMEOUT
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                self.server.shutdown()
+                self._send_json(200, result)
+            finally:
+                st.end_request()
             return
 
         self._send_json(404, {"error": "not found"})
@@ -2379,7 +2363,10 @@ def _start_router_locked(
     deadline = time.monotonic() + wait_timeout
     while time.monotonic() < deadline:
         st = get_router_status(h)
-        if st.get("running"):
+        if st.get("running") and st.get("pid") == proc.pid:
+            # Embedded callers can outlive a detached router. Reap the child
+            # explicitly rather than relying on the next unrelated Popen.
+            threading.Thread(target=proc.wait, name="router-reaper", daemon=True).start()
             return st
         if proc.poll() is not None:
             raise RuntimeError(f"claude-hub router exited during startup (code {proc.returncode}). Check {lp}")
