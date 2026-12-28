@@ -86,9 +86,9 @@ def _countdown(reset: float | None, now: float) -> str:
 
 
 def _window(pct: float | None, reset: float | None, now: float) -> tuple[float | None, float | None]:
-    """A window whose reset time has passed is empty again."""
+    """A passed reset invalidates a reading. It does not measure zero."""
     if reset and now >= reset:
-        return 0.0, None
+        return None, None
     return pct, reset
 
 
@@ -211,6 +211,8 @@ def render_statusline(
         for label, key in (("5h", "five_hour"), ("7d", "seven_day")):
             pct, reset = _window(usage.get(f"{key}_pct"), usage.get(f"{key}_reset"), cur)
             if pct is None:
+                if usage.get(f"{key}_reset") and usage[f"{key}_reset"] <= cur:
+                    parts.append(_paint(f"{label} reset", DIM, color))
                 continue
             seg = _paint(f"{label} {int(round(pct))}%", _color_for(pct, threshold, color), color)
             cd = _countdown(reset, cur)

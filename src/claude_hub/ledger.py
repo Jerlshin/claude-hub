@@ -11,12 +11,12 @@ from .paths import ensure_private_real_dir, shared_dir
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS windows (
   account TEXT, name TEXT, generation TEXT, pct REAL, resets REAL, seen REAL,
-  source TEXT, delta REAL, unavailable INTEGER, PRIMARY KEY(account,name)
+  source TEXT, delta REAL, unavailable INTEGER, PRIMARY KEY(account,name,generation)
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY, at REAL, account TEXT, model TEXT, session TEXT,
   project TEXT, outcome TEXT, reason TEXT, first_ms REAL, total_ms REAL,
-  attempts INTEGER, delivered INTEGER, acceptance TEXT
+  attempts INTEGER, delivered INTEGER, acceptance TEXT, auth_source TEXT
 );
 CREATE INDEX IF NOT EXISTS by_session ON events(session,id);
 CREATE TABLE IF NOT EXISTS messages (
@@ -65,10 +65,11 @@ def event(
     attempts=None,
     delivered=None,
     acceptance=None,
+    auth_source=None,
     now=None,
 ):
     row = db.execute(
-        """INSERT INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO events VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             time.time() if now is None else now,
             account,
@@ -82,6 +83,7 @@ def event(
             attempts,
             delivered,
             acceptance,
+            auth_source,
         ),
     )
     if row.lastrowid % 256 == 0:

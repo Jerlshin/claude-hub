@@ -20,7 +20,7 @@ Check the chosen profile with `claude-hub status` and inspect installed hooks in
 
 ## Authentication rejected
 
-For a setup file run `claude-hub token work`. For a native login use `claude-hub launch work --login auth login`. Substitute the affected profile. Existing setup files take precedence over interactive login unless explicitly disabled. Never paste an access token into the setup-token flow.
+For a setup file run `claude-hub token work`. For a native login use `claude-hub launch work --login auth login`. Substitute the affected profile. Existing setup files take precedence over interactive login unless explicitly disabled. Never paste an access token into the setup-token flow. After native sign-in, run a supervised turn with `claude-hub launch work --login` and the observation hooks enabled. A successful turn or explicit successful native probe clears a recorded native login failure. Setup and login failures stay separate.
 
 ## Interrupted task
 

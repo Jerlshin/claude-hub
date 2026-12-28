@@ -205,3 +205,14 @@ def test_launch_help_is_reachable_everywhere(capsys):
     assert main(["launch"]) == 2
     err = capsys.readouterr().err
     assert "usage: claude-hub launch" in err
+
+
+def test_launcher_binds_hook_generation(isolated_env, run_account):
+    from claude_hub.auth import token_fingerprint
+
+    env = {"CLAUDE_HUB_SETUP_FP": "inherited"}
+    result = run_account("work", [], extra_env=env)
+    assert result["setup_fp"] == token_fingerprint(isolated_env["home"] / ".claude-work")
+    env["CLAUDE_AUTH_MODE"] = "LOGIN"
+    result = run_account("work", [], extra_env=env)
+    assert result["setup_fp"] is None and not result["HAS_OAUTH_TOKEN"]

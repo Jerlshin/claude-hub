@@ -981,7 +981,7 @@ def _render_usage_once(
         )
 
     if not getattr(args, "watch", None):
-        print(theme.dim("\nTip: `claude-pool` · `claude-usage --watch` · `claude-switch --to auto`"))
+        print(theme.dim("\nTip: `claude-pool` · `claude-usage --watch` · `claude-hub tui`"))
     return 0
 
 
@@ -2030,8 +2030,8 @@ def cmd_router(args: argparse.Namespace) -> int:
             print(json.dumps(res, indent=2))
             return 0
         print(
-            f"{theme.green_bold('✓')} Proactive pre-limit switch threshold set to {theme.cyan_bold(f'{tval:g}%')} "
-            f"{theme.dim('(native admission ceiling, including reserve)')}"
+            f"{theme.green_bold('✓')} Launch ceiling set to {theme.cyan_bold(f'{tval:g}%')} "
+            f"{theme.dim('(including reserve)')}"
         )
         return 0
 
@@ -2651,7 +2651,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p = argparse.ArgumentParser(
         prog="claude-hub",
         add_help=False,
-        description="One pool, every account, zero restarts: multi-account Claude Code on macOS, Linux and Windows.",
+        description="Native Claude Code profiles, quota-aware launches and session recovery.",
     )
     p.add_argument("-h", "--help", action="store_true", help="Show help message")
     p.add_argument("-V", "--version", action="version", version=f"claude-hub {__version__}")
@@ -2908,7 +2908,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "Examples:\n"
             "  claude-router                                # Show status, threshold, policy & live slots\n"
             "  claude-router start                          # Start local router daemon in background\n"
-            "  claude-router threshold 96                   # Pre-switch before 100% cap (50-99, default 96)\n"
+            "  claude-router threshold 96                   # Native launch ceiling (50-99, default 96)\n"
             "  claude-router policy smart                   # smart (expiry-first) | headroom | priority\n"
             "  claude-router failover on                    # Enable proactive + HTTP 429/401 failover\n"
             "  claude-router failover off                   # Require manual `claude-switch` only\n"

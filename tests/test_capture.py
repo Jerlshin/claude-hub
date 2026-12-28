@@ -81,3 +81,61 @@ def test_hook_install_preserves_other_commands(isolated_env):
     assert len(json.loads(file.read_text())["hooks"]["Stop"]) == 2
     assert main(["observe", "--uninstall"]) == 0
     assert json.loads(file.read_text()) == original
+
+
+def test_late_hooks_do_not_poison_other_credentials(isolated_env, monkeypatch):
+    from claude_hub.admission import decide
+    from claude_hub.auth import token_fingerprint
+    from claude_hub.capture import capture
+    from claude_hub.monitor import snapshot
+
+    h = isolated_env["home"]
+    reg = isolated_env["reg"]
+    work = next(a for a in reg["accounts"] if a["name"] == "work")
+    path = h / ".claude-work"
+    monkeypatch.setenv("CLAUDE_ACCOUNT_PROFILE", "work")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(path))
+    monkeypatch.setenv("CLAUDE_HUB_AUTH_SOURCE", "setup")
+    monkeypatch.setenv("CLAUDE_HUB_SETUP_FP", token_fingerprint(path))
+    failure = dict(
+        session_id=isolated_env["session_id"],
+        hook_event_name="StopFailure",
+        error="authentication_failed",
+        error_details="revoked",
+    )
+    capture(failure)
+    assert not decide([work], h)["selected"]
+    (path / "oauth_token").write_text("replacement")
+    capture(failure)
+    capture(dict(failure, rate_limits={"five_hour": {"used_percentage": 100}}), status=True)
+    assert decide([work], h)["selected"] == "work"
+    monkeypatch.setenv("CLAUDE_HUB_SETUP_FP", token_fingerprint(path))
+    capture(failure)
+    assert not decide([work], h)["selected"]
+    (path / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshToken": "mock"}}))
+    monkeypatch.setenv("CLAUDE_HUB_AUTH_SOURCE", "login")
+    capture(failure)
+    assert snapshot(h, reg, "")["sessions"][0]["action"].endswith("--login auth login")
+    monkeypatch.setenv("CLAUDE_AUTH_MODE", "login")
+    assert not decide([work], h)["selected"]
+    capture(dict(failure, hook_event_name="Stop"))
+    assert decide([work], h)["selected"] == "work"
+    monkeypatch.delenv("CLAUDE_AUTH_MODE")
+    assert not decide([work], h)["selected"]
+
+
+def test_statusline_reset_is_not_a_measured_zero(isolated_env):
+    from claude_hub.statusline import render_statusline
+
+    limits = {
+        "five_hour": {"used_percentage": 100, "resets_at": 90},
+        "seven_day": {"used_percentage": 0, "resets_at": 110},
+    }
+    line = render_statusline(
+        {"rate_limits": limits},
+        home=isolated_env["home"],
+        env={"CLAUDE_ACCOUNT_PROFILE": "work"},
+        color=False,
+        now=100,
+    )
+    assert "5h reset" in line and "5h 0%" not in line and "7d 0%" in line

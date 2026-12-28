@@ -16,6 +16,7 @@ stays the default because it starts a few milliseconds faster, but both share id
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -231,7 +232,7 @@ def build_launch(
 
     out_env["CLAUDE_CODE_TMPDIR"] = str(tmp)
     out_env["CLAUDE_ACCOUNT_PROFILE"] = account
-    for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_HUB_SLOT", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"):
+    for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_HUB_SETUP_FP", "CLAUDE_HUB_SLOT", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"):
         out_env.pop(key, None)
 
     first = rest[0] if rest else ""
@@ -251,6 +252,7 @@ def build_launch(
             if (base := out_env.get("ANTHROPIC_BASE_URL")) and not ROUTER_URL_RE.match(base):
                 raise LaunchError("Refusing to inject a setup token into an external gateway. Unset ANTHROPIC_BASE_URL.", 1)
             out_env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+            out_env["CLAUDE_HUB_SETUP_FP"] = hashlib.sha256(token.encode()).hexdigest()[:12]
 
     out_env["CLAUDE_HUB_AUTH_SOURCE"] = "setup" if out_env.get("CLAUDE_CODE_OAUTH_TOKEN") else "login"
     is_mgmt = first in MGMT_COMMANDS

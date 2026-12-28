@@ -70,6 +70,12 @@ def token_fingerprint(config_dir: pathlib.Path) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
+def _probe_fingerprint(config_dir: pathlib.Path) -> str:
+    if os.getenv("CLAUDE_AUTH_MODE", "").lower() in ("keychain", "login"):
+        return ""
+    return token_fingerprint(config_dir)
+
+
 def keychain_lookups_disabled() -> bool:
     """True when the macOS Keychain must not be touched (test runs or ``CLAUDE_HUB_NO_KEYCHAIN=1``)."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -142,7 +148,7 @@ def describe_auth_source(
     """
     tf = config_dir / "oauth_token"
     try:
-        if tf.is_file() and tf.stat().st_size > 0:
+        if os.getenv("CLAUDE_AUTH_MODE", "").lower() not in ("keychain", "login") and tf.is_file() and tf.stat().st_size > 0:
             meta = read_token_meta(config_dir)
             exp = meta.get("approx_expires")
             return ("1yr-token", exp)
@@ -220,7 +226,7 @@ def get_cached_probe(
         return None
     if now - probed_at > ttl:
         return None
-    cur_fp = token_fingerprint(config_dir)
+    cur_fp = _probe_fingerprint(config_dir)
     if entry.get("token_fp", "") != cur_fp:
         # Token rotated or removed -> invalidate stale cache automatically
         return None
@@ -274,7 +280,7 @@ def probe_account(
     h = home or resolve_home()
     argv = account_command(acc, h)
     cdir = pathlib.Path(acc["config_dir"])
-    fp = token_fingerprint(cdir)
+    fp = _probe_fingerprint(cdir)
     now = time.time()
 
     if len(argv) == 1 and not pathlib.Path(argv[0]).is_file():
@@ -311,7 +317,16 @@ def probe_account(
         status, msg = ("ERROR", str(exc))
 
     if status == "REVOKED":
-        msg = f"OAuth token revoked — run `claude-hub token {acc['name']}`"
+        action = f"token {acc['name']}" if fp else f"launch {acc['name']} --login auth login"
+        msg = f"Authorization revoked — run `claude-hub {action}`"
+    if status == "OK" and not fp:
+        from .ledger import database
+
+        with database(h, write=True) as db:
+            db.execute(
+                "DELETE FROM windows WHERE account=? AND name='auth' AND generation='' AND seen<=?",
+                (acc["name"], now),
+            )
 
     return ProbeResult(
         account=acc["name"],

@@ -50,9 +50,10 @@ def install(reg, home, remove):
                     hooks[kind] = [*entries, entry]
             if not hooks:
                 doc.pop("hooks", None)
-            if doc != _read_json(path) and (path.exists() or not remove):
+            changed = doc != _read_json(path) and (path.exists() or not remove)
+            if changed:
                 _write_settings(path, doc)
-        print(a["name"], "removed" if remove else "installed")
+        print(a["name"], ("removed" if remove else "installed") if changed else "unchanged")
 
 
 def failure(data):
@@ -168,9 +169,9 @@ def capture(payload, *, status=False):
     path = Path(acc["config_dir"])
     if Path(os.getenv("CLAUDE_CONFIG_DIR") or home / ".claude").resolve() != path.resolve():
         return
-    generation = token_fingerprint(path)
-    if os.getenv("CLAUDE_HUB_AUTH_SOURCE") == "login":
-        generation = ""
+    source = os.getenv("CLAUDE_HUB_AUTH_SOURCE")
+    if source not in (None, "setup", "login"):
+        return
     kind = "status" if status else HOOKS.get(payload.get("hook_event_name"))
     if not kind:
         return
@@ -183,7 +184,18 @@ def capture(payload, *, status=False):
     transcript = Path(payload.get("transcript_path") or "").resolve()
     legacy = None
     with database(home, write=True) as db:
-        if isinstance(limits, dict) and status:
+        generation = "" if source == "login" else token_fingerprint(path)
+        current = source != "setup" or bool(
+            generation and os.getenv("CLAUDE_HUB_SETUP_FP") == generation
+        )
+        # Keep evidence of the turn even when its credential has since changed.
+        auth_source = source or ("setup" if generation else "login")
+        if current and generation:
+            db.execute(
+                "DELETE FROM windows WHERE account=? AND generation NOT IN ('',?)",
+                (name, generation),
+            )
+        if current and isinstance(limits, dict) and status:
             observe(db, name, generation, limits, now)
             values = {}
             for r in db.execute(
@@ -209,16 +221,14 @@ def capture(payload, *, status=False):
             model = ingest(db, transcript, sid, name, project, now, kind == "started") or model
         if kind != "status" or model:
             reason = failure(payload) if kind == "failed" else None
-            if (
-                kind == "failed"
-                and reason in ("expired", "revoked", "authentication")
-                and generation
-            ):
+            if kind == "failed" and reason in ("expired", "revoked", "authentication") and current:
                 db.execute(
                     "INSERT OR REPLACE INTO windows VALUES(?,?,?,?,?,?,?,?,?)",
                     (name, "auth", generation, 100, None, now, "native authentication", 0, False),
                 )
-            if kind == "completed":
+            if reason in ("expired", "revoked", "authentication") and not current:
+                reason += " (earlier or unverified credential)"
+            if kind == "completed" and current:
                 db.execute(
                     "DELETE FROM windows WHERE account=? AND name='auth' AND generation=?",
                     (name, generation),
@@ -233,6 +243,7 @@ def capture(payload, *, status=False):
                 model=model,
                 project=project,
                 reason=reason,
+                auth_source=auth_source,
                 now=now,
             )
     if legacy:

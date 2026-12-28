@@ -125,7 +125,7 @@ def snapshot(home, reg, model):
             entry = next((r for r in capacity["accounts"] if r["account"] == profile), {})
             action = (
                 f"claude-hub token {profile}"
-                if entry.get("credential") == "setup"
+                if (last.get("auth_source") or entry.get("credential")) == "setup"
                 else f"claude-hub launch {profile} --login auth login"
             )
         observed_model = models.get(sid)
@@ -167,10 +167,9 @@ def snapshot(home, reg, model):
                 capacity=capacity_note,
                 evidence="native hook" if last else "process or job" if s else "unknown",
                 serving_identity_verified=False,
+                auth_source=last.get("auth_source"),
                 process_profile=s.get("account"),
-                last_response_profile=last.get("account")
-                if outcome in ("completed", "observed")
-                else None,
+                last_response_profile=last.get("account") if outcome == "completed" else None,
                 outcome=outcome,
                 error=last.get("reason"),
                 last_at=last.get("at") or s.get("updated_at"),

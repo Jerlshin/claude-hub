@@ -26,10 +26,11 @@ Isolated macOS Python 3.13 baseline with mock upstream passed 223, skipped 1.
 
 ## Candidate results, 2026-12-28
 
-Local Python 3.13 on Apple silicon, isolated temporary homes, 233 passed and one skipped. See the [PR checks](https://github.com/Jerlshin/claude-hub/pull/3/checks) for each OS and Python combination.
+Local Python 3.13 on Apple silicon, isolated temporary homes, 237 passed and one skipped. See the [PR checks](https://github.com/Jerlshin/claude-hub/pull/3/checks) for each OS and Python combination.
 
 | Area | Observed | Boundary |
 |---|---|---|
+| Credentials | Both launchers bind the setup credential at launch. Late rejection and status events leave its replacement eligible. A native login failure stays separate and recovers after observed success. The status line distinguishes reset from measured zero. | Native refresh, revocation notices and the identity behind an interactive login depend on Claude Code. |
 | Selection | Six synthetic profiles, fixed-clock weekly and Fable resets, missing short window, zero, stale, expired, a busy expiring account and simultaneous admissions. A simulated wait admitted only after reset. | The 96% ceiling includes reserves. A previous profile can win close decisions. No guarantee about the next request size. |
 | Files and children | Real harmless child survived an executed mock-client fork. Original PID, transcript, task and scratch file bytes stayed intact. The child received no migration commands. New client had the expected cwd, task ID, tmp root and requested fork flags. Conflict, late append and backup tests pass. | Native fork creation, custom task lists and actual daemon adoption depend on Claude Code. |
 | Loopback | Same slot, session UUID and process with successful SSE bodies from two synthetic accounts. The second UUID stayed on the original account. A dropped reused POST reached upstream once, a broken chunked response delivered four bytes, 529 and transient 429 stopped. | No production subscription routing. No automatic retry after uncertain acceptance. Native client retries are outside hub control. |

@@ -184,12 +184,15 @@ export CLAUDE_CODE_TMPDIR="$SHARED_TMP"
 export CLAUDE_ACCOUNT_PROFILE="$ACCOUNT"
 
 # Always clear inherited global CLAUDE_CODE_OAUTH_TOKEN so no shell env var can hijack profiles
-unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_HUB_SLOT ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_HUB_SETUP_FP CLAUDE_HUB_SLOT ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
 
 # Inject profile's 1-year oauth_token unless Keychain or auth-management command requested
 TOKEN_FILE="$PROFILE_DIR/oauth_token"
 SKIP_TOKEN=0
-if [ "$USE_KEYCHAIN" = "keychain" ] || [ "$USE_KEYCHAIN" = "login" ]; then
+case "$USE_KEYCHAIN" in
+  [Kk][Ee][Yy][Cc][Hh][Aa][Ii][Nn]|[Ll][Oo][Gg][Ii][Nn]) USE_KEYCHAIN=keychain ;;
+esac
+if [ "$USE_KEYCHAIN" = "keychain" ]; then
   SKIP_TOKEN=1
 elif [ "${1:-}" = "setup-token" ]; then
   SKIP_TOKEN=1
@@ -200,7 +203,17 @@ fi
 export CLAUDE_HUB_AUTH_SOURCE=login
 if [ "$SKIP_TOKEN" -eq 0 ] && [ -s "$TOKEN_FILE" ]; then
   CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
-  export CLAUDE_CODE_OAUTH_TOKEN
+  # Bind later hook readings to this launch even if a token is replaced mid-run.
+  # Use the same short fingerprint as Python. The token never enters argv.
+  if [ -x /usr/bin/sha256sum ]; then
+    digest="$(printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | /usr/bin/sha256sum)"
+  elif [ -x /usr/bin/shasum ]; then
+    digest="$(printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | /usr/bin/shasum -a 256)"
+  else
+    digest=""
+  fi
+  CLAUDE_HUB_SETUP_FP="$(printf '%.12s' "$digest")"
+  export CLAUDE_HUB_SETUP_FP CLAUDE_CODE_OAUTH_TOKEN
   export CLAUDE_HUB_AUTH_SOURCE=setup
 fi
 

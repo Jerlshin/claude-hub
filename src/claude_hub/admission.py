@@ -85,7 +85,8 @@ def observe(db, name, generation, limits, now):
         if not unavailable and (pct is None or pct < 0):
             continue
         prev = db.execute(
-            "SELECT * FROM windows WHERE account=? AND name=?", (name, key)
+            "SELECT * FROM windows WHERE account=? AND name=? AND generation=?",
+            (name, key, generation),
         ).fetchone()
         delta = 0
         if prev and prev["generation"] == generation:
@@ -267,7 +268,11 @@ def decide(
             ):
                 key = r["name"]
                 if key == "auth":
-                    blocked = f"run claude-hub token {name}"
+                    blocked = (
+                        f"run claude-hub token {name}"
+                        if fp
+                        else f"run claude-hub launch {name} --login auth login"
+                    )
                     continue
                 if r["seen"] >= (by_key.get(key, {}).get("observed") or 0):
                     by_key[key] = window(
