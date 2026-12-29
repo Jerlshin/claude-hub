@@ -1472,14 +1472,14 @@ export class HubCoordinator extends DurableObject<Env> {
 
     // 1. Bootstrap a workspace & enroll first device (authenticated by HUB_BOOTSTRAP_SECRET)
     if (request.method === "POST" && path === "/v1/workspaces/bootstrap") {
-      const configuredSecret = this.env.HUB_BOOTSTRAP_SECRET;
+      const configuredSecret = (this.env.HUB_BOOTSTRAP_SECRET || "").trim();
       if (!configuredSecret) {
         return jsonResponse(
           { error: "SERVER_UNCONFIGURED", message: "Set HUB_BOOTSTRAP_SECRET via `wrangler secret put`." },
           503,
         );
       }
-      const provided = request.headers.get("X-Claude-Hub-Bootstrap") || "";
+      const provided = (request.headers.get("X-Claude-Hub-Bootstrap") || "").trim();
       if (!timingSafeEqual(provided, configuredSecret)) {
         return jsonResponse({ error: "UNAUTHORIZED", message: "Invalid bootstrap secret." }, 401);
       }

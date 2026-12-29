@@ -1015,11 +1015,14 @@ class CloudSyncDaemon:
                             t.cancel()
                         with contextlib.suppress(Exception):
                             await asyncio.gather(*pending, return_exceptions=True)
+                        first_exc: BaseException | None = None
                         for t in done:
                             if not t.cancelled():
                                 exc = t.exception()
-                                if exc is not None:
-                                    raise exc
+                                if exc is not None and first_exc is None:
+                                    first_exc = exc
+                        if first_exc is not None:
+                            raise first_exc
                     finally:
                         self._connected_event.clear()
                         self._ws = None
