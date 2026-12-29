@@ -9,9 +9,18 @@ from pathlib import Path
 
 from .admission import observe
 from .auth import token_fingerprint
+from .cloud_sync import is_cloud_sync_configured, notify_sync_daemon
 from .config import account_map, load_registry
-from .ledger import database, event, record_message, upsert_window
-from .models import sanitize_model_id
+from .identity import hash_project, local_to_global_map
+from .ledger import (
+    database,
+    enqueue_outbox,
+    event,
+    record_message,
+    upsert_global_window,
+    upsert_window,
+)
+from .models import PRICING_VERSION, estimate_message_cost, sanitize_model_id
 from .paths import locked, machine_id, resolve_home
 from .sessions import is_full_session_id
 from .statusline import _read_json, _write_settings, statusline_command
@@ -89,7 +98,19 @@ def _opt_nonneg_int(val):
     return val if type(val) is int and 0 <= val < 10**12 else None
 
 
-def ingest(db, path, session, account, project, now, start, *, machine=None):
+def ingest(
+    db,
+    path,
+    session,
+    account,
+    project,
+    now,
+    start,
+    *,
+    machine=None,
+    global_account_id=None,
+    cloud_on=False,
+):
     """Read only appended complete lines inside a monitored turn. Skip inherited fork history."""
     cursor = db.execute("SELECT * FROM offsets WHERE session=?", (session,)).fetchone()
     size = path.stat().st_size if path.is_file() else 0
@@ -136,10 +157,11 @@ def ingest(db, path, session, account, project, now, start, *, machine=None):
             c1 = _opt_nonneg_int(cc_detail.get("ephemeral_1h_input_tokens")) if isinstance(cc_detail, dict) else None
             out_detail = usage_obj.get("output_tokens_details")
             thinking_tok = _opt_nonneg_int(out_detail.get("thinking_tokens")) if isinstance(out_detail, dict) else None
-            record_message(
+            msg_key = record_message(
                 db,
                 message_id=key,
                 account=account,
+                global_account_id=global_account_id,
                 model=model,
                 session=session,
                 project=project,
@@ -154,6 +176,41 @@ def ingest(db, path, session, account, project, now, start, *, machine=None):
                 source="transcript",
                 now=now,
             )
+            if cloud_on and global_account_id:
+                cost_usd, _ = estimate_message_cost(
+                    model,
+                    input_tokens=counts[0],
+                    output_tokens=counts[1],
+                    cache_creation_tokens=counts[2],
+                    cache_read_tokens=counts[3],
+                    cache_5m_tokens=c5,
+                    cache_1h_tokens=c1,
+                )
+                enqueue_outbox(
+                    db,
+                    "analytics_message",
+                    {
+                        "msg_key": msg_key,
+                        "at": now,
+                        "global_account_id": global_account_id,
+                        "model": model,
+                        "session_id": session,
+                        "project_hash": hash_project(project),
+                        "machine_id": machine or "",
+                        "input_tokens": int(counts[0] or 0),
+                        "output_tokens": int(counts[1] or 0),
+                        "cache_creation": int(counts[2] or 0),
+                        "cache_read": int(counts[3] or 0),
+                        "cache_5m": int(c5 or 0),
+                        "cache_1h": int(c1 or 0),
+                        "thinking_tokens": int(thinking_tok or 0),
+                        "cost_usd": cost_usd,
+                        "pricing_version": PRICING_VERSION if cost_usd is not None else None,
+                        "source": "transcript",
+                    },
+                    urgency="batched",
+                    now=now,
+                )
         db.execute("UPDATE offsets SET pos=? WHERE session=?", (pos, session))
     return model
 
@@ -189,6 +246,9 @@ def capture(payload, *, status=False):
     transcript = Path(payload.get("transcript_path") or "").resolve()
     legacy = None
     mid = machine_id(home)
+    gid = local_to_global_map(reg, home).get(name)
+    cloud_on = is_cloud_sync_configured(home)
+    notify_cloud = False
     with database(home, write=True) as db:
         generation = "" if source == "login" else token_fingerprint(path)
         current = source != "setup" or bool(
@@ -210,6 +270,40 @@ def capture(payload, *, status=False):
                 if r["name"] in ("five_hour", "seven_day"):
                     values[r["name"] + "_pct"] = r["pct"]
                     values[r["name"] + "_reset"] = r["resets"]
+                    if gid and r["pct"] is not None:
+                        rec = upsert_global_window(
+                            db,
+                            global_account_id=gid,
+                            window_name=str(r["name"]),
+                            pct=float(r["pct"]),
+                            resets_at=r["resets"],
+                            status="rejected" if float(r["pct"]) >= 100.0 else "allowed",
+                            observed_at=now,
+                            source_machine=mid,
+                            now=now,
+                        )
+                        if cloud_on and rec.accepted:
+                            is_imm = rec.significant_change or rec.window.status == "rejected"
+                            enqueue_outbox(
+                                db,
+                                "quota_observation",
+                                {
+                                    "global_account_id": gid,
+                                    "window_name": rec.window.window_name,
+                                    "scope_id": rec.window.scope_id,
+                                    "pct": rec.window.pct,
+                                    "resets_at": rec.window.resets_at,
+                                    "status": rec.window.status,
+                                    "observed_at": rec.window.observed_at,
+                                    "confidence": rec.window.confidence,
+                                    "burn_rate": rec.window.burn_rate,
+                                    "source_machine": mid,
+                                },
+                                urgency="immediate" if is_imm else "batched",
+                                now=now,
+                            )
+                            if is_imm:
+                                notify_cloud = True
             if values:
                 legacy = AccountUsage(
                     account=name,
@@ -224,7 +318,21 @@ def capture(payload, *, status=False):
         if transcript.name == sid + ".jsonl" and transcript.is_relative_to(
             (Path(reg["shared_dir"]) / "projects").resolve()
         ):
-            model = ingest(db, transcript, sid, name, project, now, kind == "started", machine=mid) or model
+            model = (
+                ingest(
+                    db,
+                    transcript,
+                    sid,
+                    name,
+                    project,
+                    now,
+                    kind == "started",
+                    machine=mid,
+                    global_account_id=gid,
+                    cloud_on=cloud_on,
+                )
+                or model
+            )
         if kind != "status" or model:
             reason = failure(payload) if kind == "failed" else None
             if kind == "failed" and reason in ("expired", "revoked", "authentication") and current:
@@ -242,6 +350,21 @@ def capture(payload, *, status=False):
                     status="rejected",
                     machine=mid,
                 )
+                if cloud_on and gid:
+                    enqueue_outbox(
+                        db,
+                        "profile_auth",
+                        {
+                            "global_account_id": gid,
+                            "local_profile": name,
+                            "auth_status": reason,
+                            "auth_kind": auth_source,
+                            "machine_id": mid,
+                        },
+                        urgency="immediate",
+                        now=now,
+                    )
+                    notify_cloud = True
             if reason in ("expired", "revoked", "authentication") and not current:
                 reason += " (earlier or unverified credential)"
             if kind == "completed" and current:
@@ -255,6 +378,7 @@ def capture(payload, *, status=False):
                 db,
                 kind,
                 account=name,
+                global_account_id=gid,
                 session=sid,
                 model=model,
                 project=project,
@@ -263,6 +387,8 @@ def capture(payload, *, status=False):
                 machine=mid,
                 now=now,
             )
+    if notify_cloud:
+        notify_sync_daemon(home)
     if legacy:
         update_usage_cache({name: legacy.to_dict()}, home=home)
         record_usage_history([legacy], home=home)

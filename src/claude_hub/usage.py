@@ -619,6 +619,200 @@ def _record_from_cache_entry(entry: Any, *, cur_fp: str) -> AccountUsage | None:
         return None
 
 
+def _overlay_global_windows(
+    rec: AccountUsage | None,
+    account: str,
+    *,
+    cur_fp: str,
+    home: pathlib.Path | None,
+    now: float,
+    l2g: dict[str, str] | None = None,
+) -> AccountUsage | None:
+    """Reconcile synced cross-machine ``global_windows`` into an ``AccountUsage`` record.
+
+    Allows remote quota observations from another computer (even with a different setup token
+    fingerprint) to update local usage views and routing decisions without overwriting local
+    REVOKED verdicts.
+    """
+    if rec is not None and rec.status == "REVOKED":
+        return rec
+    try:
+        from .ledger import database, database_path
+        from .reconcile import QuotaWindowState, compute_reset_generation, reconcile_quota_window
+
+        if not database_path(home).is_file():
+            return rec
+        gid = (l2g or {}).get(account)
+        with database(home, write=False) as db:
+            if not gid:
+                row = db.execute(
+                    "SELECT global_account_id FROM account_identities WHERE local_profile=?",
+                    (account,),
+                ).fetchone()
+                gid = str(row["global_account_id"]) if row else None
+            if not gid:
+                return rec
+            gws = db.execute(
+                "SELECT * FROM global_windows WHERE global_account_id=?",
+                (gid,),
+            ).fetchall()
+    except Exception:
+        return rec
+
+    if not gws:
+        return rec
+
+    five_pct = rec.five_hour_pct if rec else None
+    five_reset = rec.five_hour_reset if rec else None
+    five_status = rec.five_hour_status if rec else None
+    seven_pct = rec.seven_day_pct if rec else None
+    seven_reset = rec.seven_day_reset if rec else None
+    seven_status = rec.seven_day_status if rec else None
+    model_wins = dict(rec.model_windows) if (rec and rec.model_windows) else {}
+    checked_at = rec.checked_at if rec else 0.0
+    source = rec.source if rec else "cloud-sync"
+    changed = False
+
+    for gw in gws:
+        wname = str(gw["window_name"])
+        g_obs = float(gw["observed_at"] or 0.0)
+        if wname == "five_hour":
+            ex = (
+                QuotaWindowState(
+                    global_account_id=gid,
+                    window_name="five_hour",
+                    pct=five_pct,
+                    resets_at=five_reset,
+                    reset_generation=compute_reset_generation(five_reset),
+                    status=five_status,
+                    observed_at=checked_at,
+                )
+                if (rec is not None and five_pct is not None)
+                else None
+            )
+            out = reconcile_quota_window(
+                ex,
+                global_account_id=gid,
+                window_name="five_hour",
+                scope_id=str(gw["scope_id"] or ""),
+                pct=_opt_float(gw["pct"]),
+                resets_at=_opt_float(gw["resets_at"]),
+                status=gw["status"],
+                observed_at=g_obs,
+                source_machine=str(gw["source_machine"] or "cloud"),
+                now=now,
+            )
+            if out.accepted:
+                five_pct = out.window.pct
+                five_reset = out.window.resets_at
+                five_status = out.window.status
+                if out.window.observed_at > checked_at:
+                    checked_at = out.window.observed_at
+                    source = f"cloud:{out.window.source_machine}" if out.window.source_machine else "cloud-sync"
+                changed = True
+        elif wname == "seven_day":
+            ex = (
+                QuotaWindowState(
+                    global_account_id=gid,
+                    window_name="seven_day",
+                    pct=seven_pct,
+                    resets_at=seven_reset,
+                    reset_generation=compute_reset_generation(seven_reset),
+                    status=seven_status,
+                    observed_at=checked_at,
+                )
+                if (rec is not None and seven_pct is not None)
+                else None
+            )
+            out = reconcile_quota_window(
+                ex,
+                global_account_id=gid,
+                window_name="seven_day",
+                scope_id=str(gw["scope_id"] or ""),
+                pct=_opt_float(gw["pct"]),
+                resets_at=_opt_float(gw["resets_at"]),
+                status=gw["status"],
+                observed_at=g_obs,
+                source_machine=str(gw["source_machine"] or "cloud"),
+                now=now,
+            )
+            if out.accepted:
+                seven_pct = out.window.pct
+                seven_reset = out.window.resets_at
+                seven_status = out.window.status
+                if out.window.observed_at > checked_at:
+                    checked_at = out.window.observed_at
+                    source = f"cloud:{out.window.source_machine}" if out.window.source_machine else "cloud-sync"
+                changed = True
+        elif wname.startswith("seven_day_"):
+            cur_mw = model_wins.get(wname) if isinstance(model_wins.get(wname), dict) else None
+            ex = (
+                QuotaWindowState(
+                    global_account_id=gid,
+                    window_name=wname,
+                    pct=_opt_float(cur_mw.get("pct")),
+                    resets_at=_opt_float(cur_mw.get("reset")),
+                    reset_generation=compute_reset_generation(_opt_float(cur_mw.get("reset"))),
+                    status=cur_mw.get("status"),
+                    observed_at=checked_at,
+                )
+                if cur_mw
+                else None
+            )
+            out = reconcile_quota_window(
+                ex,
+                global_account_id=gid,
+                window_name=wname,
+                scope_id=str(gw["scope_id"] or ""),
+                pct=_opt_float(gw["pct"]),
+                resets_at=_opt_float(gw["resets_at"]),
+                status=gw["status"],
+                observed_at=g_obs,
+                source_machine=str(gw["source_machine"] or "cloud"),
+                now=now,
+            )
+            if out.accepted:
+                model_wins[wname] = {
+                    "pct": out.window.pct,
+                    "reset": out.window.resets_at,
+                    "status": out.window.status,
+                    "scope_id": out.window.scope_id or None,
+                }
+                if out.window.observed_at > checked_at:
+                    checked_at = out.window.observed_at
+                changed = True
+
+    if not changed:
+        return rec
+
+    is_lim = (
+        five_status == "rejected"
+        or seven_status == "rejected"
+        or (five_pct is not None and five_pct >= 100.0 and (five_reset is None or five_reset > now))
+        or (seven_pct is not None and seven_pct >= 100.0 and (seven_reset is None or seven_reset > now))
+    )
+    status = "LIMITED" if is_lim else "OK"
+    return AccountUsage(
+        account=account,
+        status=status,
+        five_hour_pct=five_pct,
+        five_hour_reset=five_reset,
+        seven_day_pct=seven_pct,
+        seven_day_reset=seven_reset,
+        five_hour_status=five_status,
+        seven_day_status=seven_status,
+        unified_status="rejected" if is_lim else (rec.unified_status if rec else "allowed"),
+        unified_reset=rec.unified_reset if rec else None,
+        representative_claim=rec.representative_claim if rec else "",
+        retry_until=rec.retry_until if rec else None,
+        source=source,
+        checked_at=checked_at or now,
+        cached=True,
+        token_fp=cur_fp,
+        model_windows=model_wins,
+    )
+
+
 def get_cached_usage(
     account: str,
     config_dir: pathlib.Path,
@@ -626,17 +820,19 @@ def get_cached_usage(
     home: pathlib.Path | None = None,
     ttl: float | None = STATUS_CACHE_TTL_SECONDS,
 ) -> AccountUsage | None:
-    """Return the cached observation for ``account`` if it still belongs to the current token.
+    """Return the cached observation for ``account`` (reconciled with synced global windows).
 
     ``ttl`` bounds the observation's age for display freshness; ``ttl=None`` uses the scheduler's
     relevance rules instead (quota readings stay valid, errors age out; see
     :func:`usage_still_relevant`). Windows whose reset already passed are returned as reset, so a
     LIMITED entry whose cap has lifted comes back as OK instead of being dropped.
     """
-    rec = _record_from_cache_entry(load_usage_cache(home).get(account), cur_fp=token_fingerprint(config_dir))
+    now = time.time()
+    fp = token_fingerprint(config_dir)
+    rec = _record_from_cache_entry(load_usage_cache(home).get(account), cur_fp=fp)
+    rec = _overlay_global_windows(rec, account, cur_fp=fp, home=home, now=now)
     if rec is None:
         return None
-    now = time.time()
     if ttl is None:
         if not usage_still_relevant(rec, now=now):
             return None
@@ -651,12 +847,19 @@ def load_cached_usage_map(
     home: pathlib.Path | None = None,
     now: float | None = None,
 ) -> dict[str, AccountUsage]:
-    """Newest cached observation per account (token-matched, relevance-filtered, resets applied)."""
+    """Newest cached observation per account (local + reconciled global windows, resets applied)."""
     cur = time.time() if now is None else now
     cache = load_usage_cache(home)
+    l2g: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        from .identity import local_to_global_map
+
+        l2g = local_to_global_map({"accounts": accounts}, home)
     out: dict[str, AccountUsage] = {}
     for acc in accounts:
-        rec = _record_from_cache_entry(cache.get(acc["name"]), cur_fp=token_fingerprint(pathlib.Path(acc["config_dir"])))
+        fp = token_fingerprint(pathlib.Path(acc["config_dir"]))
+        rec = _record_from_cache_entry(cache.get(acc["name"]), cur_fp=fp)
+        rec = _overlay_global_windows(rec, acc["name"], cur_fp=fp, home=home, now=cur, l2g=l2g)
         if rec is not None and usage_still_relevant(rec, now=cur):
             out[acc["name"]] = apply_elapsed_resets(rec, now=cur)
     return out
