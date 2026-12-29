@@ -18,7 +18,8 @@ from .auth import (
     read_token_meta,
     token_fingerprint,
 )
-from .ledger import database, event
+from .ledger import acquire_lease, database, event, upsert_window
+from .paths import machine_id
 from .usage import _opt_float, _parse_epoch, load_usage_cache
 
 BASE = ("five_hour", "seven_day")
@@ -99,9 +100,18 @@ def observe(db, name, generation, limits, now):
                 and now - prev["seen"] <= FRESH
             ):
                 delta = max(0, pct - prev["pct"]) if pct != prev["pct"] else prev["delta"]
-        db.execute(
-            "INSERT OR REPLACE INTO windows VALUES(?,?,?,?,?,?,?,?,?)",
-            (name, key, generation, pct, reset, now, "native statusline", delta, unavailable),
+        upsert_window(
+            db,
+            account=name,
+            name=key,
+            generation=generation,
+            pct=pct,
+            resets=reset,
+            seen=now,
+            source="native statusline",
+            delta=delta,
+            unavailable=unavailable,
+            status=item.get("status"),
         )
 
 
@@ -320,7 +330,15 @@ def decide(
         if reserve:
             db.execute("DELETE FROM leases WHERE until<=?", (now,))
             if best:
-                db.execute("INSERT INTO leases VALUES(?,?)", (best["account"], now + 30))
+                acquire_lease(
+                    db,
+                    account=best["account"],
+                    ttl=30.0,
+                    session=session,
+                    model=model or None,
+                    machine=machine_id(home),
+                    now=now,
+                )
                 event(
                     db,
                     "selected",
@@ -329,6 +347,7 @@ def decide(
                     project=project,
                     model=model or None,
                     reason=best["reason"],
+                    machine=machine_id(home),
                     now=now,
                 )
             else:
@@ -339,6 +358,7 @@ def decide(
                     project=project,
                     model=model or None,
                     reason=" / ".join(r["account"] + " " + r["reason"] for r in rows),
+                    machine=machine_id(home),
                     now=now,
                 )
     return dict(

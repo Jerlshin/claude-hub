@@ -1,6 +1,5 @@
-"""claude-hub: cross-platform multi-account infrastructure and seamless session handoff for Claude Code."""
-
-from __future__ import annotations
+"""claude-hub: Unified multi-account Claude Code orchestration, live routing, scheduling, sync, and analytics."""
 
 __all__ = ["__version__"]
-__version__ = "0.5.0"
+
+__version__ = "1.0.0"
