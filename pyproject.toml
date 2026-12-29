@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "claude-hub"
 dynamic = ["version"]
-description = "Local Claude Code profiles, quota-aware launches, session recovery and terminal usage history."
+description = "Unified multi-account Claude Code orchestration, live switching, quota scheduling, encrypted sync, and analytics."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -45,11 +45,14 @@ classifiers = [
   "Topic :: Software Development :: Build Tools",
   "Topic :: Utilities",
 ]
-dependencies = []
+dependencies = [
+  "cryptography>=43.0",
+]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
+  "hypothesis>=6.100",
   "ruff>=0.6,<1",
 ]
 

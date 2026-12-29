@@ -13,7 +13,11 @@
 #   3. Injects the profile's 1-year oauth_token only into the exec'd claude process,
 #      unless --keychain/--login, CLAUDE_AUTH_MODE=keychain, setup-token or auth login|logout is used.
 #   4. Sets CLAUDE_CODE_TMPDIR to a real (non-symlink) 0700 persistent shared scratchpad dir.
-#   5. Native permissions and routing by default.
+#   5. Routes API traffic through the local loopback `claude-hub` router by default (unless
+#      --direct, CLAUDE_HUB_PROXY=0, or an external ANTHROPIC_BASE_URL is configured) for
+#      zero-restart live account switching, proactive rotation, and reactive failover.
+#   6. Preserves native Claude Code permission checks unless --skip-permissions or
+#      CLAUDE_HUB_SKIP_PERMISSIONS=1 is explicitly set.
 set -eu
 
 if [ $# -lt 1 ]; then
@@ -88,7 +92,7 @@ router_pid_ok() {
 
 # Parse optional leading wrapper flags (--keychain, --direct, --safe-permissions, --skip-permissions)
 USE_KEYCHAIN="${CLAUDE_AUTH_MODE:-auto}"
-USE_PROXY="${CLAUDE_HUB_PROXY:-0}"
+USE_PROXY="${CLAUDE_HUB_PROXY:-1}"
 USE_SKIP_PERMS="${CLAUDE_HUB_SKIP_PERMISSIONS:-0}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -225,14 +229,10 @@ case "${1:-}" in
     ;;
 esac
 
-# Local loopback live-switching router (zero-restart account swap, proactive 96% rotation & 429 failover)
+# Local loopback live-switching router (zero-restart account swap, proactive rotation & 429/401 failover)
 # Respects external custom ANTHROPIC_BASE_URL, skips non-inference management commands, and
 # gracefully falls back to direct mode if the router cannot bind.
-SKIP_PROXY=1
-case "${CLAUDE_HUB_API_BASE:-}" in
-  http://127.0.0.1:*)
-    case "${CLAUDE_HUB_API_BASE##*:}" in ''|*[!0-9]*) ;; *) SKIP_PROXY=0 ;; esac ;;
-esac
+SKIP_PROXY=0
 if [ "$USE_PROXY" = "0" ] || [ "$USE_PROXY" = "false" ] || [ "$USE_PROXY" = "off" ] || [ "$USE_PROXY" = "no" ] || [ "$IS_MGMT_CMD" -eq 1 ]; then
   SKIP_PROXY=1
 fi
@@ -303,6 +303,9 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
     fi
     export ANTHROPIC_BASE_URL="http://127.0.0.1:${R_PORT}/r/${R_SEC}/${ACCOUNT}/${SLOT_ID}"
     export CLAUDE_HUB_SLOT="$SLOT_ID"
+    if [ -z "${CLAUDE_CODE_GATEWAY_HINT_HEADERS+x}" ]; then
+      export CLAUDE_CODE_GATEWAY_HINT_HEADERS=1
+    fi
   fi
 fi
 

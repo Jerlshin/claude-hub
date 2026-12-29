@@ -13,6 +13,7 @@ from .admission import decide, evaluate
 from .compat import console_keys
 from .config import load_registry
 from .ledger import database
+from .models import PRICING_SOURCE_URL, PRICING_VERSION, estimate_message_cost
 from .paths import resolve_home
 from .router import load_router_config
 from .sessions import collect_sessions, is_full_session_id
@@ -20,7 +21,7 @@ from .ui import truncate_text
 
 TABS = ("Sessions", "Accounts", "History", "Decisions")
 PERIODS = {"daily": "%Y-%m-%d", "weekly": "%Y-%m-%d", "monthly": "%Y-%m", "yearly": "%Y"}
-PRICING = "https://platform.claude.com/docs/en/about-claude/pricing"
+PRICING = PRICING_SOURCE_URL
 TOKENS = ("input", "output", "creation", "reads")
 
 
@@ -28,29 +29,68 @@ def history(home, period, group):
     if group not in ("account", "session", "project", "model"):
         raise ValueError("Invalid group")
     modifier = ",'-6 days','weekday 1'" if period == "weekly" else ""
-    with database(home) as db:
+    with database(home, write=False) as db:
         coverage = list(db.execute("SELECT min(at),max(at) FROM messages").fetchone())
-        rows = [
-            dict(r)
-            for r in db.execute(f"""
-         SELECT strftime('{PERIODS[period]}',at,'unixepoch'{modifier}) AS period, {group} AS label,
-         count(*) AS responses, sum(input) AS input, sum(output) AS output,
-         sum(creation) AS creation, sum(reads) AS reads,
-         sum(CASE WHEN rate IS NULL OR input IS NULL OR output IS NULL OR creation IS NULL OR reads IS NULL
-             THEN 1 ELSE 0 END) AS unpriced,
-         sum((input+output*5+creation*1.25+reads*0.1)*rate/1000000.0) AS estimate_usd
-         FROM (SELECT *,CASE WHEN model IN ('claude-sonnet-4-6','claude-sonnet-4-5') THEN 3
-         WHEN model IN ('claude-opus-4-8','claude-opus-4-7','claude-opus-4-6','claude-opus-4-5') THEN 5
-         WHEN model='claude-haiku-4-5' THEN 1 END AS rate FROM messages)
-         GROUP BY period,label ORDER BY period DESC,label""")
-        ]
+        raw_rows = db.execute(
+            f"SELECT strftime('{PERIODS[period]}',at,'unixepoch'{modifier}) AS period, "
+            f"{group} AS label, model, input, output, creation, reads, cache_5m, cache_1h, thinking "
+            "FROM messages ORDER BY at DESC"
+        ).fetchall()
+
+    buckets: dict[tuple[str | None, str | None], dict] = {}
+    for r in raw_rows:
+        key = (r["period"], r["label"])
+        b = buckets.setdefault(
+            key,
+            {
+                "period": r["period"],
+                "label": r["label"],
+                "responses": 0,
+                "input": 0,
+                "output": 0,
+                "creation": 0,
+                "reads": 0,
+                "thinking": 0,
+                "unpriced": 0,
+                "estimate_usd": 0.0,
+                "_any_priced": False,
+            },
+        )
+        b["responses"] += 1
+        b["input"] += int(r["input"] or 0)
+        b["output"] += int(r["output"] or 0)
+        b["creation"] += int(r["creation"] or 0)
+        b["reads"] += int(r["reads"] or 0)
+        b["thinking"] += int(r["thinking"] or 0)
+        usd, _ = estimate_message_cost(
+            r["model"],
+            input_tokens=r["input"],
+            output_tokens=r["output"],
+            cache_creation_tokens=r["creation"],
+            cache_read_tokens=r["reads"],
+            cache_5m_tokens=r["cache_5m"],
+            cache_1h_tokens=r["cache_1h"],
+        )
+        if usd is None:
+            b["unpriced"] += 1
+        else:
+            b["estimate_usd"] += usd
+            b["_any_priced"] = True
+
+    rows = []
+    for k in sorted(buckets, key=lambda x: (x[0] or "", x[1] or ""), reverse=True):
+        b = buckets[k]
+        any_priced = b.pop("_any_priced")
+        b["estimate_usd"] = b["estimate_usd"] if any_priced else None
+        rows.append(b)
     return dict(
         coverage_utc_epoch=coverage,
         period=period,
         group=group,
         rows=rows,
         pricing=PRICING,
-        estimate="API equivalent only, standard 5-minute writes, priced observations only",
+        pricing_version=PRICING_VERSION,
+        estimate="API equivalent only (distinct from subscription charges); priced observations only",
     )
 
 
@@ -309,19 +349,20 @@ def command(args):
         data = history(home, args.period, args.group)
         lines = report_lines(data)
     else:
-
-        def load():
-            current = snapshot(home, load_registry(home), args.model)
-            return [
-                current["sessions"],
-                current["capacity"]["accounts"],
-                history(home, args.period, "account")["rows"],
-                current["events"],
-            ]
-
         if args.cmd == "tui" and sys.stdout.isatty() and sys.stdin.isatty() and not args.json:
-            tui(load)
-            return 0
+            from .tui import TUI_TABS, run_tui
+
+            tab_arg = str(getattr(args, "tab", "overview") or "overview").lower()
+            tab_idx = next((i for i, t in enumerate(TUI_TABS) if t.lower().startswith(tab_arg)), 0)
+            return run_tui(
+                home,
+                initial_tab=tab_idx,
+                initial_range=str(getattr(args, "range", "7d") or "7d"),
+                refresh_interval=float(getattr(args, "interval", 5.0) or 5.0),
+                model=str(getattr(args, "model", "") or ""),
+                color_mode=str(getattr(args, "color", "auto") or "auto"),
+                ascii_mode=True if getattr(args, "ascii", False) else None,
+            )
         data = snapshot(home, load_registry(home), args.model)
         lines = dashboard(data)
     if args.json:

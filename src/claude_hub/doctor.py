@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from claude_hub import __version__
-from claude_hub.auth import ProbeResult, probe_accounts_concurrent
+from claude_hub.auth import ProbeResult, audit_all_accounts_auth, probe_accounts_concurrent
 from claude_hub.compat import (
     IS_WINDOWS,
     current_uid,
@@ -25,6 +25,8 @@ from claude_hub.compat import (
     same_path,
 )
 from claude_hub.config import detect_hub_command
+from claude_hub.ledger import SCHEMA_VERSION, db_integrity_check
+from claude_hub.machine_sync import sync_status
 from claude_hub.paths import (
     account_wrapper_path,
     bin_dir,
@@ -425,14 +427,63 @@ def run_doctor(
                 "WARN",
                 "router",
                 f"Running router is v{rst.get('version') or '?'} but claude-hub is v{__version__} "
-                "(finish legacy sessions and stop it when idle)",
+                "(run `claude-router upgrade` or stop it when idle)",
             )
     else:
         add(
             "PASS",
             "router",
-            "Native mode. No local router required.",
+            "Live router in standby (starts automatically on routed launches; use `--direct` to bypass).",
         )
+
+    # 7b. SQLite durable ledger integrity
+    try:
+        ok_db, db_msg = db_integrity_check(h)
+        if ok_db:
+            add("PASS", "ledger", f"SQLite ledger v{SCHEMA_VERSION} integrity OK (WAL mode)")
+        else:
+            add("FAIL", "ledger", f"SQLite ledger integrity error: {db_msg}")
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "ledger", f"Could not inspect SQLite ledger: {exc}")
+
+    # 7c. Authentication lifecycle & cross-account credential contamination audit
+    try:
+        audits, contamination = audit_all_accounts_auth(reg, home=h)
+        dup_contam = [c for c in contamination if c.get("kind") == "duplicate_token"]
+        expiring = [a for a in audits if a.state == "EXPIRING_SOON"]
+        expired = [a for a in audits if a.state == "EXPIRED"]
+        if dup_contam:
+            names = ", ".join(c["message"] for c in dup_contam)
+            add("FAIL", "auth", f"Cross-account credential contamination detected: {names}")
+        elif expired:
+            names = ", ".join(a.account for a in expired)
+            add("WARN", "auth", f"Expired setup-token(s): {names} (run `claude-hub token <account>`)")
+        elif expiring:
+            names = ", ".join(f"{a.account} ({a.days_remaining}d)" for a in expiring)
+            add("WARN", "auth", f"Setup-token expiring soon: {names}")
+        else:
+            add("PASS", "auth", f"Credential isolation verified across {len(audits)} account(s)")
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "auth", f"Auth lifecycle check failed: {exc}")
+
+    # 7d. Cross-machine encrypted sync status
+    try:
+        sst = sync_status(h)
+        if sst.get("configured"):
+            tpath = pathlib.Path(str(sst.get("target") or ""))
+            if not tpath.is_dir():
+                add("WARN", "sync", f"Sync store missing: {short_path(str(tpath), h)}")
+            else:
+                peers_n = len(sst.get("peers") or [])
+                add(
+                    "PASS",
+                    "sync",
+                    f"Encrypted {sst.get('backend')} sync configured ({peers_n} peer(s), key {sst.get('key_id')})",
+                )
+        else:
+            add("INFO", "sync", "Cross-machine sync not configured (optional: `claude-hub sync init <dir>`)")
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "sync", f"Sync status check failed: {exc}")
 
     # 8. Shell integration
     if IS_WINDOWS:

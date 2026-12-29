@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 
 from claude_hub.compat import (
@@ -125,6 +126,25 @@ def resolve_home() -> pathlib.Path:
 
 def shared_dir(home: pathlib.Path | None = None) -> pathlib.Path:
     return (home or resolve_home()) / ".claude-shared"
+
+
+def local_dir(home: pathlib.Path | None = None) -> pathlib.Path:
+    """Strictly machine-local private directory (SQLite ledger, machine-id, sync key, locks)."""
+    return shared_dir(home) / "local"
+
+
+def machine_id(home: pathlib.Path | None = None) -> str:
+    """Return this machine's stable random identifier (0600, created once, never synced as a secret)."""
+    base = local_dir(home)
+    ensure_private_real_dir(base)
+    mp = base / "machine-id"
+    if mp.is_file():
+        val = mp.read_text(encoding="utf-8", errors="ignore").strip()
+        if re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", val):
+            return val
+    mid = uuid.uuid4().hex[:16]
+    atomic_write_text(mp, mid + "\n", mode=0o600)
+    return mid
 
 
 def bin_dir(home: pathlib.Path | None = None) -> pathlib.Path:

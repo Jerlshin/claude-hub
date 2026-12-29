@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from claude_hub.admission import Unavailable, decide, requested_model
+from claude_hub.admission import Unavailable, requested_model
 from claude_hub.auth import (
     is_quota_block_likely_stale,
     probe_accounts_concurrent,
@@ -31,12 +31,15 @@ from claude_hub.paths import (
     sync_legacy_session_tmp,
 )
 from claude_hub.router import (
+    VALID_ROUTING_POLICIES,
     clamp_threshold,
+    ensure_router_running,
     get_router_status,
     load_router_config,
     query_router_routes,
     router_request,
 )
+from claude_hub.scheduler import decide_schedule
 from claude_hub.sessions import (
     UUID_RE,
     ancestor_pids,
@@ -55,7 +58,6 @@ from claude_hub.sessions import (
 from claude_hub.usage import (
     DEFAULT_ROUTING_POLICY,
     DEFAULT_SWITCH_THRESHOLD,
-    VALID_ROUTING_POLICIES,
 )
 
 MIN_PREFIX_HEX = 6
@@ -107,6 +109,7 @@ class PoolPlan:
     notices: list[str] = field(default_factory=list)
     target_launcher: list[str] = field(default_factory=list)
     fork: bool = False
+    direct: bool = False
     decision: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -463,14 +466,25 @@ def pick_auto_target(
             blocked_from_jobs.add(acct)
 
     allowed = set(pool) if pool else None
-    candidates = [a for a in reg["accounts"] if a["name"] != source_account
-                  and (not allowed or a["name"] in allowed) and a["name"] not in blocked_from_jobs]
+    candidates = [
+        a
+        for a in reg["accounts"]
+        if a["name"] != source_account
+        and (not allowed or a["name"] in allowed)
+        and a["name"] not in blocked_from_jobs
+    ]
     if probe:
-        probe_accounts_concurrent(candidates,home=h)
-    result = decide(candidates,h,policy=eff_policy,threshold=eff_threshold,model=model)
-    if result["selected"]:
-        return result["selected"]
-    raise Unavailable(result)
+        probe_accounts_concurrent(candidates, home=h)
+    decision = decide_schedule(
+        candidates,
+        h,
+        policy=eff_policy,
+        threshold=eff_threshold,
+        model=model,
+    )
+    if decision.selected:
+        return decision.selected
+    raise Unavailable(decision.to_dict())
 
 
 def _merge_respawn_flags(respawn_flags: list[str], extra: list[str]) -> list[str]:
@@ -761,7 +775,8 @@ def build_live_switch_plan(
             f"`claude-handoff {short} --to {target_name} --stop-source`"
         )
         notices.append(
-            "Native sessions use direct authentication. Confirm the next response after resuming."
+            "Sessions launched via `claude-hub run` / `claude-pool` / `claude-<acct>` connect to the local "
+            "loopback router automatically and support instant zero-restart `claude-switch`."
         )
 
     return LiveSwitchPlan(
@@ -824,6 +839,7 @@ def build_pool_plan(
     bg: bool = False,
     attach: bool = False,
     safe_permissions: bool = False,
+    direct: bool = False,
     threshold: float | None = None,
     policy: str | None = None,
     probe: bool = False,
@@ -857,7 +873,7 @@ def build_pool_plan(
         bg = True
 
     if probe:
-        probe_accounts_concurrent(pool_accs,home=h)
+        probe_accounts_concurrent(pool_accs, home=h)
     notices: list[str] = []
     sess_cwd = cwd or os.getcwd()
     resume_sid: str | None = None
@@ -880,15 +896,27 @@ def build_pool_plan(
 
     if not os.path.isdir(sess_cwd):
         raise RuntimeError("Original working directory is missing. Restore it before resume.")
-    result = decide(pool_accs,h,model=requested_model(extra),policy=eff_policy,
-                    threshold=eff_threshold,reserve=reserve,session=resume_sid,project=sess_cwd)
-    if not result["selected"]:
+    decision = decide_schedule(
+        pool_accs,
+        h,
+        model=requested_model(extra),
+        policy=eff_policy,
+        threshold=eff_threshold,
+        dynamic_margin=bool(rcfg.get("dynamic_margin", True)) and threshold is None,
+        reserve=reserve,
+        session=resume_sid,
+        project=sess_cwd,
+    )
+    result = decision.to_dict()
+    if not decision.selected:
         raise Unavailable(result)
-    init_name = result["selected"]
+    init_name = decision.selected
     chosen = amap[init_name]
-    target_launcher = account_command(chosen,h)
-    target_wrapper = target_launcher[0] if len(target_launcher)==1 else f"claude-hub launch {init_name}"
+    target_launcher = account_command(chosen, h)
+    target_wrapper = target_launcher[0] if len(target_launcher) == 1 else f"claude-hub launch {init_name}"
     cmd: list[str] = list(target_launcher)
+    if direct:
+        cmd.append("--direct")
     if safe_permissions:
         cmd.append("--safe-permissions")
     if bg:
@@ -905,19 +933,27 @@ def build_pool_plan(
 
     env_overrides: dict[str, str] = {
         "CLAUDE_CODE_TMPDIR": reg["tmpdir"],
-        "CLAUDE_HUB_PROXY": "0",
+        "CLAUDE_HUB_PROXY": "0" if direct else "1",
     }
     if pin_task_list and resume_sid:
         env_overrides["CLAUDE_CODE_TASK_LIST_ID"] = resume_sid
 
-    notices.insert(0,"Native session. Admission applies at launch only. Use handoff to change profiles.")
+    pool_label = "all accounts" if all_mode else ", ".join(pool_names)
+    if direct:
+        notices.insert(0, "Direct session (--direct). Admission applies at launch only; use handoff to switch.")
+    else:
+        notices.insert(
+            0,
+            f"Unified live pool active ({pool_label}) — request-boundary switching via `{eff_policy}` "
+            f"scheduler (base ceiling {int(round(eff_threshold))}%, shells & monitors stay alive).",
+        )
     if fork_resume:
         notices.append("Partial continuity. New ID and scratchpad. Live children remain on the original process.")
 
     return PoolPlan(
         initial_account=init_name,
         initial_email=str(chosen.get("email") or ""),
-        selection_reason=result["reason"],
+        selection_reason=decision.reason or eff_policy,
         decision=result,
         pool_accounts=[] if all_mode else pool_names,
         all_accounts_mode=all_mode,
@@ -935,6 +971,7 @@ def build_pool_plan(
         notices=notices,
         target_launcher=target_launcher,
         fork=fork_resume,
+        direct=direct,
     )
 
 
@@ -1056,7 +1093,7 @@ def _start_bg_and_attach(
 
 
 def execute_pool(plan: PoolPlan, reg: dict[str, Any], *, home: pathlib.Path | None = None) -> int:
-    """Start the chosen native profile. Never register a speculative route."""
+    """Start router (unless --direct), register the pooled slot, and launch Claude Code."""
     h = home or resolve_home()
     if plan.resume_session_id:
         sync_legacy_session_tmp(pathlib.Path(reg["tmpdir"]), plan.resume_session_id, plan.cwd)
@@ -1066,6 +1103,35 @@ def execute_pool(plan: PoolPlan, reg: dict[str, Any], *, home: pathlib.Path | No
     env.update(plan.env_overrides)
     if plan.safe_permissions:
         env["CLAUDE_HUB_SKIP_PERMISSIONS"] = "0"
+
+    use_proxy = not plan.direct and env.get("CLAUDE_HUB_PROXY", "1").strip().lower() not in ("0", "false", "off", "no")
+    if use_proxy:
+        ensure_router_running(h, upgrade_stale=True)
+        stamp = int(time.time()) % 100000
+        if plan.bg:
+            slot_id = f"bgpool-{os.getpid()}-{stamp}"
+            slot_pid: int | None = None
+        else:
+            slot_id = f"p{os.getpid()}-pool-{stamp}"
+            slot_pid = os.getpid()
+        router_request(
+            h,
+            "POST",
+            "/_hub/register",
+            {
+                "slot": slot_id,
+                "initial_account": plan.initial_account,
+                "pid": slot_pid,
+                "cwd": target_cwd,
+                "session_id": plan.resume_session_id or "",
+                "pooled": True,
+                "pool_accounts": plan.pool_accounts or None,
+                "switch_threshold": plan.switch_threshold,
+                "policy": plan.policy,
+            },
+            timeout=3.0,
+        )
+        env["CLAUDE_HUB_SLOT_FOR_EXEC"] = slot_id
 
     os.chdir(target_cwd)
     launcher = plan.target_launcher or [plan.target_wrapper]
@@ -1440,9 +1506,16 @@ def execute_handoff(plan: HandoffPlan, reg: dict[str, Any], *, home: pathlib.Pat
 
     if plan.stop_source:
         target = account_map(reg)[plan.target_account]
-        check = decide([target],h,session=plan.session_id,model=requested_model(plan.command),threshold=99)
-        if not check["selected"]:
-            raise Unavailable(check)
+        check = decide_schedule(
+            [target],
+            h,
+            session=plan.session_id,
+            model=requested_model(plan.command),
+            threshold=99,
+            dynamic_margin=False,
+        )
+        if not check.selected:
+            raise Unavailable(check.to_dict())
         projects = pathlib.Path(reg["shared_dir"])/"projects"
         if not any(f.is_file() and f.stat().st_size for f in projects.glob(f"*/{plan.session_id}.jsonl")):
             raise RuntimeError("No shared transcript found. Source left running.")

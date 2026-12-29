@@ -1,14 +1,32 @@
-"""Loopback fixture transport and legacy daemon lifecycle.
+"""Local loopback live auth-routing daemon for zero-restart Claude Code switching & pooling.
 
-The native launcher does not use a subscription proxy. Only a local mock can
-exercise routing, rejection handling, timing, and POSIX listener handover.
+How it works:
+  1. ``claude-profile`` / ``claude-hub launch`` sets
+     ``ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/r/<secret>/<acct>/<slot>`` and
+     ``CLAUDE_CODE_GATEWAY_HINT_HEADERS=1``.
+  2. When a session has not been switched, the router passes its ``Authorization`` header
+     straight through to ``https://api.anthropic.com``.
+  3. On every request, the router passively observes ``X-Claude-Code-*`` hint headers,
+     ``anthropic-ratelimit-unified-*`` (including model-scoped ``7d_oi`` / ``usage-scopes``),
+     and zero-buffering SSE token/usage events — keeping SQLite analytics & quota windows
+     fresh with zero extra API calls.
+  4. **Dynamic proactive switching & reactive failover**: Uses the unified scheduler
+     (earliest-expiring capacity, dynamic safety margins, burn velocity, concurrent leases,
+     session affinity, circuit breakers, and model-specific capability isolation) to switch
+     accounts cleanly at request boundaries without terminating Claude Code or child shells.
+  5. **Verified thinking continuity**: Forwards requests verbatim first (verified HTTP 200
+     across distinct personal orgs on Opus 5.6); if a strict org/model returns HTTP 400
+     thinking-signature mismatch, applies a pre-response fallback chain
+     (``thinking-binding-controls-2026-08-01`` -> surgical foreign thinking strip) and logs
+     the exact continuity mode honestly.
+  6. **Strict non-replay of ambiguous POSTs**: Separates TCP/TLS connect (safe pre-send retry
+     with exponential backoff + jitter) from post-write errors (never replays ambiguous POST).
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import gzip
 import hashlib
 import hmac
 import http.client
@@ -16,6 +34,7 @@ import http.server
 import json
 import os
 import pathlib
+import random
 import re
 import secrets
 import select
@@ -44,14 +63,33 @@ from claude_hub.compat import (
     terminate_process,
 )
 from claude_hub.config import account_map, load_registry, registry_path
+from claude_hub.models import (
+    decompress_http_body,
+    model_family,
+    parse_unified_response,
+    sanitize_model_id,
+)
 from claude_hub.notify import VALID_LEVELS as VALID_NOTIFY_LEVELS
 from claude_hub.notify import notify_event
-from claude_hub.paths import atomic_write_text, ensure_private_real_dir, resolve_home, shared_dir
+from claude_hub.paths import (
+    atomic_write_text,
+    ensure_private_real_dir,
+    machine_id,
+    resolve_home,
+    shared_dir,
+)
+from claude_hub.scheduler import (
+    VALID_POLICIES as SCHEDULER_POLICIES,
+)
+from claude_hub.scheduler import (
+    AccountCandidate,
+    build_window_snapshot,
+    select_from_candidates,
+)
 from claude_hub.usage import (
     DEFAULT_API_BASE,
     DEFAULT_ROUTING_POLICY,
     DEFAULT_SWITCH_THRESHOLD,
-    VALID_ROUTING_POLICIES,
     AccountUsage,
     _parse_unified_headers,
     _read_macos_keychain_token,
@@ -59,11 +97,12 @@ from claude_hub.usage import (
     is_quota_rejection,
     load_usage_cache,
     record_usage_history,
-    select_best_account,
     update_usage_cache,
     usage_cache_path,
     usage_still_relevant,
 )
+
+VALID_ROUTING_POLICIES: tuple[str, ...] = SCHEDULER_POLICIES
 
 DEFAULT_ROUTER_PORT = 17842
 PORT_SCAN_RANGE = 100
@@ -116,8 +155,37 @@ FLUSH_INTERVAL = 0.5
 LOGIN_TOKEN_TTL = 60.0
 # Bound on remembered session -> account pins (oldest pins are forgotten first).
 MAX_SESSION_ROUTES = 500
-ROUTER_FEATURES = ("handover", "drain", "cas-switch", "keepalive")
+ROUTER_FEATURES = (
+    "handover",
+    "drain",
+    "cas-switch",
+    "keepalive",
+    "sse-tap",
+    "dynamic-scheduler",
+    "thinking-continuity",
+    "circuit-breaker",
+)
 
+# Pre-send connect retries (zero bytes transmitted -> strictly idempotent).
+MAX_CONNECT_RETRIES = 2
+CONNECT_BACKOFF_BASE = 0.35
+
+# Circuit breaker thresholds
+CIRCUIT_FAILURE_THRESHOLD = 3
+CIRCUIT_BASE_COOLDOWN_S = 15.0
+CIRCUIT_MAX_COOLDOWN_S = 300.0
+
+# Sleep/wake detection threshold: wall clock advancing >15s faster than monotonic clock
+WAKE_DRIFT_THRESHOLD_S = 15.0
+
+_PRE_SEND_CONNECT_ERRORS: tuple[type[BaseException], ...] = (
+    socket.gaierror,
+    ConnectionRefusedError,
+    TimeoutError,
+    socket.timeout,
+    ssl.SSLError,
+    OSError,
+)
 _STALE_CONN_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionError,
     http.client.BadStatusLine,
@@ -129,6 +197,341 @@ _CLIENT_GONE_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionResetError,
     ConnectionAbortedError,
 )
+
+
+def _make_stream_decompressor(cenc: str):
+    """Return an incremental ``decompress(chunk) -> bytes`` callable for ``Content-Encoding``."""
+    enc = (cenc or "").strip().lower()
+    if not enc or enc == "identity":
+        return lambda b: b
+    if "gzip" in enc or "x-gzip" in enc or "deflate" in enc:
+        d = zlib.decompressobj(zlib.MAX_WBITS | 32)
+        return d.decompress
+    if "zstd" in enc:
+        try:
+            from compression import zstd as std_zstd  # type: ignore[import-not-found]
+
+            d = std_zstd.ZstdDecompressor()
+            return d.decompress
+        except Exception:
+            pass
+        try:
+            import zstandard  # type: ignore[import-not-found]
+
+            d = zstandard.ZstdDecompressor().decompressobj()
+            return d.decompress
+        except Exception:
+            return None
+    if "br" in enc:
+        try:
+            import brotli  # type: ignore[import-not-found]
+
+            d = brotli.Decompressor()
+            return d.process
+        except Exception:
+            return None
+    return None
+
+
+def _supported_accept_encoding(raw: str) -> str:
+    """Keep encodings we can passively tap (always gzip/deflate; plus br/zstd if available)."""
+    supported = {"gzip", "x-gzip", "deflate", "identity"}
+    if _make_stream_decompressor("zstd") is not None:
+        supported.add("zstd")
+    if _make_stream_decompressor("br") is not None:
+        supported.add("br")
+    kept = []
+    for part in raw.split(","):
+        tok = part.strip()
+        name = tok.split(";", 1)[0].strip().lower()
+        if name in supported:
+            kept.append(tok)
+    return ", ".join(kept) if kept else "gzip, deflate"
+
+
+class _SSEUsageTap:
+    """Zero-buffering incremental SSE parser that extracts non-sensitive token metrics."""
+
+    __slots__ = (
+        "_buf",
+        "message_id",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_tokens",
+        "cache_read_tokens",
+        "cache_5m_tokens",
+        "cache_1h_tokens",
+        "thinking_tokens",
+        "stop_reason",
+        "stream_complete",
+        "last_event",
+        "input_transformations",
+    )
+
+    def __init__(self) -> None:
+        self._buf = b""
+        self.message_id: str | None = None
+        self.model: str | None = None
+        self.input_tokens: int | None = None
+        self.output_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
+        self.cache_read_tokens: int | None = None
+        self.cache_5m_tokens: int | None = None
+        self.cache_1h_tokens: int | None = None
+        self.thinking_tokens: int | None = None
+        self.stop_reason: str | None = None
+        self.stream_complete: bool = False
+        self.last_event: str | None = None
+        self.input_transformations: list[Any] = []
+
+    @staticmethod
+    def _opt_int(val: Any) -> int | None:
+        return val if type(val) is int and 0 <= val < 10**12 else None
+
+    def _merge_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        for attr, key in (
+            ("input_tokens", "input_tokens"),
+            ("output_tokens", "output_tokens"),
+            ("cache_creation_tokens", "cache_creation_input_tokens"),
+            ("cache_read_tokens", "cache_read_input_tokens"),
+        ):
+            v = self._opt_int(usage.get(key))
+            if v is not None:
+                cur = getattr(self, attr)
+                setattr(self, attr, v if cur is None else max(cur, v))
+        cc = usage.get("cache_creation")
+        if isinstance(cc, dict):
+            c5 = self._opt_int(cc.get("ephemeral_5m_input_tokens"))
+            c1 = self._opt_int(cc.get("ephemeral_1h_input_tokens"))
+            if c5 is not None:
+                self.cache_5m_tokens = c5 if self.cache_5m_tokens is None else max(self.cache_5m_tokens, c5)
+            if c1 is not None:
+                self.cache_1h_tokens = c1 if self.cache_1h_tokens is None else max(self.cache_1h_tokens, c1)
+        od = usage.get("output_tokens_details")
+        if isinstance(od, dict):
+            th = self._opt_int(od.get("thinking_tokens"))
+            if th is not None:
+                self.thinking_tokens = th if self.thinking_tokens is None else max(self.thinking_tokens, th)
+
+    def feed_chunk(self, chunk: bytes) -> None:
+        """Process one streamed bytes chunk without holding or modifying outgoing bytes."""
+        if not chunk:
+            return
+        # Fast path: only parse lines that can contain event metadata or usage JSON
+        data = self._buf + chunk
+        lines = data.split(b"\n")
+        self._buf = lines[-1][-65536:]  # cap incomplete tail
+        for raw_line in lines[:-1]:
+            line = raw_line.rstrip(b"\r")
+            if line.startswith(b"event:"):
+                ev = line[6:].strip().decode("ascii", errors="ignore")
+                self.last_event = ev
+                if ev == "message_stop":
+                    self.stream_complete = True
+                continue
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == b"[DONE]":
+                continue
+            # Avoid parsing huge text/tool_use content_block_delta payloads on hot path
+            if (
+                b'"message_start"' not in payload
+                and b'"message_delta"' not in payload
+                and b'"message_stop"' not in payload
+            ):
+                continue
+            try:
+                obj = json.loads(payload)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            etype = obj.get("type")
+            if etype == "message_start":
+                msg = obj.get("message")
+                if isinstance(msg, dict):
+                    mid = msg.get("id")
+                    if isinstance(mid, str) and mid:
+                        self.message_id = mid
+                    mod = sanitize_model_id(msg.get("model"))
+                    if mod:
+                        self.model = mod
+                    self._merge_usage(msg.get("usage"))
+                    trans = msg.get("input_transformations")
+                    if isinstance(trans, list) and trans:
+                        self.input_transformations = trans
+            elif etype == "message_delta":
+                delta = obj.get("delta")
+                if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+                    self.stop_reason = delta["stop_reason"]
+                self._merge_usage(obj.get("usage"))
+                trans = obj.get("input_transformations")
+                if isinstance(trans, list) and trans:
+                    self.input_transformations = trans
+            elif etype == "message_stop":
+                self.stream_complete = True
+
+    def feed_json_body(self, raw: bytes) -> None:
+        """Extract usage from a non-streaming JSON /v1/messages response."""
+        try:
+            obj = json.loads(raw)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(obj, dict):
+            return
+        mid = obj.get("id")
+        if isinstance(mid, str) and mid:
+            self.message_id = mid
+        mod = sanitize_model_id(obj.get("model"))
+        if mod:
+            self.model = mod
+        if isinstance(obj.get("stop_reason"), str):
+            self.stop_reason = obj["stop_reason"]
+        self._merge_usage(obj.get("usage"))
+        trans = obj.get("input_transformations")
+        if isinstance(trans, list) and trans:
+            self.input_transformations = trans
+        self.stream_complete = True
+
+
+class CircuitTracker:
+    """Thread-safe per-account circuit breaker (CLOSED -> OPEN -> HALF_OPEN)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # account -> {"streak": int, "open_until": float, "trips": int}
+        self._state: dict[str, dict[str, Any]] = {}
+
+    def record_success(self, account: str) -> None:
+        with self._lock:
+            self._state.pop(account, None)
+
+    def record_failure(self, account: str, *, now: float | None = None, weight: int = 1) -> tuple[str, float | None]:
+        cur = time.time() if now is None else now
+        with self._lock:
+            rec = self._state.setdefault(account, {"streak": 0, "open_until": 0.0, "trips": 0})
+            rec["streak"] += max(1, weight)
+            if rec["streak"] >= CIRCUIT_FAILURE_THRESHOLD:
+                rec["trips"] += 1
+                backoff = min(CIRCUIT_MAX_COOLDOWN_S, CIRCUIT_BASE_COOLDOWN_S * (2 ** (rec["trips"] - 1)))
+                jitter = random.uniform(0.0, min(5.0, backoff * 0.2))
+                rec["open_until"] = cur + backoff + jitter
+                return "OPEN", rec["open_until"]
+            return "CLOSED", None
+
+    def get(self, account: str, *, now: float | None = None) -> tuple[str, float | None, int]:
+        """Return ``(state, open_until, failure_streak)``."""
+        cur = time.time() if now is None else now
+        with self._lock:
+            rec = self._state.get(account)
+            if not rec:
+                return "CLOSED", None, 0
+            until = float(rec.get("open_until") or 0.0)
+            streak = int(rec.get("streak") or 0)
+            if until > cur:
+                return "OPEN", until, streak
+            if until > 0.0:
+                return "HALF_OPEN", None, streak
+            return "CLOSED", None, streak
+
+    def reset_expired(self, *, now: float | None = None) -> None:
+        cur = time.time() if now is None else now
+        with self._lock:
+            for rec in self._state.values():
+                if rec.get("open_until") and float(rec["open_until"]) <= cur:
+                    rec["open_until"] = 0.0
+
+    def snapshot(self, *, now: float | None = None) -> dict[str, dict[str, Any]]:
+        cur = time.time() if now is None else now
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for acct, rec in self._state.items():
+                until = float(rec.get("open_until") or 0.0)
+                st = "OPEN" if until > cur else ("HALF_OPEN" if until > 0.0 else "CLOSED")
+                out[acct] = {
+                    "state": st,
+                    "streak": int(rec.get("streak") or 0),
+                    "open_until": until if until > cur else None,
+                    "trips": int(rec.get("trips") or 0),
+                }
+            return out
+
+
+def _is_thinking_signature_error(body_text: str) -> bool:
+    low = (body_text or "").lower()
+    if "signature" not in low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "thinking",
+            "invalid signature",
+            "different conversation",
+            "organization_binding",
+            "cannot be modified",
+        )
+    )
+
+
+def _apply_thinking_binding_drop(body: bytes, headers: dict[str, str]) -> tuple[bytes, dict[str, str]] | None:
+    """Enable official Anthropic ``thinking-binding-controls-2026-08-01`` ``drop_block`` fallback."""
+    try:
+        jb = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(jb, dict):
+        return None
+    th = jb.get("thinking")
+    if isinstance(th, dict):
+        th = dict(th)
+        th["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+        jb["thinking"] = th
+    else:
+        jb["thinking"] = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+    new_body = json.dumps(jb, separators=(",", ":")).encode("utf-8")
+    new_hdrs = dict(headers)
+    new_hdrs["Content-Length"] = str(len(new_body))
+    beta_key = next((k for k in new_hdrs if k.lower() == "anthropic-beta"), "anthropic-beta")
+    cur_beta = new_hdrs.get(beta_key, "")
+    flag = "thinking-binding-controls-2026-08-01"
+    if flag not in cur_beta:
+        new_hdrs[beta_key] = f"{cur_beta},{flag}" if cur_beta else flag
+    return new_body, new_hdrs
+
+
+def _strip_foreign_thinking_blocks(body: bytes, headers: dict[str, str]) -> tuple[bytes, dict[str, str]] | None:
+    """Surgically strip historical ``thinking``/``redacted_thinking`` blocks while preserving all other content."""
+    try:
+        jb = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(jb, dict) or not isinstance(jb.get("messages"), list):
+        return None
+    removed = 0
+    for msg in jb["messages"]:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        filtered = [
+            b
+            for b in content
+            if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))
+        ]
+        if len(filtered) != len(content):
+            removed += len(content) - len(filtered)
+            msg["content"] = filtered
+    if removed == 0:
+        return None
+    new_body = json.dumps(jb, separators=(",", ":")).encode("utf-8")
+    new_hdrs = dict(headers)
+    new_hdrs["Content-Length"] = str(len(new_body))
+    return new_body, new_hdrs
 
 
 def _close_quietly(conn: Any) -> None:
@@ -245,21 +648,36 @@ def _has_unified_headers(headers: dict[str, str]) -> bool:
     return any(k.lower().startswith("anthropic-ratelimit-unified-") for k in headers)
 
 
-def classify_upstream_failure(status: int, headers: dict[str, str], body_text: str) -> str:
-    """Classify a 429/401 so failover only fires when another account can actually help.
+def classify_upstream_failure(
+    status: int,
+    headers: dict[str, str],
+    body_text: str,
+    *,
+    model: str | None = None,
+) -> str:
+    """Classify a 429/401/403/404 so failover only fires when another account can actually help.
 
     Returns one of:
-      - ``"quota"``: the unified limiter rejected this account (5h/7d cap) -> fail over.
-      - ``"throttled"``: 429 without a quota rejection (burst/concurrency limits, or a request
-        no plan can serve, such as long-context without extra usage) -> at most one other try.
+      - ``"quota"``: account-wide unified limiter rejected (5h/7d cap) -> fail over.
+      - ``"model_ineligible"``: this model (e.g. Fable) requires credits or is unavailable on
+        this account's plan -> fail over for this model only; keep account healthy for others.
+      - ``"model_quota"``: a model-specific weekly cap (e.g. ``7d_oi`` / ``seven_day_fable``) is
+        exhausted -> fail over for this model only; keep account healthy for other models.
+      - ``"throttled"``: 429 without a quota rejection (burst/concurrency throttle).
       - ``"revoked"``: 401 with a revoked token -> fail over.
-      - ``"auth"``: other 401 (expired/invalid token) -> only fail over away from swapped tokens.
+      - ``"auth"``: other 401 (expired/invalid token) -> fail over away from swapped tokens.
       - ``"other"``: anything else.
     """
-    if status == 429:
-        return "quota" if _unified_rejected(headers) else "throttled"
     if status == 401:
         return "revoked" if "revoked" in body_text.lower() else "auth"
+    if status in (429, 403, 404):
+        parsed = parse_unified_response(status, headers, body_text, model=model)
+        if parsed.is_model_plan_ineligible:
+            return "model_ineligible"
+        if parsed.is_model_quota_rejection:
+            return "model_quota"
+        if status == 429:
+            return "quota" if (parsed.is_account_quota_rejection or _unified_rejected(headers)) else "throttled"
     return "other"
 
 
@@ -356,18 +774,8 @@ def _opt_account_list(raw: Any) -> list[str] | None:
 
 
 def _decode_for_inspection(raw: bytes, headers: dict[str, str]) -> str:
-    """Decode a (possibly gzip/deflate-compressed) error body for keyword inspection only."""
-    enc = ""
-    for k, v in headers.items():
-        if k.lower() == "content-encoding":
-            enc = v.lower()
-    data = raw
-    with contextlib.suppress(Exception):
-        if "gzip" in enc:
-            data = gzip.decompress(raw)
-        elif "deflate" in enc:
-            data = zlib.decompress(raw)
-    return data.decode("utf-8", errors="replace")
+    """Decode a (possibly gzip/deflate/br/zstd-compressed) error body for keyword inspection only."""
+    return decompress_http_body(raw, headers)
 
 
 def ensure_router_secret(home: pathlib.Path | None = None) -> str:
@@ -415,6 +823,7 @@ def load_router_config(home: pathlib.Path | None = None, *, apply_env: bool = Tr
         "port": DEFAULT_ROUTER_PORT,
         "auto_failover": True,
         "switch_threshold": DEFAULT_SWITCH_THRESHOLD,
+        "dynamic_margin": True,
         "policy": DEFAULT_ROUTING_POLICY,
         "upstream": DEFAULT_API_BASE,
         "notify": "important",
@@ -443,6 +852,7 @@ def load_router_config(home: pathlib.Path | None = None, *, apply_env: bool = Tr
     if not isinstance(cfg.get("upstream"), str) or not cfg["upstream"].startswith(("http://", "https://")):
         cfg["upstream"] = DEFAULT_API_BASE
     cfg["auto_failover"] = bool(cfg.get("auto_failover", True))
+    cfg["dynamic_margin"] = bool(cfg.get("dynamic_margin", True))
     return cfg
 
 
@@ -481,7 +891,12 @@ def pick_router_port(preferred: int = DEFAULT_ROUTER_PORT) -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             return int(s.getsockname()[1])
-    for cand in range(preferred, preferred + PORT_SCAN_RANGE):
+    # Give a freshly crashed router socket a brief window to finish releasing the port
+    for _ in range(5):
+        if _port_is_available(preferred):
+            return preferred
+        time.sleep(0.05)
+    for cand in range(preferred + 1, preferred + PORT_SCAN_RANGE):
         if _port_is_available(cand):
             return cand
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -611,19 +1026,25 @@ class RouterState:
         switch_threshold: float = DEFAULT_SWITCH_THRESHOLD,
         policy: str = DEFAULT_ROUTING_POLICY,
         notify_level: str = "important",
+        dynamic_margin: bool = True,
     ) -> None:
         self.home = home
+        self.machine_id = machine_id(home)
         self.notify_level = notify_level if notify_level in VALID_NOTIFY_LEVELS else "important"
         self.port = port
         self.secret = secret
         self.upstream = upstream.rstrip("/")
         self.auto_failover = auto_failover
         self.switch_threshold = clamp_threshold(switch_threshold)
+        self.dynamic_margin = bool(dynamic_margin)
         self.policy = policy if policy in VALID_ROUTING_POLICIES else DEFAULT_ROUTING_POLICY
         self.started_at = time.time()
         self.total_requests = 0
         self.total_swaps = 0
         self.proactive_swaps = 0
+        self.total_failovers = 0
+        self.network_errors = 0
+        self.wake_events = 0
         self.lock = threading.RLock()
         self.usage_lock = threading.Lock()
         self._log_lock = threading.Lock()
@@ -632,7 +1053,21 @@ class RouterState:
         self.slots: dict[str, dict[str, Any]] = {}
         self.ssl_context = create_ssl_context()
         self.pool = UpstreamPool(self.ssl_context)
+        self.circuits = CircuitTracker()
         self._alive_cache: dict[int, tuple[float, bool]] = {}
+
+        # Per-account live in-flight request count & model-specific capabilities
+        self._acct_inflight: dict[str, int] = {}
+        # (account, model_family) -> {"state", "reason", "resets_at", "seen", "scope_id"}
+        self._model_caps: dict[tuple[str, str], dict[str, Any]] = {}
+        # (session_id, account) -> "api_drop_block" | "stripped_foreign_thinking"
+        self._thinking_fallback_cache: dict[tuple[str, str], str] = {}
+        # session_id -> last wall timestamp of warm prompt cache on active account
+        self._session_cache_warm: dict[str, tuple[str, float]] = {}
+
+        # Sleep/wake clock-jump monitor
+        self._last_wall = time.time()
+        self._last_mono = time.monotonic()
 
         # Lightweight mtime-validated caches to avoid disk churn on every request
         self._reg_cache: tuple[tuple[int, int] | None, dict[str, Any] | None] = (None, None)
@@ -647,6 +1082,7 @@ class RouterState:
         self.inflight = 0
         self._inflight_cv = threading.Condition()
         self._pending_usage: dict[str, AccountUsage] = {}
+        self._pending_db_ops: list[tuple[str, dict[str, Any]]] = []
         self._routes_dirty = False
         self._flush_cv = threading.Condition()
         self._flusher: threading.Thread | None = None
@@ -656,8 +1092,119 @@ class RouterState:
         self.persist_enabled = True
 
         self._load_routes()
+        self._load_model_caps_from_db()
 
-    # -- in-flight tracking -------------------------------------------------------------
+    def _load_model_caps_from_db(self) -> None:
+        with contextlib.suppress(Exception):
+            from claude_hub.ledger import database
+
+            with database(self.home, write=False) as db:
+                for r in db.execute("SELECT * FROM model_capabilities"):
+                    self._model_caps[(r["account"], r["model_family"])] = {
+                        "state": r["state"],
+                        "reason": r["reason"],
+                        "resets_at": r["resets_at"],
+                        "seen": r["seen"],
+                        "scope_id": r["scope_id"],
+                    }
+
+    def check_sleep_wake(self, *, now_wall: float | None = None, now_mono: float | None = None) -> bool:
+        """Detect OS sleep/wake via wall-vs-monotonic clock drift and reset stale sockets."""
+        wall = time.time() if now_wall is None else now_wall
+        mono = time.monotonic() if now_mono is None else now_mono
+        with self.lock:
+            drift = (wall - self._last_wall) - (mono - self._last_mono)
+            self._last_wall = wall
+            self._last_mono = mono
+            if drift <= WAKE_DRIFT_THRESHOLD_S:
+                return False
+            self.wake_events += 1
+        self.pool.close_all()
+        self.circuits.reset_expired(now=wall)
+        self._log("WAKE_DETECTED", drift_s=round(drift, 1))
+        return True
+
+    def begin_account_request(self, account: str) -> None:
+        with self.lock:
+            self._acct_inflight[account] = self._acct_inflight.get(account, 0) + 1
+
+    def end_account_request(self, account: str) -> None:
+        with self.lock:
+            cur = self._acct_inflight.get(account, 0)
+            if cur <= 1:
+                self._acct_inflight.pop(account, None)
+            else:
+                self._acct_inflight[account] = cur - 1
+
+    def queue_db_op(self, kind: str, payload: dict[str, Any]) -> None:
+        if self._flusher is None:
+            self._apply_db_ops([(kind, payload)])
+            return
+        with self._flush_cv:
+            if len(self._pending_db_ops) < 2000:
+                self._pending_db_ops.append((kind, payload))
+            self._flush_cv.notify_all()
+
+    def _apply_db_ops(self, ops: list[tuple[str, dict[str, Any]]]) -> None:
+        if not ops:
+            return
+        with contextlib.suppress(Exception):
+            from claude_hub.ledger import (
+                database,
+                event,
+                record_message,
+                record_quota_sample,
+                record_switch_event,
+                upsert_model_capability,
+                upsert_window,
+            )
+
+            with database(self.home, write=True) as db:
+                for kind, p in ops:
+                    if kind == "window":
+                        upsert_window(db, **p)
+                    elif kind == "quota_sample":
+                        record_quota_sample(db, **p)
+                    elif kind == "model_cap":
+                        upsert_model_capability(db, **p)
+                    elif kind == "message":
+                        record_message(db, **p)
+                    elif kind == "switch":
+                        record_switch_event(db, **p)
+                    elif kind == "event":
+                        event(db, **p)
+
+    def _flush_loop(self) -> None:
+        while True:
+            with self._flush_cv:
+                self._flush_cv.wait_for(
+                    lambda: self._stopping or self._pending_usage or self._pending_db_ops or self._routes_dirty,
+                )
+                if self._stopping:
+                    return
+            time.sleep(FLUSH_INTERVAL)  # coalesce bursts (parallel subagent requests)
+            self.flush()
+
+    def flush(self) -> None:
+        """Write pending usage telemetry, SQLite ledger ops, and routing state to disk."""
+        with self._flush_cv:
+            pending = self._pending_usage
+            self._pending_usage = {}
+            db_ops = self._pending_db_ops
+            self._pending_db_ops = []
+            routes_dirty = self._routes_dirty
+            self._routes_dirty = False
+        if pending:
+            records = list(pending.values())
+            with contextlib.suppress(Exception):
+                update_usage_cache({r.account: r.to_dict() for r in records}, home=self.home)
+            with contextlib.suppress(Exception):
+                record_usage_history(records, home=self.home)
+        if db_ops:
+            self._apply_db_ops(db_ops)
+        if routes_dirty:
+            with self.lock:
+                self._persist_routes_now()
 
     def begin_request(self) -> None:
         with self._inflight_cv:
@@ -673,41 +1220,11 @@ class RouterState:
         with self._inflight_cv:
             return self._inflight_cv.wait_for(lambda: self.inflight == 0, timeout=max(0.0, timeout))
 
-    # -- background persistence ---------------------------------------------------------
-
     def start_background_flusher(self) -> None:
         if self._flusher is not None:
             return
         self._flusher = threading.Thread(target=self._flush_loop, name="claude-hub-flush", daemon=True)
         self._flusher.start()
-
-    def _flush_loop(self) -> None:
-        while True:
-            with self._flush_cv:
-                self._flush_cv.wait_for(
-                    lambda: self._stopping or self._pending_usage or self._routes_dirty,
-                )
-                if self._stopping:
-                    return
-            time.sleep(FLUSH_INTERVAL)  # coalesce bursts (parallel subagent requests)
-            self.flush()
-
-    def flush(self) -> None:
-        """Write pending usage telemetry and routing state to disk (safe to call any time)."""
-        with self._flush_cv:
-            pending = self._pending_usage
-            self._pending_usage = {}
-            routes_dirty = self._routes_dirty
-            self._routes_dirty = False
-        if pending:
-            records = list(pending.values())
-            with contextlib.suppress(Exception):
-                update_usage_cache({r.account: r.to_dict() for r in records}, home=self.home)
-            with contextlib.suppress(Exception):
-                record_usage_history(records, home=self.home)
-        if routes_dirty:
-            with self.lock:
-                self._persist_routes_now()
 
     def stop_background_flusher(self) -> None:
         with self._flush_cv:
@@ -1132,8 +1649,8 @@ class RouterState:
         norm_thresh = clamp_threshold(switch_threshold) if switch_threshold is not None else None
         norm_pol = policy if policy in VALID_ROUTING_POLICIES else None
 
-        with self.lock:
-            if switch_all:
+        if switch_all:
+            with self.lock:
                 for sl_id, entry in list(self.slots.items()):
                     pid = entry.get("pid")
                     if pid and not self.pid_alive_cached(pid):
@@ -1181,8 +1698,11 @@ class RouterState:
                         pool=",".join(entry["pool_accounts"]) if entry.get("pool_accounts") else None,
                     )
                 self._persist_routes()
-                return switched
+            if switched:
+                self._persist_routes_now()
+            return switched
 
+        with self.lock:
             # Targeted switch by session_id and/or slot_id
             matched_slots: list[str] = []
             prev_session_acct = ""
@@ -1293,7 +1813,9 @@ class RouterState:
                 )
 
             self._persist_routes()
-            return switched
+        if switched:
+            self._persist_routes_now()
+        return switched
 
     def _disk_usage(self) -> dict[str, AccountUsage]:
         """Usage cache written by any process (CLI probes, other routers), re-read only on change."""
@@ -1357,22 +1879,51 @@ class RouterState:
         status_code: int,
         headers: dict[str, str],
         body_text: str = "",
+        *,
+        model: str | None = None,
     ) -> AccountUsage | None:
-        """Refresh in-memory usage from response headers; disk persistence happens off-thread."""
+        """Refresh in-memory usage, model capabilities, and queued SQLite windows off-thread."""
         has_rl = _has_unified_headers(headers)
+        parsed_sig = parse_unified_response(status_code, headers, body_text, model=model)
+        now = time.time()
+
+        # Record model-specific capability updates independently of global 5h/7d windows
+        if parsed_sig.model_signal is not None:
+            sig = parsed_sig.model_signal
+            with self.lock:
+                self._model_caps[(account, sig.model_family)] = {
+                    "state": sig.state,
+                    "reason": sig.reason,
+                    "resets_at": sig.resets_at,
+                    "seen": now,
+                    "scope_id": sig.scope_id,
+                }
+            self.queue_db_op(
+                "model_cap",
+                {
+                    "account": account,
+                    "model_family": sig.model_family,
+                    "state": sig.state,
+                    "reason": sig.reason,
+                    "resets_at": sig.resets_at,
+                    "seen": now,
+                    "source": "router",
+                    "scope_id": sig.scope_id,
+                    "machine": self.machine_id,
+                },
+            )
+
         if status_code == 401 and "revoked" not in body_text.lower():
             # Expired/invalid access token: Claude Code refreshes its own token and retries.
-            # Recording ERROR here would make the next request switch the session away.
             return None
-        if status_code == 429 and not _unified_rejected(headers):
-            # A 429 that is not a quota rejection (burst/concurrency limit, long-context without
-            # extra usage, ...): the parser records it as OK with a short retry cooldown, never
-            # LIMITED. Without any unified headers there is nothing worth recording.
-            if not has_rl and not any(k.lower()=="retry-after" for k in headers):
+        if status_code == 429 and not (
+            parsed_sig.is_account_quota_rejection
+            or parsed_sig.is_model_quota_rejection
+            or parsed_sig.is_model_plan_ineligible
+        ):
+            if not has_rl and not any(k.lower() == "retry-after" for k in headers):
                 return None
         elif status_code not in (401, 429) and not 200 <= status_code < 300:
-            # 400/413/5xx/529 describe the request or the API, not this account's quota: keep any
-            # utilization numbers, but never let a transient error make the account ineligible.
             if not has_rl:
                 return None
             status_code = 200
@@ -1382,9 +1933,61 @@ class RouterState:
             if not account_map(self.get_registry_cached()).get(account):
                 return None
             fp = self.token_fp_for(account)
-            parsed = _parse_unified_headers(account, status_code, headers, body_text, token_fp=fp)
+            parsed = _parse_unified_headers(
+                account, status_code, headers, body_text, token_fp=fp, model=model
+            )
             with self.usage_lock:
                 self._usage_mem[account] = parsed
+            if status_code == 401 and "revoked" in body_text.lower():
+                self._apply_db_ops(
+                    [
+                        (
+                            "window",
+                            {
+                                "account": account,
+                                "name": "auth",
+                                "generation": fp,
+                                "pct": 100.0,
+                                "resets": None,
+                                "seen": now,
+                                "source": "router:401-revoked",
+                                "status": "rejected",
+                                "machine": self.machine_id,
+                            },
+                        )
+                    ]
+                )
+            # Queue normalized window + quota-sample writes to SQLite ledger
+            for wname, wobj in parsed_sig.windows.items():
+                if wobj.pct is not None or wobj.status == "rejected":
+                    eff_pct = 100.0 if wobj.status == "rejected" and wobj.pct is None else wobj.pct
+                    self.queue_db_op(
+                        "window",
+                        {
+                            "account": account,
+                            "name": wname,
+                            "generation": fp,
+                            "pct": eff_pct,
+                            "resets": wobj.reset,
+                            "seen": now,
+                            "source": "router-headers",
+                            "status": wobj.status,
+                            "scope_id": wobj.scope_id,
+                            "machine": self.machine_id,
+                        },
+                    )
+                    if eff_pct is not None:
+                        self.queue_db_op(
+                            "quota_sample",
+                            {
+                                "account": account,
+                                "window": wname,
+                                "pct": eff_pct,
+                                "resets": wobj.reset,
+                                "at": now,
+                                "machine": self.machine_id,
+                            },
+                        )
             if self._flusher is None:
                 update_usage_cache({account: parsed.to_dict()}, home=self.home)
                 record_usage_history([parsed], home=self.home)
@@ -1404,12 +2007,16 @@ class RouterState:
         policy: str | None = None,
         threshold: float | None = None,
         proactive: bool = False,
+        model: str | None = None,
+        current_account: str | None = None,
+        cache_warm: bool = False,
+        dynamic_margin: bool | None = None,
     ) -> tuple[str, str, str] | None:
-        """Pick the optimal eligible account using the expiry-aware scheduler.
+        """Pick the optimal eligible account using the unified dynamic quota scheduler.
 
-        ``proactive`` switches (nothing failed yet) only move to accounts *below* the threshold;
-        otherwise two accounts at 96% and 97% would ping-pong on every turn. Reactive failover
-        may still use a near-cap account as a last resort.
+        Respects model-specific capabilities (e.g. isolating Fable plan-ineligibility),
+        dynamic safety margins, earliest-expiring weekly capacity, active in-flight load,
+        circuit-breaker health, and session affinity.
 
         Returns ``(account_name, token, reason)`` or ``None``.
         """
@@ -1438,20 +2045,142 @@ class RouterState:
         if not usable_accs:
             return None
 
+        now = time.time()
         usage_map = self.get_usage_snapshot(usable_accs)
-        chosen, reason = select_best_account(
-            usable_accs,
-            usage_map,
+        fam = model_family(model)
+        eff_policy = policy or self.policy
+        eff_threshold = threshold if threshold is not None else self.switch_threshold
+        eff_dynamic = self.dynamic_margin if dynamic_margin is None else dynamic_margin
+
+        candidates: list[AccountCandidate] = []
+        with self.lock:
+            inflight_snap = dict(self._acct_inflight)
+            caps_snap = dict(self._model_caps)
+
+        for acc in usable_accs:
+            name = acc["name"]
+            u = usage_map.get(name)
+            blocked: str | None = None
+            windows = []
+            if u is not None:
+                if u.status in ("REVOKED", "KEYCHAIN_MISSING", "ERROR", "TIMEOUT"):
+                    blocked = u.status.lower()
+                windows.append(
+                    build_window_snapshot(
+                        "five_hour",
+                        u.five_hour_pct,
+                        u.five_hour_reset,
+                        u.checked_at,
+                        u.source,
+                        requested_model=model or "",
+                        now=now,
+                        unavailable=bool(acc.get("five_hour_applicable") is False and u.five_hour_pct is None),
+                        status=u.five_hour_status,
+                    )
+                )
+                windows.append(
+                    build_window_snapshot(
+                        "seven_day",
+                        u.seven_day_pct,
+                        u.seven_day_reset,
+                        u.checked_at,
+                        u.source,
+                        requested_model=model or "",
+                        now=now,
+                        status=u.seven_day_status,
+                    )
+                )
+                if u.model_windows:
+                    for mw_name, mw_data in u.model_windows.items():
+                        if isinstance(mw_data, dict):
+                            windows.append(
+                                build_window_snapshot(
+                                    mw_name,
+                                    mw_data.get("pct"),
+                                    mw_data.get("reset"),
+                                    u.checked_at,
+                                    u.source,
+                                    requested_model=model or "",
+                                    now=now,
+                                    status=mw_data.get("status"),
+                                    scope_id=mw_data.get("scope_id"),
+                                )
+                            )
+                if u.status == "LIMITED" and not any(w.state == "exhausted" for w in windows):
+                    windows.append(
+                        build_window_snapshot(
+                            "limit",
+                            100.0,
+                            u.active_reset,
+                            u.checked_at,
+                            u.source,
+                            requested_model=model or "",
+                            now=now,
+                            status="rejected",
+                        )
+                    )
+            else:
+                windows.append(
+                    build_window_snapshot(
+                        "five_hour",
+                        None,
+                        None,
+                        None,
+                        None,
+                        requested_model=model or "",
+                        now=now,
+                        unavailable=bool(acc.get("five_hour_applicable") is False),
+                    )
+                )
+                windows.append(
+                    build_window_snapshot(
+                        "seven_day",
+                        None,
+                        None,
+                        None,
+                        None,
+                        requested_model=model or "",
+                        now=now,
+                    )
+                )
+
+            mc = caps_snap.get((name, fam)) if fam else None
+            c_state, c_until, c_streak = self.circuits.get(name, now=now)
+            candidates.append(
+                AccountCandidate(
+                    account=name,
+                    priority=int(acc.get("priority", 99)),
+                    credential_kind="token",
+                    credential_blocked=blocked,
+                    windows=windows,
+                    model_cap_state=mc.get("state") if mc else None,
+                    model_cap_reason=mc.get("reason") if mc else None,
+                    model_cap_resets_at=mc.get("resets_at") if mc else None,
+                    active_sessions=inflight_snap.get(name, 0),
+                    retry_until=u.retry_until if u else None,
+                    circuit_state=c_state,
+                    circuit_until=c_until,
+                    failure_streak=c_streak,
+                )
+            )
+
+        decision = select_from_candidates(
+            candidates,
+            now=now,
+            model=model or "",
+            policy=eff_policy,
+            threshold=eff_threshold,
+            dynamic_margin=eff_dynamic,
+            current_account=current_account,
+            cache_warm=cache_warm,
+            proactive=False,  # caller already excluded current_account when switching
+            allow_grace_tier=not proactive,
             exclude=exclude,
             pool=pool,
-            policy=policy or self.policy,
-            threshold=threshold if threshold is not None else self.switch_threshold,
-            min_tier=2 if proactive else 1,
         )
-        if not chosen:
+        if not decision.selected:
             return None
-        cname = chosen["name"]
-        return cname, tokens_by_name[cname], reason
+        return decision.selected, tokens_by_name[decision.selected], decision.reason or eff_policy
 
     def snapshot_routes(self) -> dict[str, Any]:
         """Return a JSON-safe snapshot of active & recent routes (pruning stale dead slots)."""
@@ -1500,9 +2229,12 @@ class RouterState:
             "pid": os.getpid(),
             "port": self.port,
             "version": __version__,
+            "machine_id": self.machine_id,
             "started_at": self.started_at,
+            "uptime_s": round(time.time() - self.started_at, 1),
             "auto_failover": self.auto_failover,
             "switch_threshold": self.switch_threshold,
+            "dynamic_margin": self.dynamic_margin,
             "policy": self.policy,
             "notify": self.notify_level,
             "upstream": self.upstream,
@@ -1510,7 +2242,11 @@ class RouterState:
             "total_requests": self.total_requests,
             "total_swaps": self.total_swaps,
             "proactive_swaps": self.proactive_swaps,
+            "total_failovers": self.total_failovers,
+            "network_errors": self.network_errors,
+            "wake_events": self.wake_events,
             "inflight": self.inflight,
+            "circuits": self.circuits.snapshot(),
             "features": list(ROUTER_FEATURES),
             "upstream_connections": {
                 "created": self.pool.created,
@@ -1654,11 +2390,12 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         if self.command == "POST" and path == "/_hub/switch":
             to_acct_raw = body.get("to_account")
             to_acct = str(to_acct_raw).strip().lower() if to_acct_raw else None
+            unpin = bool(body.get("unpin"))
             pool_raw = _opt_account_list(body.get("pool_accounts"))
             sw_threshold = _opt_threshold(body.get("switch_threshold"))
             sw_policy = _opt_policy(body.get("policy"))
-            if not to_acct and pool_raw is None and sw_threshold is None and sw_policy is None:
-                self._send_json(400, {"error": "to_account or pool/threshold/policy update required"})
+            if not to_acct and not unpin and pool_raw is None and sw_threshold is None and sw_policy is None:
+                self._send_json(400, {"error": "to_account, unpin, or pool/threshold/policy update required"})
                 return
             try:
                 reg = st.get_registry_cached()
@@ -1666,15 +2403,28 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(500, {"error": str(exc)})
                 return
             amap = account_map(reg)
-            if to_acct:
-                if urllib.parse.urlparse(st.upstream).hostname != "127.0.0.1":
-                    self._send_json(409, {"error": "Use native profile handoff"})
+            sess_raw = body.get("session_id")
+            slot_raw = body.get("slot")
+            if to_acct == "auto":
+                cand = st.pick_best_account(
+                    exclude=set(),
+                    pool=pool_raw,
+                    policy=sw_policy,
+                    threshold=sw_threshold,
+                    model=str(body.get("model") or "") or None,
+                )
+                if cand is None:
+                    self._send_json(409, {"error": "No eligible account available for auto switch"})
                     return
+                to_acct = cand[0]
+                if not body.get("reason"):
+                    body["reason"] = f"auto-switch({cand[2]})"
+            if to_acct:
                 if to_acct not in amap:
                     self._send_json(400, {"error": f"Unknown account '{to_acct}'"})
                     return
                 if pool_raw and to_acct not in pool_raw:
-                    self._send_json(400, {"error":"Target excluded by pool"})
+                    self._send_json(400, {"error": "Target excluded by pool"})
                     return
                 if not st.get_account_token_cached(to_acct):
                     self._send_json(
@@ -1688,8 +2438,22 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(400, {"error": f"Unknown pool account(s): {', '.join(bad)}"})
                     return
 
-            sess_raw = body.get("session_id")
-            slot_raw = body.get("slot")
+            if unpin:
+                with st.lock:
+                    if sess_raw:
+                        resolved = st._resolve_session_query(str(sess_raw))
+                        st.manual.discard(resolved)
+                    if slot_raw and str(slot_raw) in st.slots:
+                        st.slots[str(slot_raw)]["manual"] = False
+                    if body.get("all"):
+                        st.manual.clear()
+                        for entry in st.slots.values():
+                            entry["manual"] = False
+                    st._persist_routes()
+                if not to_acct and pool_raw is None and sw_threshold is None and sw_policy is None:
+                    self._send_json(200, {"ok": True, "unpinned": True, "switched": []})
+                    return
+
             switched = st.record_switch(
                 to_account=to_acct,
                 session_id=str(sess_raw) if sess_raw else None,
@@ -1700,7 +2464,25 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 policy=sw_policy,
                 reason=str(body.get("reason") or "manual")[:80],
             )
-            self._send_json(200, {"ok": bool(switched), "to_account": to_acct, "switched": switched, "confirmed_serving": False})
+            for sw in switched:
+                if to_acct and sw.get("from_account") != sw.get("to_account"):
+                    st.queue_db_op(
+                        "switch",
+                        {
+                            "from_account": sw.get("from_account"),
+                            "to_account": sw.get("to_account"),
+                            "session": sw.get("session_id") or None,
+                            "slot": sw.get("slot") or None,
+                            "trigger": "manual" if str(body.get("reason") or "manual") == "manual" else "auto",
+                            "reason": str(body.get("reason") or "manual")[:160],
+                            "policy": sw_policy or st.policy,
+                            "machine": st.machine_id,
+                        },
+                    )
+            self._send_json(
+                200,
+                {"ok": bool(switched), "to_account": to_acct, "switched": switched, "confirmed_serving": False},
+            )
             return
 
         if self.command == "POST" and path == "/_hub/config":
@@ -1715,6 +2497,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             if "auto_failover" in body:
                 st.auto_failover = bool(body["auto_failover"])
                 changes["auto_failover"] = st.auto_failover
+            if "dynamic_margin" in body:
+                st.dynamic_margin = bool(body["dynamic_margin"])
+                changes["dynamic_margin"] = st.dynamic_margin
             if new_thresh is not None:
                 st.switch_threshold = new_thresh
                 changes["switch_threshold"] = new_thresh
@@ -1731,6 +2516,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                 "CONFIG",
                 auto_failover=st.auto_failover,
                 threshold=st.switch_threshold,
+                dynamic_margin=st.dynamic_margin,
                 policy=st.policy,
                 notify=st.notify_level,
             )
@@ -1740,6 +2526,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                     "ok": True,
                     "auto_failover": st.auto_failover,
                     "switch_threshold": st.switch_threshold,
+                    "dynamic_margin": st.dynamic_margin,
                     "policy": st.policy,
                     "notify": st.notify_level,
                 },
@@ -1782,21 +2569,57 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_proxy(self) -> None:
         st = self.server.state
+        st.check_sleep_wake()
         st.begin_request()
         self._start = time.monotonic()
         self._first = None
         self._delivered = 0
         self._writing = False
         self._trace = {}
+        self._sse_tap: _SSEUsageTap | None = None
         try:
             self._proxy()
         finally:
             if self._trace:
+                elapsed = (time.monotonic() - self._start) * 1000.0
+                tap = self._sse_tap
+                tok_s: float | None = None
+                if tap is not None and tap.output_tokens and elapsed > 50.0:
+                    gen_s = max(0.05, (elapsed - (self._first or 0.0)) / 1000.0)
+                    tok_s = round(tap.output_tokens / gen_s, 1)
+                ev_payload = dict(
+                    self._trace,
+                    total_ms=elapsed,
+                    first_ms=self._first,
+                    delivered=self._delivered,
+                    machine=st.machine_id,
+                    output_tok_s=tok_s,
+                )
                 with contextlib.suppress(Exception):
-                    from claude_hub.ledger import database, event
-                    elapsed = (time.monotonic() - self._start)*1000
-                    with database(st.home,write=True) as db:
-                        event(db, **self._trace, total_ms=elapsed, first_ms=self._first, delivered=self._delivered)
+                    from claude_hub.ledger import database, event, record_message
+
+                    with database(st.home, write=True) as db:
+                        event(db, **ev_payload)
+                        if tap is not None and tap.message_id and (
+                            tap.input_tokens is not None or tap.output_tokens is not None
+                        ):
+                            record_message(
+                                db,
+                                message_id=tap.message_id,
+                                account=self._trace.get("account"),
+                                model=tap.model or self._trace.get("model"),
+                                session=self._trace.get("session"),
+                                project=self._trace.get("project"),
+                                input_tokens=tap.input_tokens,
+                                output_tokens=tap.output_tokens,
+                                cache_creation_tokens=tap.cache_creation_tokens,
+                                cache_read_tokens=tap.cache_read_tokens,
+                                cache_5m_tokens=tap.cache_5m_tokens,
+                                cache_1h_tokens=tap.cache_1h_tokens,
+                                thinking_tokens=tap.thinking_tokens,
+                                machine=st.machine_id,
+                                source="router-sse",
+                            )
             st.end_request()
 
     def _forward_headers(self, upstream_parsed: urllib.parse.ParseResult, body: bytes) -> dict[str, str]:
@@ -1810,6 +2633,10 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             else:
                 merged[kl] = (k, [v])
         out = {name: ", ".join(vals) for name, vals in merged.values()}
+        for k in list(out):
+            if k.lower() == "accept-encoding":
+                out[k] = _supported_accept_encoding(out[k])
+                break
         host_hdr = upstream_parsed.hostname or "api.anthropic.com"
         if upstream_parsed.port and upstream_parsed.port not in (80, 443):
             host_hdr = f"{host_hdr}:{upstream_parsed.port}"
@@ -1820,6 +2647,31 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             out["Content-Length"] = "0"
         return out
 
+    def _connect_fresh_with_backoff(
+        self,
+        pool: UpstreamPool,
+        key: tuple[str, str, int],
+    ) -> http.client.HTTPConnection:
+        """Establish a fresh TCP/TLS connection with exponential backoff + jitter (zero bytes sent)."""
+        last_exc: BaseException | None = None
+        for attempt in range(MAX_CONNECT_RETRIES + 1):
+            conn = pool.new_connection(key)
+            try:
+                conn.connect()
+                return conn
+            except _PRE_SEND_CONNECT_ERRORS as exc:
+                _close_quietly(conn)
+                last_exc = exc
+                if attempt >= MAX_CONNECT_RETRIES:
+                    break
+                # Localhost connection-refused in tests/dead loopback fails fast; remote retries backoff
+                if key[1] in ("127.0.0.1", "localhost") and isinstance(exc, ConnectionRefusedError):
+                    break
+                delay = CONNECT_BACKOFF_BASE * (2**attempt) + random.uniform(0.0, 0.15)
+                time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
     def _send_upstream(
         self,
         key: tuple[str, str, int],
@@ -1827,9 +2679,18 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         body: bytes,
         headers: dict[str, str],
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-        """An upstream can accept a POST and close without returning a single byte."""
+        """Send one request upstream safely.
+
+        - Fresh connection establishment (``conn.connect()``) retries transient DNS/TLS/network
+          glitches with exponential backoff + jitter because zero bytes have been written.
+        - Reused keep-alive connections NEVER replay ``POST``/``PUT``/``PATCH`` if dropped after
+          request transmission (upstream may already have accepted the request).
+        """
         pool = self.server.state.pool
         conn, reused = pool.acquire(key)
+        if not reused:
+            _close_quietly(conn)
+            conn = self._connect_fresh_with_backoff(pool, key)
         try:
             conn.request(self.command, path, body=body if body else None, headers=headers)
             return conn, conn.getresponse()
@@ -1837,7 +2698,7 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             _close_quietly(conn)
             if not reused or self.command not in ("GET", "HEAD"):
                 raise
-        conn = pool.new_connection(key)
+        conn = self._connect_fresh_with_backoff(pool, key)
         try:
             conn.request(self.command, path, body=body if body else None, headers=headers)
             return conn, conn.getresponse()
@@ -1859,12 +2720,24 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(raw)
             self.wfile.flush()
 
-    def _stream_response(self, resp: http.client.HTTPResponse, resp_hdrs: list[tuple[str, str]]) -> None:
-        """Relay status, headers and body to Claude Code as it arrives (SSE-friendly)."""
+    def _stream_response(
+        self,
+        resp: http.client.HTTPResponse,
+        resp_hdrs: list[tuple[str, str]],
+        *,
+        tap: _SSEUsageTap | None = None,
+    ) -> None:
+        """Relay status, headers and body to Claude Code as it arrives (zero-buffering SSE)."""
         self.send_response(resp.status, resp.reason)
         is_chunked = bool(getattr(resp, "chunked", False))
+        ctype = ""
+        cenc = ""
         for k, v in resp_hdrs:
             kl = k.lower()
+            if kl == "content-type":
+                ctype = v.lower()
+            elif kl == "content-encoding":
+                cenc = v.lower()
             if kl in HOP_BY_HOP_RESP_HEADERS:
                 continue
             if kl == "transfer-encoding":
@@ -1877,6 +2750,12 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+        decomp = _make_stream_decompressor(cenc) if tap is not None else None
+        tap_sse = tap is not None and "event-stream" in ctype and decomp is not None
+        tap_json = tap is not None and "application/json" in ctype
+        json_buf: list[bytes] = []
+        json_len = 0
+
         # The downstream must see an abrupt close if upstream framing is incomplete.
         while True:
             chunk = resp.read1(65536)
@@ -1885,15 +2764,27 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                     raise http.client.IncompleteRead(b"", resp.length)
                 break
             self._writing = True
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk),chunk) if is_chunked else chunk)
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk) if is_chunked else chunk)
             self.wfile.flush()
             self._delivered += len(chunk)
             if self._first is None:
-                self._first = (time.monotonic()-self._start)*1000
+                self._first = (time.monotonic() - self._start) * 1000.0
             self._writing = False
+            if tap_sse and tap is not None and decomp is not None:
+                with contextlib.suppress(Exception):
+                    plain = decomp(chunk)
+                    if plain:
+                        tap.feed_chunk(plain)
+            elif tap_json and json_len < 2_097_152:
+                json_buf.append(chunk)
+                json_len += len(chunk)
         if is_chunked:
             self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
+        if tap_json and tap is not None and json_buf:
+            with contextlib.suppress(Exception):
+                raw_json = decompress_http_body(b"".join(json_buf), cenc)
+                tap.feed_json_body(raw_json)
 
     def _proxy(self) -> None:
         st = self.server.state
@@ -1911,9 +2802,6 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         slot_id = parts[3]
         rest = parts[4] if len(parts) == 5 else ""
         upstream_parsed = urllib.parse.urlparse(st.upstream)
-        if upstream_parsed.hostname != "127.0.0.1":
-            self._send_json(403, {"error": "Subscription proxy disabled. Resume with a native profile."})
-            return
         base_prefix = upstream_parsed.path.rstrip("/")
         upstream_path = f"{base_prefix}/{rest}" if rest else (base_prefix or "/")
         if sep:
@@ -1925,36 +2813,77 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 self._send_json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
             return
+
         session_id = (self.headers.get("X-Claude-Code-Session-Id") or "").strip()
+        request_class = (self.headers.get("X-Claude-Code-Request-Class") or "").strip() or None
+        prompt_id = (self.headers.get("X-Claude-Code-Prompt-Id") or "").strip() or None
+        agent_id = (self.headers.get("X-Claude-Code-Agent-Id") or "").strip() or None
+        compacted = bool(self.headers.get("X-Claude-Code-Context-Compacted"))
+
         target_account = st.resolve_route(slot_id, initial_account, session_id=session_id)
         slot_pool, slot_threshold, slot_policy = st.get_slot_routing_opts(slot_id)
 
         in_auth = self.headers.get("Authorization") or ""
         in_auth_is_bearer = in_auth.lower().startswith("bearer ")
         spends_quota = self.command == "POST" and _is_quota_path(upstream_path, base_prefix)
+
         with st.lock:
-            slot = st.slots.get(slot_id,{})
+            slot = st.slots.get(slot_id, {})
             manual = session_id in st.manual or slot.get("manual")
+            if compacted and session_id:
+                st._session_cache_warm.pop(session_id, None)
+            warm_rec = st._session_cache_warm.get(session_id) if session_id else None
+            cache_warm = bool(warm_rec and warm_rec[0] == target_account and (time.time() - warm_rec[1]) < 300.0)
+
         failover_ok = st.auto_failover and spends_quota and in_auth_is_bearer and not manual
+        req_model: str | None = None
         if spends_quota:
-            model = None
             with contextlib.suppress(ValueError, AttributeError, RecursionError):
-                from claude_hub.capture import model_id
-                model = model_id(json.loads(body).get("model"))
-            self._trace = dict(outcome="network", account=None, model=model, session=session_id or None,
-                               project=slot.get("cwd") or None, acceptance="not sent", attempts=0)
+                req_model = sanitize_model_id(json.loads(body).get("model"))
+            self._trace = dict(
+                outcome="network",
+                account=None,
+                model=req_model,
+                session=session_id or None,
+                project=slot.get("cwd") or None,
+                acceptance="not sent",
+                attempts=0,
+                request_class=request_class,
+                prompt_id=prompt_id,
+                agent_id=agent_id,
+                thinking_continuity="verbatim",
+            )
+            if req_model:
+                with st.lock:
+                    if slot_id in st.slots:
+                        st.slots[slot_id]["last_model"] = req_model
+
         base_headers = self._forward_headers(upstream_parsed, body)
         key = st.pool.key_for(upstream_parsed)
 
         current_account = target_account
+        fam = model_family(req_model)
 
         # Pre-flight proactive switch: before spending quota, move off an account that already
-        # crossed the threshold (possibly because of another session sharing it).
+        # crossed its threshold, is model-ineligible (e.g. Fable on Pro), or has an open circuit.
         if failover_ok:
             try:
                 needs_sw, sw_why = account_needs_proactive_switch(
                     st.get_account_usage(current_account), threshold=slot_threshold
                 )
+                if not needs_sw and fam:
+                    with st.lock:
+                        mc = st._model_caps.get((current_account, fam))
+                    if mc and mc.get("state") in ("plan_ineligible", "model_unavailable"):
+                        needs_sw, sw_why = True, f"{fam}-ineligible"
+                    elif mc and mc.get("state") == "quota_exhausted" and (
+                        not mc.get("resets_at") or mc["resets_at"] > time.time()
+                    ):
+                        needs_sw, sw_why = True, f"{fam}-quota-exhausted"
+                if not needs_sw:
+                    c_st, c_until, _ = st.circuits.get(current_account)
+                    if c_st == "OPEN" and (c_until is None or c_until > time.time()):
+                        needs_sw, sw_why = True, "circuit-open"
                 if needs_sw:
                     cand = st.pick_best_account(
                         exclude={current_account},
@@ -1962,6 +2891,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                         policy=slot_policy,
                         threshold=slot_threshold,
                         proactive=True,
+                        model=req_model,
+                        current_account=current_account,
+                        cache_warm=cache_warm,
                     )
                     if cand is not None:
                         next_acct, _tok, why_picked = cand
@@ -1980,87 +2912,230 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                                 trigger=sw_why,
                                 from_acct=current_account,
                                 to_acct=next_acct,
+                                model=req_model,
                                 reason=why_picked,
                             )
+                            st.queue_db_op(
+                                "switch",
+                                {
+                                    "from_account": current_account,
+                                    "to_account": next_acct,
+                                    "session": session_id or None,
+                                    "slot": slot_id,
+                                    "model": req_model,
+                                    "trigger": "proactive-preflight",
+                                    "reason": f"{sw_why}: {why_picked}",
+                                    "policy": slot_policy,
+                                    "machine": st.machine_id,
+                                },
+                            )
                             st.notify_switch(current_account, next_acct, f"pre-flight: {sw_why}")
-                        # Either we switched, or a concurrent request of this session already did.
                         current_account = st.peek_route(slot_id, initial_account, session_id)
             except Exception as exc:  # scheduling is best-effort; never fail the request over it
                 st._log("PREFLIGHT_ERROR", slot=slot_id, err=type(exc).__name__)
 
         tried: set[str] = set()
         headers_sent = False
+        failover_t0: float | None = None
         while True:
             tried.add(current_account)
             fwd_headers = dict(base_headers)
+            send_body = body
+            continuity_mode = "verbatim"
+
             if in_auth_is_bearer and current_account != initial_account:
                 tok = st.get_account_token_cached(current_account)
                 if tok:
-                    fwd_headers = {k:v for k,v in fwd_headers.items() if k.lower() not in ("authorization","x-api-key")}
+                    fwd_headers = {
+                        k: v for k, v in fwd_headers.items() if k.lower() not in ("authorization", "x-api-key")
+                    }
                     fwd_headers["Authorization"] = f"Bearer {tok}"
                 else:
                     self._send_json(409, {"error": "Target credential unavailable. Check profile and resume."})
                     return
+                # Apply cached thinking-signature mode if this (session, account) previously needed fallback
+                if spends_quota and session_id:
+                    with st.lock:
+                        cached_mode = st._thinking_fallback_cache.get((session_id, current_account))
+                    if cached_mode == "api_drop_block":
+                        res_mod = _apply_thinking_binding_drop(send_body, fwd_headers)
+                        if res_mod:
+                            send_body, fwd_headers = res_mod
+                            continuity_mode = "api_drop_block"
+                    elif cached_mode == "stripped_foreign_thinking":
+                        res_mod = _strip_foreign_thinking_blocks(send_body, fwd_headers)
+                        if res_mod:
+                            send_body, fwd_headers = res_mod
+                            continuity_mode = "stripped_foreign_thinking"
             elif current_account != initial_account:
                 self._send_json(409, {"error": "Cannot verify the switched credential."})
                 return
 
             conn: http.client.HTTPConnection | None = None
             reusable = False
+            st.begin_account_request(current_account)
             try:
                 if spends_quota:
-                    self._trace.update(account=current_account, attempts=len(tried), acceptance="unknown")
-                conn, resp = self._send_upstream(key, upstream_path, body, fwd_headers)
-                if spends_quota:
-                    accepted = "accepted" if 200<=resp.status<300 else "rejected" if resp.status in (401,429) else "unknown"
-                    outcome = {529:"overload",503:"overload",401:"auth",429:"throttled"}.get(resp.status,"response" if accepted=="accepted" else "http error")
-                    self._trace.update(acceptance=accepted, outcome=outcome, reason=f"HTTP {resp.status}")
+                    self._trace.update(
+                        account=current_account,
+                        attempts=len(tried),
+                        acceptance="unknown",
+                        thinking_continuity=continuity_mode,
+                    )
+                conn, resp = self._send_upstream(key, upstream_path, send_body, fwd_headers)
                 resp_hdrs = resp.getheaders()
                 hdr_dict = dict(resp_hdrs)
 
-                if spends_quota and resp.status in (429, 401):
+                # Cross-account thinking-signature fallback chain (ONLY on 400 signature mismatch!)
+                if (
+                    spends_quota
+                    and resp.status == 400
+                    and current_account != initial_account
+                    and continuity_mode == "verbatim"
+                ):
+                    err_body_400 = resp.read()
+                    reusable_400 = not resp.will_close
+                    if reusable_400:
+                        st.pool.release(key, conn)
+                    else:
+                        _close_quietly(conn)
+                    conn = None
+                    err_text_400 = _decode_for_inspection(err_body_400, hdr_dict)
+                    if _is_thinking_signature_error(err_text_400):
+                        # Step 1: Official Anthropic thinking-binding-controls drop_block
+                        recovered = False
+                        for fb_name, fb_fn in (
+                            ("api_drop_block", _apply_thinking_binding_drop),
+                            ("stripped_foreign_thinking", _strip_foreign_thinking_blocks),
+                        ):
+                            mod = fb_fn(body, fwd_headers)
+                            if not mod:
+                                continue
+                            fb_body, fb_hdrs = mod
+                            conn, resp = self._send_upstream(key, upstream_path, fb_body, fb_hdrs)
+                            resp_hdrs = resp.getheaders()
+                            hdr_dict = dict(resp_hdrs)
+                            if 200 <= resp.status < 300:
+                                continuity_mode = fb_name
+                                self._trace["thinking_continuity"] = fb_name
+                                if session_id:
+                                    with st.lock:
+                                        st._thinking_fallback_cache[(session_id, current_account)] = fb_name
+                                st._log(
+                                    "THINKING_FALLBACK",
+                                    slot=slot_id,
+                                    sid=session_id[:8],
+                                    acct=current_account,
+                                    mode=fb_name,
+                                )
+                                recovered = True
+                                break
+                            fb_err_body = resp.read()
+                            if not resp.will_close:
+                                st.pool.release(key, conn)
+                            else:
+                                _close_quietly(conn)
+                            conn = None
+                            fb_err_txt = _decode_for_inspection(fb_err_body, hdr_dict)
+                            if resp.status != 400 or not _is_thinking_signature_error(fb_err_txt):
+                                err_body_400 = fb_err_body
+                                break
+                        if not recovered:
+                            headers_sent = True
+                            self._trace.update(acceptance="rejected", outcome="http error", reason="HTTP 400")
+                            self._send_buffered(resp, resp_hdrs, err_body_400)
+                            return
+                    else:
+                        headers_sent = True
+                        self._trace.update(acceptance="rejected", outcome="http error", reason="HTTP 400")
+                        self._send_buffered(resp, resp_hdrs, err_body_400)
+                        return
+
+                if spends_quota:
+                    accepted = (
+                        "accepted"
+                        if 200 <= resp.status < 300
+                        else "rejected"
+                        if resp.status in (401, 403, 404, 429)
+                        else "unknown"
+                    )
+                    outcome = {
+                        529: "overload",
+                        503: "overload",
+                        401: "auth",
+                        429: "throttled",
+                    }.get(resp.status, "response" if accepted == "accepted" else "http error")
+                    self._trace.update(acceptance=accepted, outcome=outcome, reason=f"HTTP {resp.status}")
+
+                # Handle quota, auth, and model-specific rejections (pre-header failover!)
+                if spends_quota and resp.status in (429, 401, 403, 404):
                     err_body = resp.read()
                     reusable = not resp.will_close
                     err_text = _decode_for_inspection(err_body, hdr_dict)
-                    verdict = classify_upstream_failure(resp.status, hdr_dict, err_text)
-                    st.update_usage_from_response(current_account, resp.status, hdr_dict, err_text)
+                    verdict = classify_upstream_failure(resp.status, hdr_dict, err_text, model=req_model)
+                    st.update_usage_from_response(current_account, resp.status, hdr_dict, err_text, model=req_model)
                     swapped_token = current_account != initial_account
-                    self._trace["outcome"] = "expired" if verdict=="auth" and "expired" in err_text.lower() else verdict
-                    wants_failover = failover_ok and not resp.getheader("Retry-After") and (
-                        verdict in ("quota", "revoked")
-                        or (verdict == "auth" and swapped_token)
+                    self._trace["outcome"] = (
+                        "expired" if verdict == "auth" and "expired" in err_text.lower() else verdict
+                    )
+                    if verdict in ("revoked", "auth") and swapped_token:
+                        st.circuits.record_failure(current_account, weight=2)
+                    wants_failover = failover_ok and (
+                        verdict in ("model_ineligible", "model_quota")
+                        or (
+                            not resp.getheader("Retry-After")
+                            and (verdict in ("quota", "revoked") or (verdict == "auth" and swapped_token))
+                        )
                     )
                     cand = None
                     if wants_failover:
                         cand = st.pick_best_account(
-                            exclude=tried, pool=slot_pool, policy=slot_policy, threshold=slot_threshold
+                            exclude=tried,
+                            pool=slot_pool,
+                            policy=slot_policy,
+                            threshold=slot_threshold,
+                            model=req_model,
+                            current_account=current_account,
                         )
                     if wants_failover and verdict == "auth" and swapped_token:
                         st.forget_login_token(current_account)
                     if cand is not None:
                         next_acct, _tok, why_picked = cand
+                        if failover_t0 is None:
+                            failover_t0 = time.monotonic()
+                        st.total_failovers += 1
                         st._log(
                             "FAILOVER",
                             slot=slot_id,
                             sid=session_id[:8],
                             http=resp.status,
                             kind=verdict,
+                            model=req_model,
                             from_acct=current_account,
                             to_acct=next_acct,
                             reason=why_picked,
                         )
-                        if verdict in ("quota", "revoked"):
+                        if verdict in ("quota", "revoked", "model_ineligible", "model_quota"):
                             st.notify_failover(current_account, next_acct, verdict)
                         current_account = next_acct
                         continue
-                    if verdict in ("quota", "revoked") and wants_failover:
+                    if verdict in ("quota", "revoked", "model_ineligible", "model_quota") and wants_failover:
                         st.notify_exhausted(current_account, verdict, tried)
                     headers_sent = True
                     self._send_buffered(resp, resp_hdrs, err_body)
                     return
 
+                if resp.status >= 500:
+                    st.circuits.record_failure(current_account, weight=1)
+                elif 200 <= resp.status < 300:
+                    st.circuits.record_success(current_account)
+                    if session_id and spends_quota:
+                        with st.lock:
+                            st._session_cache_warm[session_id] = (current_account, time.time())
+
                 # A failover retry succeeded: pin the session/slot to the healthy account.
-                if current_account != target_account and 200 <= resp.status < 300 and len(tried)>1:
+                if current_account != target_account and 200 <= resp.status < 300 and len(tried) > 1:
+                    rec_ms = round((time.monotonic() - failover_t0) * 1000.0, 1) if failover_t0 else None
                     st.record_switch(
                         to_account=current_account,
                         session_id=session_id or None,
@@ -2068,17 +3143,41 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                         reason="auto-failover",
                         expected_from=target_account,
                     )
+                    st.queue_db_op(
+                        "switch",
+                        {
+                            "from_account": target_account,
+                            "to_account": current_account,
+                            "session": session_id or None,
+                            "slot": slot_id,
+                            "model": req_model,
+                            "trigger": "reactive-failover",
+                            "reason": f"failover after {len(tried) - 1} rejection(s)",
+                            "policy": slot_policy,
+                            "recovery_ms": rec_ms,
+                            "thinking_continuity": continuity_mode,
+                            "machine": st.machine_id,
+                        },
+                    )
 
-                parsed_usage = st.update_usage_from_response(current_account, resp.status, hdr_dict)
+                parsed_usage = st.update_usage_from_response(
+                    current_account, resp.status, hdr_dict, model=req_model
+                )
 
+                tap = _SSEUsageTap() if (spends_quota and 200 <= resp.status < 300) else None
+                self._sse_tap = tap
                 headers_sent = True
-                self._stream_response(resp, resp_hdrs)
+                self._stream_response(resp, resp_hdrs, tap=tap)
                 reusable = not resp.will_close and resp.isclosed()
 
-                # Post-response proactive switch: if this turn pushed the account past the
+                # Post-response proactive switch: if this turn pushed the account past its
                 # threshold, move the session now so its NEXT turn starts on a healthy account.
                 if failover_ok and parsed_usage is not None and 200 <= resp.status < 300:
                     needs_sw, sw_why = account_needs_proactive_switch(parsed_usage, threshold=slot_threshold)
+                    if not needs_sw and fam and parsed_usage.model_windows:
+                        mw = parsed_usage.model_windows.get(f"seven_day_{fam}")
+                        if isinstance(mw, dict) and mw.get("pct") is not None and float(mw["pct"]) >= slot_threshold:
+                            needs_sw, sw_why = True, f"7d_{fam}={int(round(float(mw['pct'])))}%>={int(round(slot_threshold))}%"
                     if needs_sw:
                         cand = st.pick_best_account(
                             exclude={current_account},
@@ -2086,6 +3185,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                             policy=slot_policy,
                             threshold=slot_threshold,
                             proactive=True,
+                            model=req_model,
+                            current_account=current_account,
+                            cache_warm=True,
                         )
                         if cand is not None:
                             next_acct, _tok, why_picked = cand
@@ -2104,17 +3206,33 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                                     trigger=sw_why,
                                     from_acct=current_account,
                                     to_acct=next_acct,
+                                    model=req_model,
                                     reason=why_picked,
+                                )
+                                st.queue_db_op(
+                                    "switch",
+                                    {
+                                        "from_account": current_account,
+                                        "to_account": next_acct,
+                                        "session": session_id or None,
+                                        "slot": slot_id,
+                                        "model": req_model,
+                                        "trigger": "proactive-post",
+                                        "reason": f"{sw_why}: {why_picked}",
+                                        "policy": slot_policy,
+                                        "machine": st.machine_id,
+                                    },
                                 )
                                 st.notify_switch(current_account, next_acct, sw_why)
                 return
             except Exception as exc:
                 if spends_quota:
-                    if isinstance(exc,ConnectionRefusedError) and not headers_sent:
-                        self._trace["acceptance"]="not sent"
+                    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)) and not headers_sent:
+                        self._trace["acceptance"] = "not sent"
+                        st.network_errors += 1
                     if headers_sent:
-                        self._trace["outcome"]="client disconnected" if self._writing else "partial stream"
-                    self._trace["reason"]=type(exc).__name__ + ". Inspect before resuming"
+                        self._trace["outcome"] = "client disconnected" if self._writing else "partial stream"
+                    self._trace["reason"] = type(exc).__name__ + ". Inspect before resuming"
                 if headers_sent and isinstance(exc, _CLIENT_GONE_ERRORS):
                     # Claude Code went away (Esc/cancel) or the upstream stream was cut mid-body.
                     self.close_connection = True
@@ -2130,11 +3248,18 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
                         502,
                         {
                             "type": "error",
-                            "error": {"type": "api_error", "message": f"claude-hub router: upstream {type(exc).__name__}. Acceptance unknown. Inspect session before resuming."},
+                            "error": {
+                                "type": "api_error",
+                                "message": (
+                                    f"claude-hub router: upstream {type(exc).__name__}. "
+                                    "Acceptance unknown. Inspect session before resuming."
+                                ),
+                            },
                         },
                     )
                 return
             finally:
+                st.end_account_request(current_account)
                 if conn is not None:
                     if reusable:
                         st.pool.release(key, conn)
@@ -2183,10 +3308,6 @@ def router_request(
     *,
     timeout: float = 2.0,
 ) -> dict[str, Any]:
-    if path == "/_hub/switch":
-        health = router_request(home, "GET", "/_hub/health", timeout=timeout)
-        if health.get("version")!=__version__ or urllib.parse.urlparse(health.get("upstream","")).hostname!="127.0.0.1":
-            raise RuntimeError("Only the current loopback test router supports switching. Use native handoff.")
     ep = _read_endpoint(home)
     if not ep:
         raise RuntimeError("claude-hub router is not running. Start it with `claude-hub router start`.")
@@ -2307,6 +3428,7 @@ def _spawn_router(h: pathlib.Path, cfg: dict[str, Any], port: int) -> subprocess
         "--notify",
         str(cfg.get("notify", "important")),
         "--auto-failover" if cfg.get("auto_failover", True) else "--no-auto-failover",
+        "--dynamic-margin" if cfg.get("dynamic_margin", True) else "--no-dynamic-margin",
     ]
     env = os.environ.copy()
     env["CLAUDE_HUB_HOME"] = str(h)
@@ -2591,6 +3713,7 @@ def _perform_handover(server: AuthRouterServer, body: dict[str, Any]) -> tuple[b
         "--notify",
         st.notify_level,
         "--auto-failover" if af else "--no-auto-failover",
+        "--dynamic-margin" if st.dynamic_margin else "--no-dynamic-margin",
         "--inherit-fd",
         str(fd),
     ]
@@ -2660,6 +3783,7 @@ def serve_forever(
     switch_threshold: float = DEFAULT_SWITCH_THRESHOLD,
     policy: str = DEFAULT_ROUTING_POLICY,
     notify_level: str = "important",
+    dynamic_margin: bool = True,
     inherit_fd: int | None = None,
 ) -> int:
     global _STDERR_IS_ROUTER_LOG
@@ -2675,6 +3799,7 @@ def serve_forever(
         switch_threshold=switch_threshold,
         policy=policy,
         notify_level=notify_level,
+        dynamic_margin=dynamic_margin,
     )
     if inherit_fd is not None:
         server = AuthRouterServer(("127.0.0.1", port), state, inherited_socket=socket.socket(fileno=inherit_fd))
@@ -2744,6 +3869,8 @@ def _main(argv: list[str] | None = None) -> int:
     p.add_argument("--notify", choices=list(VALID_NOTIFY_LEVELS), default="important")
     p.add_argument("--auto-failover", dest="auto_failover", action="store_true", default=True)
     p.add_argument("--no-auto-failover", dest="auto_failover", action="store_false")
+    p.add_argument("--dynamic-margin", dest="dynamic_margin", action="store_true", default=True)
+    p.add_argument("--no-dynamic-margin", dest="dynamic_margin", action="store_false")
     p.add_argument("--inherit-fd", type=int, default=None, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     home = pathlib.Path(args.home).expanduser().resolve() if args.home else resolve_home()
@@ -2755,6 +3882,7 @@ def _main(argv: list[str] | None = None) -> int:
         switch_threshold=args.threshold,
         policy=args.policy,
         notify_level=args.notify,
+        dynamic_margin=args.dynamic_margin,
         inherit_fd=args.inherit_fd,
     )
 

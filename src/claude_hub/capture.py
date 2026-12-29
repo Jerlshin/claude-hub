@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import re
 import time
 from pathlib import Path
 
 from .admission import observe
 from .auth import token_fingerprint
 from .config import account_map, load_registry
-from .ledger import database, event
-from .paths import locked, resolve_home
+from .ledger import database, event, record_message, upsert_window
+from .models import sanitize_model_id
+from .paths import locked, machine_id, resolve_home
 from .sessions import is_full_session_id
 from .statusline import _read_json, _write_settings, statusline_command
 from .usage import AccountUsage, record_usage_history, update_usage_cache
@@ -83,21 +82,22 @@ def failure(data):
 
 
 def model_id(value):
-    if isinstance(value, dict):
-        value = value.get("id")
-    return (
-        value
-        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:\[\]-]{1,100}", value)
-        else None
-    )
+    return sanitize_model_id(value)
 
 
-def ingest(db, path, session, account, project, now, start):
+def _opt_nonneg_int(val):
+    return val if type(val) is int and 0 <= val < 10**12 else None
+
+
+def ingest(db, path, session, account, project, now, start, *, machine=None):
     """Read only appended complete lines inside a monitored turn. Skip inherited fork history."""
     cursor = db.execute("SELECT * FROM offsets WHERE session=?", (session,)).fetchone()
     size = path.stat().st_size if path.is_file() else 0
     if start:
-        db.execute("INSERT OR REPLACE INTO offsets VALUES(?,?,?,?)", (session, size, now, account))
+        db.execute(
+            "INSERT OR REPLACE INTO offsets(session, pos, at, account) VALUES(?,?,?,?)",
+            (session, size, now, account),
+        )
         return None
     if not cursor or cursor["account"] != account or size <= cursor["pos"]:
         return None
@@ -129,24 +129,30 @@ def ingest(db, path, session, account, project, now, start):
             if not key or not isinstance(key, str):
                 continue
             model = model_id(msg.get("model"))
-            counts = [msg["usage"].get(k) for k in FIELDS]
-            counts = [v if type(v) is int and 0 <= v < 10**12 else None for v in counts]
-            db.execute(
-                """INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(key) DO UPDATE SET
-                input=coalesce(max(input,excluded.input),input,excluded.input),
-                output=coalesce(max(output,excluded.output),output,excluded.output),
-                creation=coalesce(max(creation,excluded.creation),creation,excluded.creation),
-                reads=coalesce(max(reads,excluded.reads),reads,excluded.reads)""",
-                (
-                    hashlib.sha256(key.encode()).hexdigest(),
-                    now,
-                    account,
-                    model,
-                    session,
-                    project,
-                    *counts,
-                ),
+            usage_obj = msg["usage"]
+            counts = [_opt_nonneg_int(usage_obj.get(k)) for k in FIELDS]
+            cc_detail = usage_obj.get("cache_creation")
+            c5 = _opt_nonneg_int(cc_detail.get("ephemeral_5m_input_tokens")) if isinstance(cc_detail, dict) else None
+            c1 = _opt_nonneg_int(cc_detail.get("ephemeral_1h_input_tokens")) if isinstance(cc_detail, dict) else None
+            out_detail = usage_obj.get("output_tokens_details")
+            thinking_tok = _opt_nonneg_int(out_detail.get("thinking_tokens")) if isinstance(out_detail, dict) else None
+            record_message(
+                db,
+                message_id=key,
+                account=account,
+                model=model,
+                session=session,
+                project=project,
+                input_tokens=counts[0],
+                output_tokens=counts[1],
+                cache_creation_tokens=counts[2],
+                cache_read_tokens=counts[3],
+                cache_5m_tokens=c5,
+                cache_1h_tokens=c1,
+                thinking_tokens=thinking_tok,
+                machine=machine,
+                source="transcript",
+                now=now,
             )
         db.execute("UPDATE offsets SET pos=? WHERE session=?", (pos, session))
     return model
@@ -162,8 +168,7 @@ def capture(payload, *, status=False):
         not acc
         or not is_full_session_id(sid)
         or os.getenv("CLAUDE_HUB_PROBING")
-        or os.getenv("CLAUDE_HUB_SLOT")
-        or os.getenv("ANTHROPIC_BASE_URL")
+        or (os.getenv("ANTHROPIC_BASE_URL") and not os.getenv("CLAUDE_HUB_SLOT"))
     ):
         return
     path = Path(acc["config_dir"])
@@ -183,6 +188,7 @@ def capture(payload, *, status=False):
         project = None
     transcript = Path(payload.get("transcript_path") or "").resolve()
     legacy = None
+    mid = machine_id(home)
     with database(home, write=True) as db:
         generation = "" if source == "login" else token_fingerprint(path)
         current = source != "setup" or bool(
@@ -218,13 +224,23 @@ def capture(payload, *, status=False):
         if transcript.name == sid + ".jsonl" and transcript.is_relative_to(
             (Path(reg["shared_dir"]) / "projects").resolve()
         ):
-            model = ingest(db, transcript, sid, name, project, now, kind == "started") or model
+            model = ingest(db, transcript, sid, name, project, now, kind == "started", machine=mid) or model
         if kind != "status" or model:
             reason = failure(payload) if kind == "failed" else None
             if kind == "failed" and reason in ("expired", "revoked", "authentication") and current:
-                db.execute(
-                    "INSERT OR REPLACE INTO windows VALUES(?,?,?,?,?,?,?,?,?)",
-                    (name, "auth", generation, 100, None, now, "native authentication", 0, False),
+                upsert_window(
+                    db,
+                    account=name,
+                    name="auth",
+                    generation=generation,
+                    pct=100,
+                    resets=None,
+                    seen=now,
+                    source="native authentication",
+                    delta=0,
+                    unavailable=False,
+                    status="rejected",
+                    machine=mid,
                 )
             if reason in ("expired", "revoked", "authentication") and not current:
                 reason += " (earlier or unverified credential)"
@@ -244,6 +260,7 @@ def capture(payload, *, status=False):
                 project=project,
                 reason=reason,
                 auth_source=auth_source,
+                machine=mid,
                 now=now,
             )
     if legacy:

@@ -20,11 +20,45 @@ from typing import Any
 
 from claude_hub.compat import IS_MACOS
 from claude_hub.config import account_command
+from claude_hub.errors import CredentialContaminationError, TokenFormatError
 from claude_hub.paths import atomic_write_text, locked, resolve_home, shared_dir
 
 PROBE_CACHE_TTL_SECONDS = 15 * 60  # 15 minutes
 TOKEN_MIN_LENGTH = 60
 TOKEN_PREFIX = "sk-ant-oat01-"
+EXPIRING_SOON_DAYS = 30
+
+
+@dataclass(frozen=True)
+class AccountAuthHealth:
+    """Structured, secret-free authentication health snapshot for one account."""
+
+    account: str
+    auth_kind: str  # setup-token | native-keychain | native-credentials | missing
+    state: str  # HEALTHY | EXPIRING_SOON | EXPIRED | REVOKED | MISSING | INVALID | CONTAMINATED
+    renewable: str  # manual-setup-token | claude-code-refresh | none
+    token_fp: str
+    expires_at: str | None  # ISO date or timestamp
+    days_remaining: int | None
+    org_hash: str | None
+    billing_type: str | None
+    issues: tuple[str, ...]
+    remediation: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "account": self.account,
+            "auth_kind": self.auth_kind,
+            "state": self.state,
+            "renewable": self.renewable,
+            "token_fp": self.token_fp,
+            "expires_at": self.expires_at,
+            "days_remaining": self.days_remaining,
+            "org_hash": self.org_hash,
+            "billing_type": self.billing_type,
+            "issues": list(self.issues),
+            "remediation": self.remediation,
+        }
 
 
 @dataclass(frozen=True)
@@ -384,14 +418,292 @@ def is_quota_block_likely_stale(detail: str, updated_at: float) -> bool:
 def validate_oauth_token_format(raw: str) -> str:
     token = re.sub(r"[\s\"']+", "", raw)
     if not token:
-        raise ValueError("Empty token.")
+        raise TokenFormatError("Empty token.")
     if not token.startswith(TOKEN_PREFIX) or len(token) < TOKEN_MIN_LENGTH:
-        raise ValueError(
+        raise TokenFormatError(
             f"Invalid 1-year setup token format (expected '{TOKEN_PREFIX}...' with length >= {TOKEN_MIN_LENGTH}, got len={len(token)})."
         )
     if not re.fullmatch(r"sk-ant-oat01-[A-Za-z0-9_-]+", token):
-        raise ValueError("Token contains unexpected characters.")
+        raise TokenFormatError("Token contains unexpected characters.")
     return token
+
+
+def inspect_profile_identity(acc: dict[str, Any], home: pathlib.Path | None = None) -> dict[str, str | None]:
+    """Read non-sensitive account identity metadata (hashed org ID, billing type) from .claude.json."""
+    h = home or resolve_home()
+    cdir = pathlib.Path(acc["config_dir"])
+    cfg = (h / ".claude.json") if not acc.get("export_config_dir", True) else (cdir / ".claude.json")
+    out: dict[str, str | None] = {"org_hash": None, "billing_type": None, "email_hash": None}
+    if not cfg.is_file():
+        return out
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        oa = data.get("oauthAccount") if isinstance(data, dict) else None
+        if isinstance(oa, dict):
+            org = oa.get("organizationUuid")
+            if isinstance(org, str) and org.strip():
+                out["org_hash"] = hashlib.sha256(org.strip().encode("utf-8")).hexdigest()[:12]
+            bt = oa.get("billingType") or oa.get("subscriptionType")
+            if isinstance(bt, str) and bt.strip():
+                out["billing_type"] = bt.strip()
+            em = oa.get("emailAddress")
+            if isinstance(em, str) and em.strip():
+                out["email_hash"] = hashlib.sha256(em.strip().lower().encode("utf-8")).hexdigest()[:12]
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def detect_credential_contamination(
+    reg: dict[str, Any],
+    home: pathlib.Path | None = None,
+) -> list[dict[str, Any]]:
+    """Detect duplicate tokens or shared org identities accidentally configured on multiple profiles."""
+    h = home or resolve_home()
+    by_fp: dict[str, list[str]] = {}
+    by_org: dict[str, list[str]] = {}
+    for acc in reg.get("accounts", []):
+        name = str(acc["name"])
+        cdir = pathlib.Path(acc["config_dir"])
+        fp = token_fingerprint(cdir)
+        if fp:
+            by_fp.setdefault(fp, []).append(name)
+        ident = inspect_profile_identity(acc, h)
+        if ident["org_hash"]:
+            by_org.setdefault(ident["org_hash"], []).append(name)
+
+    findings: list[dict[str, Any]] = []
+    for fp, names in by_fp.items():
+        if len(names) > 1:
+            findings.append(
+                {
+                    "severity": "error",
+                    "kind": "duplicate_token",
+                    "accounts": names,
+                    "fingerprint": fp,
+                    "message": f"Identical setup-token found in profiles {', '.join(names)} (mint distinct tokens).",
+                }
+            )
+    for oh, names in by_org.items():
+        if len(names) > 1:
+            findings.append(
+                {
+                    "severity": "warning",
+                    "kind": "shared_org",
+                    "accounts": names,
+                    "org_hash": oh,
+                    "message": f"Profiles {', '.join(names)} share the same organization (they draw from the same quota).",
+                }
+            )
+    return findings
+
+
+def audit_account_auth(
+    acc: dict[str, Any],
+    *,
+    home: pathlib.Path | None = None,
+    now: float | None = None,
+    duplicate_fps: set[str] | None = None,
+) -> AccountAuthHealth:
+    """Evaluate complete authentication lifecycle state for one account (zero network, zero secret reads)."""
+    h = home or resolve_home()
+    cur = time.time() if now is None else now
+    name = str(acc["name"])
+    cdir = pathlib.Path(acc["config_dir"])
+    ident = inspect_profile_identity(acc, h)
+    issues: list[str] = []
+    remediation: str | None = None
+    expires_at: str | None = None
+    days_remaining: int | None = None
+
+    raw_tok = read_token_file(cdir)
+    fp = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()[:12] if raw_tok else ""
+    force_login = os.getenv("CLAUDE_AUTH_MODE", "").lower() in ("keychain", "login")
+
+    # Check ledger/cache revocation status for this credential generation
+    revoked = False
+    with contextlib.suppress(Exception):
+        from claude_hub.ledger import database
+
+        with database(h, write=False) as db:
+            arow = db.execute(
+                "SELECT pct, source FROM windows WHERE account=? AND name='auth' AND generation=?",
+                (name, "" if force_login else fp),
+            ).fetchone()
+            if arow is not None and float(arow["pct"] or 0) >= 100:
+                revoked = True
+    with contextlib.suppress(Exception):
+        from claude_hub.usage import load_usage_cache
+
+        uc = load_usage_cache(h).get(name)
+        if isinstance(uc, dict) and uc.get("status") == "REVOKED" and str(uc.get("token_fp") or "") == ("" if force_login else fp):
+            revoked = True
+
+    if raw_tok and not force_login:
+        auth_kind = "setup-token"
+        renewable = "manual-setup-token"
+        # Validate stored token format without exposing it
+        try:
+            validate_oauth_token_format(raw_tok)
+        except ValueError:
+            issues.append("stored oauth_token has invalid format (possible interrupted setup)")
+            remediation = f"claude-hub token {name}"
+            return AccountAuthHealth(
+                account=name,
+                auth_kind=auth_kind,
+                state="INVALID",
+                renewable=renewable,
+                token_fp=fp,
+                expires_at=None,
+                days_remaining=None,
+                org_hash=ident["org_hash"],
+                billing_type=ident["billing_type"],
+                issues=tuple(issues),
+                remediation=remediation,
+            )
+
+        meta = read_token_meta(cdir)
+        expires_at = meta.get("approx_expires")
+        if expires_at:
+            with contextlib.suppress(ValueError):
+                exp_date = datetime.date.fromisoformat(expires_at)
+                today = datetime.datetime.fromtimestamp(cur, datetime.timezone.utc).date()
+                days_remaining = (exp_date - today).days
+
+        if duplicate_fps and fp in duplicate_fps:
+            issues.append("setup-token duplicated across multiple accounts")
+            remediation = f"claude-hub token {name}"
+            state = "CONTAMINATED"
+        elif revoked:
+            issues.append("token revoked by Anthropic")
+            remediation = f"claude-hub token {name}"
+            state = "REVOKED"
+        elif days_remaining is not None and days_remaining < 0:
+            issues.append(f"setup-token past estimated expiry ({expires_at})")
+            remediation = f"claude-hub token {name}"
+            state = "EXPIRED"
+        elif days_remaining is not None and days_remaining <= EXPIRING_SOON_DAYS:
+            issues.append(f"setup-token expires in {days_remaining}d ({expires_at})")
+            remediation = f"claude-hub token {name}"
+            state = "EXPIRING_SOON"
+        else:
+            state = "HEALTHY"
+        return AccountAuthHealth(
+            account=name,
+            auth_kind=auth_kind,
+            state=state,
+            renewable=renewable,
+            token_fp=fp,
+            expires_at=expires_at,
+            days_remaining=days_remaining,
+            org_hash=ident["org_hash"],
+            billing_type=ident["billing_type"],
+            issues=tuple(issues),
+            remediation=remediation,
+        )
+
+    # Native interactive OAuth login (.credentials.json or macOS Keychain)
+    creds = cdir / ".credentials.json"
+    if creds.is_file():
+        auth_kind = "native-credentials"
+        try:
+            obj = json.loads(creds.read_text(encoding="utf-8"))
+            oauth = obj.get("claudeAiOauth") if isinstance(obj, dict) else None
+            if not isinstance(oauth, dict):
+                raise ValueError("missing claudeAiOauth")
+            has_refresh = bool(oauth.get("refreshToken"))
+            has_access = bool(oauth.get("accessToken"))
+            raw_exp = oauth.get("expiresAt")
+            exp_s = float(raw_exp) / 1000.0 if raw_exp and float(raw_exp) > 1e12 else (float(raw_exp) if raw_exp else None)
+            if exp_s:
+                expires_at = datetime.datetime.fromtimestamp(exp_s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                days_remaining = int((exp_s - cur) // 86400)
+            renewable = "claude-code-refresh" if has_refresh else "none"
+            if revoked:
+                state = "REVOKED"
+                issues.append("native OAuth login revoked")
+                remediation = f"claude-hub launch {name} --login auth login"
+            elif has_refresh or (has_access and (exp_s is None or exp_s > cur + 600)):
+                state = "HEALTHY"
+            elif has_access and exp_s is not None and exp_s > cur:
+                state = "EXPIRING_SOON"
+                issues.append("access token expires within 10m and has no refresh token")
+                remediation = f"claude-hub launch {name} --login auth login"
+            else:
+                state = "EXPIRED"
+                issues.append("native OAuth access token expired (no refresh token)")
+                remediation = f"claude-hub launch {name} --login auth login"
+        except (OSError, ValueError, TypeError):
+            state = "INVALID"
+            renewable = "none"
+            issues.append("unreadable .credentials.json")
+            remediation = f"claude-hub launch {name} --login auth login"
+        return AccountAuthHealth(
+            account=name,
+            auth_kind=auth_kind,
+            state=state,
+            renewable=renewable,
+            token_fp="",
+            expires_at=expires_at,
+            days_remaining=days_remaining,
+            org_hash=ident["org_hash"],
+            billing_type=ident["billing_type"],
+            issues=tuple(issues),
+            remediation=remediation,
+        )
+
+    if IS_MACOS:
+        svc = keychain_service_name(cdir, export_config_dir=bool(acc.get("export_config_dir", True)))
+        found = keychain_item_exists(svc)
+        if found is True:
+            state = "REVOKED" if revoked else "HEALTHY"
+            if revoked:
+                issues.append("Keychain OAuth login revoked")
+                remediation = f"claude-hub launch {name} --login auth login"
+            return AccountAuthHealth(
+                account=name,
+                auth_kind="native-keychain",
+                state=state,
+                renewable="claude-code-refresh",
+                token_fp="",
+                expires_at=None,
+                days_remaining=None,
+                org_hash=ident["org_hash"],
+                billing_type=ident["billing_type"],
+                issues=tuple(issues),
+                remediation=remediation,
+            )
+
+    return AccountAuthHealth(
+        account=name,
+        auth_kind="missing",
+        state="MISSING",
+        renewable="none",
+        token_fp="",
+        expires_at=None,
+        days_remaining=None,
+        org_hash=ident["org_hash"],
+        billing_type=ident["billing_type"],
+        issues=("no 1-year setup-token or native OAuth login found",),
+        remediation=f"claude-hub token {name}  # or: claude-hub launch {name} --login auth login",
+    )
+
+
+def audit_all_accounts_auth(
+    reg: dict[str, Any],
+    *,
+    home: pathlib.Path | None = None,
+    now: float | None = None,
+) -> tuple[list[AccountAuthHealth], list[dict[str, Any]]]:
+    """Audit auth health and cross-account contamination across all registered accounts."""
+    h = home or resolve_home()
+    contamination = detect_credential_contamination(reg, h)
+    dup_fps = {c["fingerprint"] for c in contamination if c.get("kind") == "duplicate_token"}
+    health_list = [
+        audit_account_auth(acc, home=h, now=now, duplicate_fps=dup_fps)
+        for acc in reg.get("accounts", [])
+    ]
+    return health_list, contamination
 
 
 def save_account_token(
@@ -423,7 +735,7 @@ def _save_token(reg, account_name, raw_token, *, home):
             continue
         odir = pathlib.Path(other["config_dir"])
         if read_token_file(odir) == token:
-            raise ValueError(
+            raise CredentialContaminationError(
                 f"This exact token is already stored for account '{other['name']}' ({odir / 'oauth_token'}). "
                 f"Please mint a distinct token for '{account_name}'."
             )
@@ -445,10 +757,23 @@ def _save_token(reg, account_name, raw_token, *, home):
     )
     atomic_write_text(meta_file, meta_text, mode=0o600)
     invalidate_probe_cache(account_name, home=home)
-    # Also invalidate cached usage telemetry so rotated tokens re-check immediately
+    # Also invalidate cached usage telemetry & stale ledger auth blocks so rotated tokens recover immediately
     from claude_hub.usage import invalidate_usage_cache
 
     invalidate_usage_cache(account_name, home=home)
+    new_fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+    with contextlib.suppress(Exception):
+        from claude_hub.ledger import database
+
+        with database(home or resolve_home(), write=True) as db:
+            db.execute(
+                "DELETE FROM windows WHERE account=? AND generation NOT IN ('', ?)",
+                (account_name, new_fp),
+            )
+            db.execute(
+                "DELETE FROM windows WHERE account=? AND name='auth'",
+                (account_name,),
+            )
 
     return token_file, meta_file, mask_token(token)
 

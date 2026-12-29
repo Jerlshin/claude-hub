@@ -802,3 +802,102 @@ def console_keys():
             yield lambda: sys.stdin.read(1)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+@contextlib.contextmanager
+def console_keys_poll():
+    """Non-blocking / timeout single-key reader with arrow & paging key decoding.
+
+    Yields ``read(timeout: float | None = 0.25) -> str | None``. Returns ``None`` when no key
+    arrives within ``timeout`` seconds, enabling flicker-free live TUI auto-refresh.
+    """
+    if IS_WINDOWS:
+        import msvcrt
+
+        ext_map = {
+            "H": "UP",
+            "P": "DOWN",
+            "K": "LEFT",
+            "M": "RIGHT",
+            "I": "PGUP",
+            "Q": "PGDN",
+            "G": "HOME",
+            "O": "END",
+        }
+
+        def read(timeout: float | None = 0.25) -> str | None:
+            deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+            while True:
+                if msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key in ("\x00", "\xe0"):
+                        return ext_map.get(msvcrt.getwch(), "")
+                    return key
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.025)
+
+        yield read
+    else:
+        import select
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        csi_map = {
+            "A": "UP",
+            "B": "DOWN",
+            "C": "RIGHT",
+            "D": "LEFT",
+            "H": "HOME",
+            "F": "END",
+            "Z": "BTAB",
+            "5~": "PGUP",
+            "6~": "PGDN",
+            "1~": "HOME",
+            "4~": "END",
+        }
+
+        def _read_byte(wait: float) -> str:
+            r, _, _ = select.select([fd], [], [], max(0.0, wait))
+            if not r:
+                return ""
+            raw = os.read(fd, 1)
+            return raw.decode("utf-8", errors="replace") if raw else ""
+
+        def read(timeout: float | None = 0.25) -> str | None:
+            wait = None if timeout is None else max(0.0, timeout)
+            try:
+                r, _, _ = select.select([fd], [], [], wait)
+            except (InterruptedError, OSError):
+                return None
+            if not r:
+                return None
+            raw = os.read(fd, 1)
+            if not raw:
+                return ""
+            ch = raw.decode("utf-8", errors="replace")
+            if ch != "\x1b":
+                return ch
+            # Peek briefly for CSI / SS3 escape sequence (arrow keys, PgUp/PgDn, Shift-Tab)
+            nxt = _read_byte(0.02)
+            if not nxt:
+                return "\x1b"
+            if nxt in ("[", "O"):
+                seq = ""
+                for _ in range(4):
+                    c = _read_byte(0.015)
+                    if not c:
+                        break
+                    seq += c
+                    if c.isalpha() or c == "~":
+                        break
+                return csi_map.get(seq, "\x1b")
+            return "\x1b"
+
+        try:
+            tty.setcbreak(fd)
+            yield read
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)

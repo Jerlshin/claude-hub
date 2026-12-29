@@ -27,6 +27,7 @@ from claude_hub.auth import (
     token_fingerprint,
 )
 from claude_hub.compat import IS_MACOS, create_ssl_context, win_long_path
+from claude_hub.models import parse_unified_response
 from claude_hub.paths import atomic_write_text, locked, shared_dir
 
 DEFAULT_API_BASE = "https://api.anthropic.com"
@@ -69,7 +70,7 @@ UNIFIED_PREFIX = "anthropic-ratelimit-unified-"
 
 # Keep the historical client identifier the OAuth usage/headers probes were validated with;
 # override with CLAUDE_HUB_USER_AGENT if Anthropic ever requires something different.
-HTTP_USER_AGENT = os.environ.get("CLAUDE_HUB_USER_AGENT") or "claude-code/2.1.337"
+HTTP_USER_AGENT = os.environ.get("CLAUDE_HUB_USER_AGENT") or "claude-code/2.1.358"
 
 
 def _opt_float(val: Any) -> float | None:
@@ -110,9 +111,11 @@ class AccountUsage:
     unified_reset: float | None = None
     # `retry-after` of a throttling (non-quota) 429, as an absolute epoch.
     retry_until: float | None = None
+    # Model-scoped windows such as `seven_day_fable` (`7d_oi`) or `seven_day_sonnet`.
+    model_windows: dict[str, dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "account": self.account,
             "status": self.status,
             "five_hour_pct": self.five_hour_pct,
@@ -131,9 +134,13 @@ class AccountUsage:
             "unified_reset": self.unified_reset,
             "retry_until": self.retry_until,
         }
+        if self.model_windows:
+            d["model_windows"] = self.model_windows
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, cached: bool = True) -> AccountUsage:
+        mw = data.get("model_windows")
         return cls(
             account=str(data.get("account", "")),
             status=str(data.get("status") or "ERROR"),
@@ -152,6 +159,7 @@ class AccountUsage:
             cached=cached,
             unified_reset=_opt_float(data.get("unified_reset")),
             retry_until=_opt_float(data.get("retry_until")),
+            model_windows=mw if isinstance(mw, dict) else None,
         )
 
     @property
@@ -945,14 +953,15 @@ def _parse_unified_headers(
     body_text: str,
     *,
     token_fp: str,
+    model: str | None = None,
 ) -> AccountUsage:
     """Turn one response's status + ``anthropic-ratelimit-unified-*`` headers into an observation.
 
-    * quota rejection (see :func:`is_quota_rejection`) -> ``LIMITED``
+    * account-wide quota rejection (5h/7d/overall) -> ``LIMITED``
+    * model-specific plan ineligibility (e.g. Fable requires credits) or model-only quota rejection
+      -> keeps account ``OK`` for other models and records the model window separately
     * 2xx -> ``OK``
-    * 429 *without* a quota rejection (burst/concurrency throttling, or a request no plan can
-      serve) -> ``OK`` with the header numbers, ``retry_until`` from ``retry-after`` and a
-      message saying so; it says nothing bad about the account's 5h/7d quota
+    * 429 *without* a quota rejection (burst/concurrency throttling) -> ``OK`` with ``retry_until``
     * other non-2xx with unified headers -> ``OK`` with the numbers; without them -> ``ERROR``
     * 401 -> ``REVOKED`` when the body says revoked, else ``ERROR``
     """
@@ -979,21 +988,30 @@ def _parse_unified_headers(
             token_fp=token_fp,
         )
 
-    def _lc(key: str) -> str | None:
-        v = low_h.get(UNIFIED_PREFIX + key)
-        return v.lower() if v else None
-
-    fh_pct = _util_pct(low_h.get(UNIFIED_PREFIX + "5h-utilization"))
-    sd_pct = _util_pct(low_h.get(UNIFIED_PREFIX + "7d-utilization"))
-    fh_reset = _parse_epoch(low_h.get(UNIFIED_PREFIX + "5h-reset"))
-    sd_reset = _parse_epoch(low_h.get(UNIFIED_PREFIX + "7d-reset"))
-    fh_stat = _lc("5h-status")
-    sd_stat = _lc("7d-status")
-    claim = _opt_str(low_h.get(UNIFIED_PREFIX + "representative-claim"))
-    overage = _lc("overage-status")
-    unified_reset = _parse_epoch(low_h.get(UNIFIED_PREFIX + "reset"))
+    parsed = parse_unified_response(http_code, low_h, body_text, model=model)
+    w5 = parsed.windows.get("five_hour")
+    w7 = parsed.windows.get("seven_day")
+    fh_pct = w5.pct if w5 else None
+    sd_pct = w7.pct if w7 else None
+    fh_reset = w5.reset if w5 else None
+    sd_reset = w7.reset if w7 else None
+    fh_stat = w5.status if w5 else None
+    sd_stat = w7.status if w7 else None
+    claim = parsed.representative_claim
+    overage = parsed.overage_status
+    unified_reset = parsed.unified_reset
     retry_until = _parse_retry_after(low_h.get("retry-after"), now)
     has_unified = any(k.startswith(UNIFIED_PREFIX) for k in low_h)
+
+    model_wins: dict[str, dict[str, Any]] = {}
+    for wname, wobj in parsed.windows.items():
+        if wname not in ("five_hour", "seven_day"):
+            model_wins[wname] = {
+                "pct": wobj.pct,
+                "reset": wobj.reset,
+                "status": wobj.status,
+                "scope_id": wobj.scope_id,
+            }
 
     common: dict[str, Any] = {
         "account": account,
@@ -1007,13 +1025,35 @@ def _parse_unified_headers(
         "checked_at": now,
         "token_fp": token_fp,
         "unified_reset": unified_reset,
+        "model_windows": model_wins or None,
     }
 
-    if is_quota_rejection(low_h):
+    if parsed.is_account_quota_rejection:
         return AccountUsage(
             status="LIMITED",
             five_hour_status=fh_stat,
             seven_day_status=sd_stat,
+            message=_limit_message(claim, fh_stat, sd_stat),
+            retry_until=retry_until,
+            **common,
+        )
+
+    if parsed.is_model_plan_ineligible:
+        reason = parsed.model_signal.reason if parsed.model_signal else "model requires credits"
+        return AccountUsage(
+            status="OK",
+            five_hour_status=fh_stat,
+            seven_day_status=sd_stat,
+            message=reason,
+            **common,
+        )
+
+    if parsed.is_model_quota_rejection:
+        # Only a model-specific window (e.g. seven_day_fable) was rejected; keep base account OK
+        return AccountUsage(
+            status="OK",
+            five_hour_status=fh_stat or ("allowed" if fh_pct is not None else None),
+            seven_day_status=sd_stat or ("allowed" if sd_pct is not None else None),
             message=_limit_message(claim, fh_stat, sd_stat),
             retry_until=retry_until,
             **common,
@@ -1062,6 +1102,7 @@ def _parse_unified_headers(
         message=f"HTTP {http_code}",
         checked_at=now,
         token_fp=token_fp,
+        model_windows=model_wins or None,
     )
 
 
@@ -1073,7 +1114,7 @@ def fetch_account_usage(
     zero_cost_first: bool = False,
     timeout: int = 12,
 ) -> AccountUsage:
-    """Fetch live 5-hour & 7-day quota utilization for a single account."""
+    """Fetch live 5-hour, 7-day & model-scoped quota utilization for a single account."""
     name = acc["name"]
     cdir = pathlib.Path(acc["config_dir"])
     fp = token_fingerprint(cdir)
@@ -1081,8 +1122,6 @@ def fetch_account_usage(
     mdl = model or os.environ.get("CLAUDE_HUB_USAGE_MODEL") or DEFAULT_USAGE_MODEL
     now = time.time()
 
-    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base):
-        raise ValueError("Use native statusline readings or explicit claude-hub status --cli-probe")
     file_token = read_token_file(cdir)
 
     # Optional zero-cost path: try the stored OAuth login's `/api/oauth/usage` first when there is
@@ -1116,7 +1155,7 @@ def fetch_account_usage(
         }
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"{base.rstrip('/')}/v1/messages",
+        f"{base.rstrip('/')}/v1/messages?beta=true",
         data=payload,
         method="POST",
         headers={
@@ -1132,14 +1171,14 @@ def fetch_account_usage(
         with urllib.request.urlopen(req, timeout=timeout, context=create_ssl_context()) as resp:
             hdrs = dict(resp.headers.items())
             body = resp.read().decode("utf-8", errors="replace")
-            return _parse_unified_headers(name, resp.status, hdrs, body, token_fp=fp)
+            return _parse_unified_headers(name, resp.status, hdrs, body, token_fp=fp, model=mdl)
     except urllib.error.HTTPError as exc:
         hdrs = dict(exc.headers.items()) if exc.headers else {}
         try:
             body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         except OSError:
             body = ""
-        return _parse_unified_headers(name, exc.code, hdrs, body, token_fp=fp)
+        return _parse_unified_headers(name, exc.code, hdrs, body, token_fp=fp, model=mdl)
     except TimeoutError:
         return AccountUsage(
             account=name,
@@ -1182,9 +1221,6 @@ def fetch_all_usage(
     t0 = time.monotonic()
     now = time.time()
     results: dict[str, AccountUsage] = {}
-    base = api_base or os.getenv("CLAUDE_HUB_API_BASE", "")
-    if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", base):
-        return load_cached_usage_map(accounts, home=home), 0.0
     to_fetch: list[dict[str, Any]] = []
     ttl = max_age if max_age is not None else (USAGE_CACHE_TTL_SECONDS if use_cache else None)
     skip = set(skip_probe)

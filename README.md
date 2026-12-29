@@ -1,42 +1,100 @@
 # claude-hub
 
-Choose a Claude Code profile for a long run, see what happened overnight, and resume from a local transcript. Python 3.10+, standard library only, on macOS, Linux and Windows.
+**Unified, CLI-native live orchestration layer for managing multiple Claude Code subscription accounts across macOS, Linux, and Windows.**
 
-**Upgrading from 0.4?** [Read the migration notes first](docs/migration.md). Native Claude Code owns authentication, renewal and inference. The pool chooses at launch. It cannot move a running subscription session or promise automatic overnight continuation. Permission bypass is opt-in.
+`claude-hub` makes multiple independently authenticated Claude accounts feel like one resilient, quota-aware execution environment—operating transparently beneath Claude Code with **zero-restart live account switching at request boundaries**, intelligent expiring-capacity scheduling, model-specific capability isolation, durable SQLite analytics, an interactive 6-tab terminal dashboard, and AES-256-GCM encrypted cross-machine synchronization.
 
-## Set up
+> **Upgrading from v0.4 or v0.5?** Read [docs/migration.md](docs/migration.md) (automatic lossless SQLite v1 → v2 migration with backup & rollback).
 
-Install [Claude Code](https://code.claude.com/docs/en/overview) and the [release wheel](https://github.com/Jerlshin/claude-hub/releases/latest). For example, in a terminal with uv installed, run
+---
+
+## Key Capabilities
+
+- **Zero-restart live account switching (`claude-hub run` / `claude-switch`)**: A lightweight `127.0.0.1`-only loopback auth router switches the serving account between requests inside a single long-lived Claude Code process—preserving PID, terminal, conversation history, scratchpad, tasks, MCPs, and live background shells/monitors without handoff summaries or modifying project files.
+- **Native session & thinking continuity**: Forwards requests verbatim first (verified HTTP 200 across distinct personal orgs with extended/adaptive thinking on Claude Opus 5.6); falls back cleanly (`thinking-binding-controls-2026-08-01` → surgical foreign-thinking strip) only if a strict org/model returns HTTP 400 signature mismatch, logging the exact continuity mode.
+- **Model-specific capability isolation**: Evaluates `Opus`, `Sonnet`, `Haiku`, `Fable`, `Mythos`, and future model families independently. A plan lacking Fable credits fails over transparently to a Fable-eligible account without poisoning Opus or Sonnet routing.
+- **Intelligent quota-aware scheduling**: Dynamically scores accounts using earliest-expiring usable weekly/5h capacity, EWMA burn velocity, confidence-adjusted dynamic safety margins, concurrent leases, session cache-warmth affinity, anti-oscillation hysteresis, and circuit breakers—with an intelligible explanation for every decision.
+- **Comprehensive persistent analytics (`claude-hub stats`)**: Durable WAL-mode SQLite ledger passively captures input, output, 5m & 1h cache creation, cache read, and thinking tokens from compressed SSE streams and native hooks—with daily/weekly/monthly/yearly/custom reports, latency percentiles (TTFB & total p50–p99), tok/s throughput, cache hit rates & savings, and versioned API-equivalent cost estimates (distinct from subscription charges).
+- **Interactive 6-tab TUI (`claude-hub tui`)**: Flicker-free live auto-refreshing dashboard (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`) with Unicode + ASCII fallback charts, narrow-terminal layouts, keyboard switching, and `NO_COLOR` support.
+- **Local-first encrypted cross-machine sync (`claude-hub sync init|join|now`)**: AES-256-GCM authenticated op-log sync over a shared folder or private Git repo across macOS, Windows, and Linux—with HLC clock-skew handling, idempotent CRDT merges, opt-in conflict-safe transcript sync, and a strict firewall ensuring OAuth tokens and local PIDs never leave the host.
+
+---
+
+## Installation
+
+Requires **Python 3.10+** and [Claude Code](https://code.claude.com/docs/en/overview). Single runtime dependency: `cryptography` (prebuilt abi3 wheels).
 
 ```sh
-uv tool install https://github.com/Jerlshin/claude-hub/releases/download/v0.5.0/claude_hub-0.5.0-py3-none-any.whl
-claude-hub init
-claude-hub doctor
+# Install the release wheel with uv (recommended)
+uv tool install https://github.com/Jerlshin/claude-hub/releases/download/v1.0.0/claude_hub-1.0.0-py3-none-any.whl
+
+# Or one-command installer (macOS / Linux)
+curl -fsSL https://raw.githubusercontent.com/Jerlshin/claude-hub/main/scripts/install.sh | bash
 ```
 
-Back up profiles first. Init discovers profiles and merges shared files on this computer, including transcripts, memory, plans and skills. Only combine accounts you trust with each other's data. Optional shell shortcuts use `init --install-shell` (add `--shell powershell` on Windows). Open a new terminal afterwards. For another profile use `claude-hub add work`, then `claude-hub launch work --login auth login`. Existing one-year tokens also work.
-
-## Before leaving a task
-
-```sh
-claude-hub observe --install
-claude-hub statusline --install
-claude-hub overview --model opus
-claude-hub pool -a work,default --dry-run --json -- --model opus
-claude-hub pool -a work,default --wait 28800 -- --model opus
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Jerlshin/claude-hub/main/scripts/install.ps1 | iex
 ```
 
-The first two commands opt in to local hook and quota observations for new sessions. Review the hook settings in Claude Code. Existing custom status lines are preserved unless you explicitly use `--force`. The eight-hour wait applies **before** launching. For unattended use, configure appropriate native permissions and verify your intended workflow in a supervised session first.
-
-## In the morning
+Initialize and verify:
 
 ```sh
-claude-hub
+claude-hub init --install-shell           # add `--shell powershell` on Windows
+exec $SHELL                               # or open a new terminal / `. $PROFILE`
+claude-hub token work                     # store isolated 1-year setup-token (0600)
+claude-hub statusline --install           # optional: show live serving account in Claude Code
+claude-hub observe --install              # optional: capture native hook telemetry too
+claude-hub doctor                         # verify links, perms, SQLite, auth isolation & router
+```
+
+---
+
+## Everyday Usage
+
+```sh
+# Launch live-routed Claude Code with automatic mid-session account switching
+claude-hub run
+claude-hub run -a work,backup --model opus
+claude-hub run --direct                   # bypass live router for one run
+
+# Switch a running routed session in place (no restart) or unpin back to auto
+claude-hub switch latest --to backup
+claude-hub switch latest --unpin
+
+# Live 6-tab TUI, fleet capacity bars & persistent analytics
 claude-hub tui
-claude-hub history --period weekly --group project
-claude-hub overview --model fable --json
+claude-hub usage --watch
+claude-hub stats --range month --by model
+claude-hub accounts --health
+claude-hub sessions --all
+
+# Encrypted cross-machine sync (macOS <-> Windows <-> Linux; never syncs tokens)
+claude-hub sync init ~/Sync/claude-hub --backend folder
+claude-hub sync join ~/Sync/claude-hub    # on your other computer
+claude-hub sync now
+claude-hub sync backup ~/claude-hub.chbak
 ```
 
-Use Tab or 1–4 for sessions, accounts, history and decisions. Move with j/k, inspect with Enter, filter with /, refresh with r, exit with q. Piped output is plain text. A profile identifies the local launch or hook source. The billing identity and server-side progress can remain unknown. Check the transcript and external effects before repeating any work.
+---
 
-See [recovery workflows](docs/workflows.md), [scheduling and flags](docs/configuration.md), [storage and attribution](docs/architecture.md), [troubleshooting](docs/troubleshooting.md), [release evidence](docs/release-0.5.md), [security](SECURITY.md) and [changes](CHANGELOG.md).
+## Honest Operational Boundaries
+
+- **Prompt caches on switch**: Switching to a different organization warms the conversation prefix cache on the target org (global system-prompt cache hits still occur; verified empirically).
+- **Hidden provider-side reasoning state**: Conversation transcripts and signed thinking blocks are preserved natively, but inaccessible server-side internal state is never claimed to transfer.
+- **Ambiguous POST safety**: Pre-send TCP/TLS connect errors retry with exponential backoff; once request bytes are transmitted, ambiguous mid-stream disconnects are never blindly replayed (preventing duplicate tool calls or edits).
+- **Machine boundaries**: Cross-machine sync unifies analytics, quota observations, switches, capabilities, preferences, and (opt-in) transcripts—never OAuth tokens or live OS process memory/PIDs.
+
+---
+
+## Documentation
+
+- [Architecture & Internals](docs/architecture.md)
+- [Workflows & Operations](docs/workflows.md)
+- [Configuration & Scheduling](docs/configuration.md)
+- [Migration & Rollback (v0.4 / v0.5 → v1.0)](docs/migration.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Security Policy](SECURITY.md)
+- [Engineering Plan & Verification Matrix](docs/ENGINEERING_PLAN.md)
+- [Architectural Decision Records](docs/adr/) · [Protocol Research Log](docs/research/2026-12-protocol-and-ecosystem.md)
+- [Changelog](CHANGELOG.md)
