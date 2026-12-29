@@ -7,6 +7,7 @@ touches real credentials, running sessions, or external APIs. Outputs JSON with 
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import http.client
 import http.server
 import json
@@ -222,7 +223,132 @@ def run(home: pathlib.Path, upstream: int) -> dict:
         "pull_decrypt_merge_ms": round(pull_ms, 2),
     }
 
-    # 5. TUI data load + 6-tab frame render latency
+    # 5. Real-time WebSocket distributed sync & transactional reservation benchmarks (v1.1.0)
+    from claude_hub.cloud_sync import (
+        CloudSyncDaemon,
+        bootstrap_cloud_sync,
+        create_cloud_invite,
+        join_cloud_sync,
+        notify_sync_daemon,
+        release_global_reservation_remote,
+        request_global_reservation,
+    )
+    from claude_hub.ledger import enqueue_outbox
+    from claude_hub.paths import machine_id as get_mid
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+    from tests.test_distributed_sync import DaemonThread, FullProtocolTestServer
+
+    coord_srv = FullProtocolTestServer(home / "bench-coordinator.sqlite3")
+    coord_srv.start()
+    peer_c = home / "peer-cloud-b"
+    (peer_c / ".claude-shared").mkdir(parents=True, exist_ok=True)
+    bootstrap_cloud_sync(coord_srv.url, coord_srv.bootstrap_secret, home=home, auto_start=False)
+    inv_c = create_cloud_invite(home=home)
+    join_cloud_sync(coord_srv.url, inv_c["invite_code"], home=peer_c, auto_start=False)
+
+    d1 = DaemonThread(home, batch_interval=0.2)
+    d2 = DaemonThread(peer_c, batch_interval=0.2)
+    d1.start()
+    d2.start()
+    try:
+        # Measure end-to-end event propagation latency (Machine A -> Coordinator -> Machine B SQLite)
+        prop_ms: list[float] = []
+        gid_bench = "acct_v1_bench000000000001"
+        mid_a = get_mid(home)
+        b_sent_0 = d1.daemon.bytes_sent
+        for i in range(25):
+            target_pct = float(10 + i * 2)
+            t0 = time.perf_counter()
+            with database(home, write=True) as db:
+                enqueue_outbox(
+                    db,
+                    "quota_observation",
+                    {
+                        "global_account_id": gid_bench,
+                        "window_name": "five_hour",
+                        "pct": target_pct,
+                        "resets_at": now + 7200.0,
+                        "status": "allowed",
+                        "observed_at": time.time() + i * 0.01,
+                        "source_machine": mid_a,
+                    },
+                    urgency="immediate",
+                )
+            notify_sync_daemon(home)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with database(peer_c, write=False) as db2:
+                    row = db2.execute(
+                        "SELECT pct FROM global_windows WHERE global_account_id=? AND window_name='five_hour'",
+                        (gid_bench,),
+                    ).fetchone()
+                    if row and float(row["pct"]) >= target_pct:
+                        break
+                time.sleep(0.002)
+            prop_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        bytes_per_event = round((d1.daemon.bytes_sent - b_sent_0) / 25.0, 1)
+
+        # Measure transactional reservation + release coordination latency
+        res_ms: list[float] = []
+        for i in range(25):
+            t0 = time.perf_counter()
+            r = request_global_reservation(
+                home,
+                idempotency_key=f"bench-res-{i}",
+                candidates=[
+                    {
+                        "global_account_id": gid_bench,
+                        "local_profile": "default",
+                        "score": 40.0,
+                        "base_threshold": 96.0,
+                        "dynamic_margin": True,
+                        "priority": 1,
+                    }
+                ],
+                estimated_cost_pct=2.0,
+                ttl_s=30.0,
+            )
+            res_ms.append((time.perf_counter() - t0) * 1000.0)
+            if r and r.get("granted") and r.get("reservation"):
+                release_global_reservation_remote(
+                    home,
+                    r["reservation"]["reservation_id"],
+                    r["reservation"]["fencing_token"],
+                )
+
+        # Measure standalone sync daemon RSS memory
+        proc_d = subprocess.Popen(
+            [sys.executable, "-m", "claude_hub.cloud_sync", "--home", str(peer_c)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.5)
+        sync_daemon_rss = _rss_kib(proc_d.pid)
+        proc_d.terminate()
+        with contextlib.suppress(Exception):
+            proc_d.wait(timeout=3)
+
+        results["cloud_sync"] = {
+            "event_propagation_p50_ms": round(statistics.median(prop_ms), 2),
+            "event_propagation_p95_ms": _percentile(prop_ms, 95),
+            "reservation_rtt_p50_ms": round(statistics.median(res_ms), 2),
+            "reservation_rtt_p95_ms": _percentile(res_ms, 95),
+            "avg_bytes_per_event": bytes_per_event,
+            "sync_daemon_rss_kib": sync_daemon_rss,
+            "coordinator_ws_in": coord_srv.emu.ws_msgs_in,
+            "coordinator_sql_writes": coord_srv.emu.sql_writes,
+            "free_tier_headroom_note": "25 events + 25 reservations = ~3 billable reqs (0.003% of 100k/day Free limit)",
+        }
+        # Avoid unused import lint warning
+        _ = CloudSyncDaemon
+    finally:
+        d1.stop()
+        d2.stop()
+        coord_srv.stop()
+
+    # 6. TUI data load + 6-tab frame render latency
     t0 = time.perf_counter()
     tdata = load_tui_data(home, range_name="all", group_by="account")
     load_ms = (time.perf_counter() - t0) * 1000.0

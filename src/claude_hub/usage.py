@@ -801,7 +801,6 @@ def _overlay_global_windows(
         seven_day_reset=seven_reset,
         five_hour_status=five_status,
         seven_day_status=seven_status,
-        unified_status="rejected" if is_lim else (rec.unified_status if rec else "allowed"),
         unified_reset=rec.unified_reset if rec else None,
         representative_claim=rec.representative_claim if rec else "",
         retry_until=rec.retry_until if rec else None,
@@ -809,7 +808,7 @@ def _overlay_global_windows(
         checked_at=checked_at or now,
         cached=True,
         token_fp=cur_fp,
-        model_windows=model_wins,
+        model_windows=model_wins or None,
     )
 
 

@@ -756,7 +756,7 @@ def decide_schedule(
     eff_threshold = max(50.0, threshold - 5.0) if cloud_stale else threshold
 
     candidates: list[AccountCandidate] = []
-    with database(home, write=reserve) as db:
+    with database(home, write=False) as db:
         if not model and session:
             prev_mod = db.execute(
                 "SELECT model FROM events WHERE session=? AND model IS NOT NULL "
@@ -1027,80 +1027,82 @@ def decide_schedule(
             estimated_cost_pct=estimated_cost_pct,
         )
 
-        if cloud_stale:
-            stale_note = "cloud offline — conservative margin"
-            decision = dataclasses.replace(
-                decision,
-                cloud_stale=True,
-                reason=f"{decision.reason} · {stale_note}" if decision.reason else stale_note,
-            )
+    if cloud_stale:
+        stale_note = "cloud offline — conservative margin"
+        decision = dataclasses.replace(
+            decision,
+            cloud_stale=True,
+            reason=f"{decision.reason} · {stale_note}" if decision.reason else stale_note,
+        )
 
-        # Transactional global reservation via Cloudflare coordinator when connected
-        if reserve and cloud_connected and decision.selected:
-            excl = exclude or set()
-            min_tier = 1 if allow_grace_tier else 2
-            viable = sorted(
-                [e for e in decision.accounts if e.account not in excl and e.tier >= min_tier],
-                key=lambda e: e.rank,
-                reverse=True,
+    # Transactional global reservation via Cloudflare coordinator OUTSIDE any SQLite write lock
+    # so the local sync daemon can persist the granted reservation immediately without contention!
+    if reserve and cloud_connected and decision.selected:
+        excl = exclude or set()
+        min_tier = 1 if allow_grace_tier else 2
+        viable = sorted(
+            [e for e in decision.accounts if e.account not in excl and e.tier >= min_tier],
+            key=lambda e: e.rank,
+            reverse=True,
+        )
+        req_cands = []
+        for e in viable:
+            gid = l2g.get(e.account)
+            if not gid:
+                continue
+            acc_obj = next((a for a in accounts if a["name"] == e.account), None)
+            req_cands.append(
+                {
+                    "global_account_id": gid,
+                    "local_profile": e.account,
+                    "score": round(e.score, 3),
+                    "base_threshold": float(eff_threshold),
+                    "dynamic_margin": bool(dynamic_margin),
+                    "priority": int(acc_obj.get("priority", 99)) if acc_obj else 99,
+                }
             )
-            req_cands = []
-            for e in viable:
-                gid = l2g.get(e.account)
-                if not gid:
-                    continue
-                acc_obj = next((a for a in accounts if a["name"] == e.account), None)
-                req_cands.append(
-                    {
-                        "global_account_id": gid,
-                        "local_profile": e.account,
-                        "score": round(e.score, 3),
-                        "base_threshold": float(eff_threshold),
-                        "dynamic_margin": bool(dynamic_margin),
-                        "priority": int(acc_obj.get("priority", 99)) if acc_obj else 99,
-                    }
+        if req_cands:
+            idemp = f"res-{mid}-{session or 'launch'}-{uuid.uuid4().hex[:10]}"
+            resp = None
+            with contextlib.suppress(Exception):
+                resp = request_global_reservation(
+                    home,
+                    idempotency_key=idemp,
+                    candidates=req_cands,
+                    session_id=session,
+                    model=model or None,
+                    estimated_cost_pct=max(3.0, estimated_cost_pct),
+                    ttl_s=45.0,
+                    timeout=1.2,
                 )
-            if req_cands:
-                idemp = f"res-{mid}-{session or 'launch'}-{uuid.uuid4().hex[:10]}"
-                resp = None
-                with contextlib.suppress(Exception):
-                    resp = request_global_reservation(
-                        home,
-                        idempotency_key=idemp,
-                        candidates=req_cands,
-                        session_id=session,
-                        model=model or None,
-                        estimated_cost_pct=max(3.0, estimated_cost_pct),
-                        ttl_s=45.0,
-                        timeout=1.2,
+            if isinstance(resp, dict) and "granted" in resp:
+                if resp.get("granted"):
+                    res_obj = resp.get("reservation") or {}
+                    sel_prof = str(resp.get("selected_local_profile") or decision.selected)
+                    if sel_prof not in {a["name"] for a in accounts}:
+                        sel_prof = g2l.get(str(res_obj.get("global_account_id") or ""), decision.selected)
+                    reason_txt = decision.reason or str(resp.get("reason") or "global reservation")
+                    if "global reservation" not in reason_txt:
+                        reason_txt = f"{reason_txt} · global reservation"
+                    decision = dataclasses.replace(
+                        decision,
+                        selected=sel_prof,
+                        reason=reason_txt,
+                        reservation_id=str(res_obj.get("reservation_id") or "") or None,
+                        fencing_token=int(res_obj["fencing_token"]) if res_obj.get("fencing_token") is not None else None,
+                        cloud_coordinated=True,
                     )
-                if isinstance(resp, dict) and "granted" in resp:
-                    if resp.get("granted"):
-                        res_obj = resp.get("reservation") or {}
-                        sel_prof = str(resp.get("selected_local_profile") or decision.selected)
-                        if sel_prof not in {a["name"] for a in accounts}:
-                            sel_prof = g2l.get(str(res_obj.get("global_account_id") or ""), decision.selected)
-                        reason_txt = decision.reason or str(resp.get("reason") or "global reservation")
-                        if "global reservation" not in reason_txt:
-                            reason_txt = f"{reason_txt} · global reservation"
-                        decision = dataclasses.replace(
-                            decision,
-                            selected=sel_prof,
-                            reason=reason_txt,
-                            reservation_id=str(res_obj.get("reservation_id") or "") or None,
-                            fencing_token=int(res_obj["fencing_token"]) if res_obj.get("fencing_token") is not None else None,
-                            cloud_coordinated=True,
-                        )
-                    else:
-                        decision = dataclasses.replace(
-                            decision,
-                            selected=None,
-                            reason=str(resp.get("reason") or "all accounts reserved globally"),
-                            ready_at=_opt_float(resp.get("earliest_ready_at")) or decision.ready_at,
-                            cloud_coordinated=True,
-                        )
+                else:
+                    decision = dataclasses.replace(
+                        decision,
+                        selected=None,
+                        reason=str(resp.get("reason") or "all accounts reserved globally"),
+                        ready_at=_opt_float(resp.get("earliest_ready_at")) or decision.ready_at,
+                        cloud_coordinated=True,
+                    )
 
-        if reserve:
+    if reserve:
+        with database(home, write=True) as db:
             if decision.selected:
                 sel_gid = l2g.get(decision.selected)
                 acquire_lease(
