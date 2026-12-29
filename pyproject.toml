@@ -47,6 +47,7 @@ classifiers = [
 ]
 dependencies = [
   "cryptography>=43.0",
+  "websockets>=14.0",
 ]
 
 [project.optional-dependencies]
