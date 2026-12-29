@@ -285,7 +285,7 @@ class TestIntelligentScheduler:
                 build_window_snapshot("seven_day", 50.0, now + 5 * 86400, now - 5400, "router", now=now),
             ],
         )
-        d1 = select_from_candidates([expiring_high_conf], now=now, dynamic_margin=True)
+        d1 = select_from_candidates([expiring_high_conf], now=now, current_account="expiring", dynamic_margin=True)
         assert d1.selected == "expiring"
         assert d1.accounts[0].effective_ceiling > 97.5
 

@@ -18,6 +18,7 @@ from .auth import (
     read_token_meta,
     token_fingerprint,
 )
+from .errors import NoEligibleAccountError
 from .ledger import acquire_lease, database, event, upsert_window
 from .paths import machine_id
 from .usage import _opt_float, _parse_epoch, load_usage_cache
@@ -370,7 +371,7 @@ def decide(
     )
 
 
-class Unavailable(RuntimeError):
+class Unavailable(NoEligibleAccountError):
     def __init__(self, result):
         self.result = result
         when = result["ready_at"]
@@ -379,5 +380,6 @@ class Unavailable(RuntimeError):
             "No eligible profile. Earliest known reset "
             + stamp
             + ". "
-            + " / ".join(r["account"] + " " + r["reason"] for r in result["accounts"])
+            + " / ".join(r["account"] + " " + r["reason"] for r in result["accounts"]),
+            details=result if isinstance(result, dict) else None,
         )

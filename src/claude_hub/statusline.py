@@ -187,7 +187,7 @@ def render_statusline(
     cache = cache if isinstance(cache, dict) else {}
 
     usage = _usage_from_stdin(payload)
-    if usage is None and slot:
+    if usage is None:
         entry = cache.get(serving)
         if isinstance(entry, dict):
             usage = {
@@ -196,6 +196,7 @@ def render_statusline(
                 "seven_day_pct": _num(entry.get("seven_day_pct")),
                 "seven_day_reset": _epoch(entry.get("seven_day_reset")),
                 "status": entry.get("status"),
+                "model_windows": entry.get("model_windows"),
             }
 
     acct_txt = _paint(serving, BOLD + CYAN, color)
@@ -222,7 +223,13 @@ def render_statusline(
     else:
         parts.append(_paint("quota: no data yet", DIM, color))
 
-    if len(names) > 1 and slot:
+    pc = payload.get("prompt_cache")
+    if isinstance(pc, dict) and pc.get("hit_ratio") is not None:
+        hr = _num(pc.get("hit_ratio"))
+        if hr is not None:
+            parts.append(_paint(f"cache {int(round(hr * 100))}%", DIM, color))
+
+    if len(names) > 1:
         ready = [n for n in names if isinstance(cache.get(n), dict) and _eligible(cache[n], threshold, cur)]
         unknown = [n for n in names if not isinstance(cache.get(n), dict)]
         summary = f"{len(ready)}/{len(names)} ready"

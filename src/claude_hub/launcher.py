@@ -11,7 +11,11 @@ stays the default because it starts a few milliseconds faster, but both share id
    ``--keychain``/``--login``, ``CLAUDE_AUTH_MODE=keychain``, ``setup-token`` or
    ``auth login|logout`` is used.
 4. Point ``CLAUDE_CODE_TMPDIR`` at the persistent shared scratchpad (never a link).
-5. Native permissions and routing by default.
+5. Route API traffic through the local loopback ``claude-hub`` router by default so live
+   sessions support zero-restart account switching, proactive rotation, and reactive failover
+   (opt out with ``--direct``, ``CLAUDE_HUB_PROXY=0``, or an external ``ANTHROPIC_BASE_URL``).
+6. Keep Claude Code's own permission checks unless ``--skip-permissions`` or
+   ``CLAUDE_HUB_SKIP_PERMISSIONS=1`` is explicitly enabled.
 """
 
 from __future__ import annotations
@@ -147,7 +151,7 @@ def _resolve_claude_bin(env: Mapping[str, str], reg: dict[str, Any], home: pathl
 
 def _parse_leading_flags(args: list[str], env: Mapping[str, str]) -> tuple[list[str], str, str, str]:
     auth_mode = env.get("CLAUDE_AUTH_MODE", "auto") or "auto"
-    use_proxy = env.get("CLAUDE_HUB_PROXY", "0") or "0"
+    use_proxy = env.get("CLAUDE_HUB_PROXY", "1") or "1"
     skip_perms = env.get("CLAUDE_HUB_SKIP_PERMISSIONS", "0") or "0"
     rest = list(args)
     while rest:
@@ -267,14 +271,14 @@ def build_launch(
     preset_slot = out_env.pop("CLAUDE_HUB_SLOT_FOR_EXEC", "")
     spec = LaunchSpec(account=account, argv=[], env=out_env, profile_dir=profile_dir)
 
-    if not skip_proxy and re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+", out_env.get("CLAUDE_HUB_API_BASE", "")):
+    if not skip_proxy:
         ep = _router_endpoint(home)
         if ep is None and ensure_router:
             try:
                 from claude_hub.router import ensure_router_running
 
                 ensure_router_running(home)
-            except Exception as exc:  # router is an optimization: fall back to direct mode
+            except Exception as exc:  # router is resilient: fall back to direct mode if bind fails
                 spec.notes.append(f"router unavailable, launching direct ({exc})")
             ep = _router_endpoint(home)
         if ep is not None:
@@ -282,6 +286,7 @@ def build_launch(
             slot = preset_slot or f"p{os.getpid()}-{int(time.time())}"
             out_env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}/r/{secret}/{account}/{slot}"
             out_env["CLAUDE_HUB_SLOT"] = slot
+            out_env.setdefault("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1")
             spec.routed = True
             spec.slot = slot
 
@@ -336,7 +341,9 @@ For each launch it:
     (CLAUDE_CONFIG_DIR, unset for the default ~/.claude profile)
   • injects only that account's 1-year token, unless the interactive login is requested
   • points CLAUDE_CODE_TMPDIR at the persistent shared scratchpad
-  • uses native Claude Code permissions and authentication by default
+  • routes API traffic through the local claude-hub loopback router for zero-restart live
+    account switching, proactive rotation and failover (opt out with --direct / CLAUDE_HUB_PROXY=0)
+  • keeps Claude Code's native permission checks unless --skip-permissions is passed
 
 claude-hub flags (must come right after the account; everything else goes to Claude Code):
   --login, --keychain       use Claude Code's interactive login (macOS Keychain, or

@@ -283,6 +283,7 @@ def _compute_dynamic_ceiling(
     active_sessions: int,
     estimated_cost_pct: float,
     now: float,
+    allow_expiry_squeeze: bool = False,
 ) -> tuple[float, float, float, float, float]:
     """Compute ``(effective_ceiling, total_margin, conc_res, vel_res, unc_res)``."""
     base_margin = max(1.0, 100.0 - base_threshold)
@@ -296,8 +297,10 @@ def _compute_dynamic_ceiling(
 
     avg_conf = sum(w.confidence for w in observed) / len(observed) if observed else 0.35
 
-    # Check if any observed window is expiring soon with high confidence & single-session load:
-    # operating closer to 100% avoids stranding usable capacity right before reset.
+    # An already-active session on a high-confidence, low-burn expiring account can safely
+    # squeeze closer to 100% (up to 98.5%) to avoid stranding expiring capacity; cold new
+    # session launches respect base_threshold as their upper ceiling and widen margins
+    # defensively under concurrency, high burn velocity, or stale telemetry.
     soonest_h = min(
         ((w.reset_at - now) / 3600.0 for w in observed if w.reset_at and w.reset_at > now),
         default=None,
@@ -305,9 +308,14 @@ def _compute_dynamic_ceiling(
     max_burn = max((w.burn_rate_per_h or 0.0 for w in observed), default=0.0)
     max_delta = max((w.delta for w in observed), default=0.0)
 
-    expiring_soon = soonest_h is not None and soonest_h <= 4.0 and avg_conf >= 0.80 and active_sessions <= 1
+    expiring_soon = (
+        allow_expiry_squeeze
+        and soonest_h is not None
+        and soonest_h <= 4.0
+        and avg_conf >= 0.80
+        and active_sessions <= 1
+    )
     if expiring_soon and max_burn < 15.0:
-        # Tighten base margin safely down to 1.5pp (effective ceiling up to 98.5%)
         base_margin = min(base_margin, 1.5)
 
     conc_res = min(15.0, 2.5 * max(0, active_sessions))
@@ -347,6 +355,7 @@ def evaluate_candidate(
         active_sessions=cand.active_sessions,
         estimated_cost_pct=estimated_cost_pct,
         now=now,
+        allow_expiry_squeeze=bool(current_account and cand.account == current_account),
     )
 
     hard_blocks: list[str] = []

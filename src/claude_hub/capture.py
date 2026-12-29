@@ -168,8 +168,7 @@ def capture(payload, *, status=False):
         not acc
         or not is_full_session_id(sid)
         or os.getenv("CLAUDE_HUB_PROBING")
-        or os.getenv("CLAUDE_HUB_SLOT")
-        or os.getenv("ANTHROPIC_BASE_URL")
+        or (os.getenv("ANTHROPIC_BASE_URL") and not os.getenv("CLAUDE_HUB_SLOT"))
     ):
         return
     path = Path(acc["config_dir"])
