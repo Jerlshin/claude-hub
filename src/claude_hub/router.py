@@ -891,7 +891,12 @@ def pick_router_port(preferred: int = DEFAULT_ROUTER_PORT) -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             return int(s.getsockname()[1])
-    for cand in range(preferred, preferred + PORT_SCAN_RANGE):
+    # Give a freshly crashed router socket a brief window to finish releasing the port
+    for _ in range(5):
+        if _port_is_available(preferred):
+            return preferred
+        time.sleep(0.05)
+    for cand in range(preferred + 1, preferred + PORT_SCAN_RANGE):
         if _port_is_available(cand):
             return cand
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

@@ -285,6 +285,8 @@ def test_router_crash_recovery_preserves_port_secret_and_routes(isolated_env, mo
     try:
         st1 = start_router_daemon(home, port=0, auto_failover=False, upstream=f"http://127.0.0.1:{srv.server_address[1]}")
         old_pid, port = st1["pid"], st1["port"]
+        # Clear isolated_env's CLAUDE_HUB_ROUTER_PORT=0 so crash recovery reuses persisted config.json port
+        monkeypatch.delenv("CLAUDE_HUB_ROUTER_PORT", raising=False)
         secret = ensure_router_secret(home)
 
         # Register & pin session to `work`
