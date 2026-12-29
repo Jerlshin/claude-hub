@@ -10,7 +10,7 @@ message, so it never touches the network and reads only small local files:
 
 Example output::
 
-    ◆ tekaccel ← default  5h 55% ↻2h10m  7d 95% ↻Fri 14:00  │ 3/5 ready · next default
+    ◆ work ← default  5h 55% ↻2h10m  7d 95% ↻Fri 14:00  │ 3/5 ready · next default
 """
 
 from __future__ import annotations

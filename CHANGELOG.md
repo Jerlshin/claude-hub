@@ -2,6 +2,30 @@
 
 All notable changes to `claude-hub` will be documented in this file.
 
+## [1.0.0] - 2026-12-29
+
+[Migration & Rollback from 0.4 / 0.5](docs/migration.md) · [Architecture](docs/architecture.md) · [Workflows](docs/workflows.md)
+
+Complete architectural revamp restoring production zero-restart live account switching while preserving and upgrading every reliability, persistence, and telemetry gain from `v0.5.0`.
+
+### Restored & Redesigned — Live Orchestration
+- **Production live request-boundary switching restored**: Removed the `v0.5.0` loopback-only router gate. `claude-hub run` / `claude-pool` and `claude-<account>` wrappers route through the local authenticated `127.0.0.1` router by default (`--direct` / `CLAUDE_HUB_PROXY=0` opts out), exporting `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` for zero-cost session/prompt/request-class observation.
+- **Zero-buffering compressed SSE usage tap**: Passively decompresses `gzip`/`deflate` (plus `br`/`zstd` when available) in a side channel without touching wire bytes relayed to Claude Code, capturing `input`, `output`, `cache_5m`, `cache_1h`, `cache_read`, and `thinking` tokens, TTFB, total latency, and tok/s directly into SQLite.
+- **Verified cross-account thinking continuity**: Forwards requests verbatim first (verified HTTP 200 across distinct personal orgs on Claude Opus 5.6); on HTTP 400 signature mismatch, automatically applies `thinking-binding-controls-2026-08-01` (`drop_block`) then surgical foreign-thinking stripping with per-`(session, account)` caching and explicit continuity telemetry.
+- **Model-specific capability isolation**: New `models.py` registry isolates `opus`, `sonnet`, `haiku`, `fable`, `mythos`, and future model families independently. Parses `anthropic-ratelimit-unified-7d_oi-*` and `usage-scopes` headers; Fable plan ineligibility (`org_level_disabled`) fails over transparently to Fable-eligible accounts without poisoning Opus or Sonnet routing.
+- **Router resilience**: Per-account circuit breakers (`CLOSED` → `OPEN` → `HALF_OPEN`), pre-send TCP/TLS exponential backoff with jitter, strict non-replay of ambiguous POSTs after transmission, synchronous crash-safe `routes.json` persistence on switch/unpin, immediate SQLite persistence of HTTP 401 token revocation, sleep/wake clock-drift socket resets, POSIX zero-downtime handover, and `switch --unpin`.
+
+### Added
+- **Unified dynamic quota-aware scheduler (`scheduler.py`)**: Replaces static 96%-only rules with dynamic confidence-adjusted safety margins (`dynamic_margin`), earliest-expiring weekly/5h usable capacity scoring, EWMA burn velocity & runway forecasting, concurrent reservation leases, session cache-warmth affinity, anti-oscillation hysteresis, circuit-breaker penalties, and structured decision explanations. Benchmarked via a 7-day 6-account simulator (`scripts/sim_scheduler.py`): `smart` achieved 87.9% utilization efficiency and 0 hard 429s vs 75.4–82.6% across baseline policies.
+- **SQLite Schema v2 WAL ledger (`ledger.py`)**: Lossless automatic migration from `v0.5.0` Schema v1 with an owner-only `activity.sqlite3.v1.bak` backup and `rollback_v2_to_v1()`, adding `model_capabilities`, `switches`, `quota_samples`, `account_meta`, `preferences`, `sync_peers`, `sync_state`, `sync_applied`, 5m/1h cache split, thinking tokens, and latency/throughput columns.
+- **Local-first encrypted cross-machine synchronization (`machine_sync.py`)**: AES-256-GCM authenticated per-peer append-only op-logs over a shared folder or private Git repo (`claude-hub sync init|join|push|pull|now|status|peers|backup|restore`), HLC clock-skew handling, idempotent CRDT merges, opt-in encrypted transcript sync with non-destructive `.conflict-<peer>` copies, and a strict firewall blocking OAuth credentials, raw paths, and PIDs.
+- **Comprehensive persistent analytics (`analytics.py` & `claude-hub stats`)**: Supports `today`, `yesterday`, `24h`, `week`, `prev-week`, `7d`, `month`, `year`, custom `--from`/`--to`, and `all` grouped by `account`, `model`, `project`, `session`, `machine`, or `global`, with vertical time-series bar charts, horizontal distribution bars, cache hit rate & savings, latency percentiles, and versioned Dec 2026 API-equivalent pricing (5m vs 1h cache writes, Claude 5.x & 4.x).
+- **Interactive 6-tab TUI (`tui.py` & `claude-hub tui`)**: Flicker-free single-write alternate-screen dashboard (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`) with non-blocking live auto-refresh, responsive layouts from 40 to 200+ cols, Unicode + `--ascii` fallback, `NO_COLOR`, interactive date/group/metric cycling, live session switching (`w`/`u`), and on-demand sync (`x`).
+- **Authentication lifecycle & CLI polish**: `accounts --health` (org hash inspection, expiry tracking, duplicate-token & shared-org contamination detection), `alias` management, `config show|get|set`, `router dynamic-margin|circuits`, `run` alias for `pool` (with `--model` and `--direct`), Fable `7d_oi` bars in `usage`, and expanded `doctor` checks (`ledger`, `auth`, `sync`, `router`).
+
+### Preserved from v0.5.0
+- Native permission defaults (`CLAUDE_HUB_SKIP_PERMISSIONS=0` unless explicitly opted in), native hook (`observe`) and `statusline` telemetry, concurrent leases, `pool --wait`, strict non-replay of ambiguous POSTs, fast `entry.py` cold start, sensitive-flag redaction, and cross-platform macOS/Linux/Windows parity.
+
 ## [0.5.0] - 2026-12-28
 
 [Migration from 0.4](docs/migration.md) · [Daily workflows](docs/workflows.md)

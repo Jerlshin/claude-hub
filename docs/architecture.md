@@ -1,115 +1,99 @@
-# Architecture & Internals
+# Architecture & Internals (v1.0.0)
 
-This document explains how `claude-hub` integrates cleanly with Claude Code's runtime without breaking active sessions, background daemons, or per-account authentication.
+`claude-hub` is a CLI-native infrastructure layer operating beneath Claude Code across macOS, Linux, and Windows. It unifies independently authenticated Claude accounts into a single resilient, quota-aware execution environment without modifying user project repositories or injecting AI handoff summaries.
 
 ---
 
-## 1. Shared vs. Isolated State Matrix
+## 1. High-Level System Architecture
 
-Claude Code reads most state relative to `$CLAUDE_CONFIG_DIR` (or `~/.claude` when unset). Sharing the right directories—and isolating the wrong ones—is critical.
+```mermaid
+flowchart TB
+    User["Terminal User / Unattended Jobs"]
+    CLI["CLI (cli.py) & 6-Tab TUI (tui.py)"]
+    Launcher["Launchers (claude-profile / launcher.py)"]
+    Claude["Claude Code Process (Single PID, Children, MCPs, Tasks)"]
+    Router["127.0.0.1 Loopback Auth Router (router.py)"]
+    Sched["Dynamic Quota Scheduler (scheduler.py)"]
+    Models["Model Capabilities & Pricing (models.py)"]
+    Auth["Auth Lifecycle & Isolation (auth.py)"]
+    Ledger["SQLite Schema v2 WAL Ledger (ledger.py)"]
+    Sync["AES-256-GCM CRDT Sync (machine_sync.py)"]
+    Analytics["Analytics & Forecasting (analytics.py)"]
+    API["https://api.anthropic.com"]
 
-### Shared (`~/.claude-shared/`, symlinked into every profile)
+    User --> CLI
+    User --> Launcher
+    Launcher -->|"ANTHROPIC_BASE_URL=127.0.0.1\nCLAUDE_CODE_GATEWAY_HINT_HEADERS=1"| Claude
+    Claude -->|"HTTP/1.1 + SSE (gzip/deflate)"| Router
+    Router --> Sched
+    Router --> Models
+    Router --> Auth
+    Router -->|"Keep-Alive Pool + Pre-send Backoff"| API
+    Router -->|"Passive SSE Tap + Headers"| Ledger
+    Claude -.->|"Optional Native Hooks & Statusline"| Ledger
+    CLI --> Analytics --> Ledger
+    CLI --> Sync <--> Ledger
+```
 
-| Entry | Purpose |
+### Explicit Module Boundaries
+
+| Module | Responsibility |
 |---|---|
-| `projects/` | Session transcripts (`.jsonl`) and per-project auto-memory |
-| `tasks/` | Task checklists (`TaskCreate` / `TaskUpdate` / `TaskList`), keyed by session UUID or `CLAUDE_CODE_TASK_LIST_ID` |
-| `plans/` | Plan-mode Markdown documents |
-| `todos/` | Legacy todo lists |
-| `teams/` | Multi-agent team state |
-| `agent-memory/` | User-scoped agent memory |
-| `agents/`, `commands/`, `output-styles/`, `rules/`, `workflows/` | User-level customizations |
-| `skills/`, `plugins/` | Installed skills and plugins |
-| `file-history/`, `paste-cache/`, `session-env/`, `history.jsonl` | Edit history, paste artifacts, session env, and prompt history |
-| `CLAUDE.md` *(optional)* | Points to `~/.claude-shared/CLAUDE.md` or an externally managed canonical file (`claude_md_target` in `accounts.json`) |
-
-### Strictly Isolated (kept local to each `~/.claude*` directory)
-
-| Entry | Why It Must Stay Isolated |
-|---|---|
-| `oauth_token`, `oauth_token.meta` | Per-account 1-year credentials (`0600`) |
-| `.credentials.json` | Claude Code's interactive login on Linux and Windows (the macOS equivalent lives in the Keychain) |
-| `.claude.json` (`~/.claude.json` for `default`) | Stores `oauthAccount`, organization UUIDs, and account-specific profile metadata |
-| `daemon/`, `daemon.lock`, `daemon.log`, `daemon.status.json` | Each profile runs its own background daemon supervisor keyed by `sha256(CLAUDE_CONFIG_DIR)[:8]` |
-| `sessions/` | Live PID descriptors and peer tokens for running processes |
-| `jobs/` | Daemon job state including `providerEnv.CLAUDE_CONFIG_DIR` and `respawnFlags` |
-| `policy-limits.json*`, `remote-settings.json*`, `mcp-needs-auth-cache.json` | Per-organization policy limits and auth caches |
-| `settings.json` | Atomic writes by Claude Code replace symlinks; `claude-hub sync` updates `env.CLAUDE_CODE_TMPDIR` in place cleanly |
+| `errors.py` | Typed domain exception hierarchy (`ClaudeHubError`, `AuthError`, `SyncCryptoError`, `SyncFirewallError`, `StorageError`, …) |
+| `models.py` | Model family classifier (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, generic future), `anthropic-ratelimit-unified-*` + `7d_oi` + `usage-scopes` parser, Fable credit-gate isolator, versioned Dec 2026 pricing (5m & 1h cache writes) |
+| `ledger.py` | WAL-mode SQLite Schema v2 persistence (`windows`, `model_capabilities`, `events`, `messages`, `switches`, `leases`, `quota_samples`, `account_meta`, `preferences`, `sync_*`), lossless v1 → v2 migration + backup & rollback |
+| `scheduler.py` | Unified dynamic quota-aware scheduler: confidence decay, dynamic safety margins, earliest-expiring capacity urgency, EWMA burn velocity, runway forecasting, concurrent leases, cache-warmth affinity, anti-oscillation hysteresis, circuit breakers |
+| `router.py` | Authenticated `127.0.0.1` loopback proxy daemon, zero-buffering compressed SSE usage tap, thinking-signature fallback chain, pre-send TCP/TLS backoff, strict non-replay of ambiguous POSTs, sleep/wake socket reset, POSIX zero-downtime handover, crash-safe route persistence |
+| `auth.py` | Credential lifecycle (1-year setup-tokens, Keychain/`.credentials.json`), org-hash identity inspection, duplicate-token & shared-org contamination detection, token rotation & revocation recovery |
+| `machine_sync.py` | Local-first AES-256-GCM encrypted per-peer append-only op-log sync (`folder` / `git`), HLC clock-skew handling, idempotent CRDT merges, opt-in conflict-safe transcript sync, encrypted backups, strict credential/PID firewall |
+| `analytics.py` | Arbitrary date-range queries, grouping (`account`/`model`/`project`/`session`/`machine`/`global`), time-series buckets, cache hit rate & savings, latency percentiles, throughput, runway forecasting |
+| `tui.py` & `ui.py` | Non-blocking 6-tab live TUI (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`), Unicode & ASCII charts, narrow-terminal layouts, `NO_COLOR` |
+| `launcher.py` & `assets/claude-profile.sh` | Behavior-identical Python & POSIX `/bin/sh` process launchers with isolated per-process credential injection |
+| `handoff.py`, `sessions.py`, `stop.py` | Live process/child shell/monitor inspection, zero-restart switch planning, legacy/direct resume & fork handoffs, safe process stopping |
+| `compat.py` & `paths.py` | Cross-platform abstraction (macOS, Linux, Windows: junctions/hard links, Win32 process tables, `fcntl`/`msvcrt` locks, non-blocking console key polling) |
 
 ---
 
-## 2. Persistent Cross-Account Scratchpad (`CLAUDE_CODE_TMPDIR`)
+## 2. Live Request-Boundary Account Switching & Session Continuity
 
-Claude Code stores session scratchpads and background shell outputs in two locations under `{CLAUDE_CODE_TMPDIR || "/tmp"}/claude-{uid}/` (on Windows, a `claude*` directory under `CLAUDE_CODE_TMPDIR` or `%TEMP%`):
-
-1. **Short-hash scratchpad**: `s/<12-digit-id>/scratchpad/` where `<12-digit-id>` is computed solely from `sessionId` (independent of `CLAUDE_CONFIG_DIR`):
-   ```python
-   digest = hashlib.sha256(session_id.lower().encode("utf-8")).digest()
-   scratch_id = f"{int.from_bytes(digest[:8], 'big') % (10**12):012d}"
-   ```
-2. **Project-scoped scratchpad & task outputs**: `<sanitized-cwd>/<session-id>/{scratchpad,tasks}/`.
-
-Because neither path depends on `CLAUDE_CONFIG_DIR`, exporting the same `CLAUDE_CODE_TMPDIR` across every profile makes scratchpads automatically shared and persistent across reboots.
-
-### Runtime Safety Invariants Enforced by `claude-hub`
-
-- **Real directory, never a link**: Claude Code opens `CLAUDE_CODE_TMPDIR` with `O_NOFOLLOW` and refuses symlinks. Both launchers and `claude-hub sync` refuse symlinked (or junctioned) tmpdirs.
-- **Strict ownership & mode (`0700`)**: On macOS/Linux the directory must be owned by the current uid with `0700` permissions. On Windows it lives under the user profile, whose ACL already restricts it to the owner.
-- **Unix domain socket path length**: `claude-hub doctor` verifies that the longest socket path under `CLAUDE_CODE_TMPDIR` stays under `struct sockaddr_un.sun_path` (104 bytes on macOS, 108 on Linux; not applicable on Windows).
-
----
-
-## 3. Decoupled Per-Account Authentication (`claude-profile` / `claude-hub launch`)
-
-Two behavior-identical launchers exist, and the test suite runs every launcher scenario through both:
-
-- **macOS / Linux:** the POSIX `/bin/sh` launcher at `~/.local/bin/claude-profile` (sub-millisecond overhead). Each `claude-<account>` wrapper `exec`s it.
-- **Windows (and anywhere as a fallback):** the pure-Python launcher `claude-hub launch <account> [args…]`. The generated `claude-<account>.cmd` wrappers and PowerShell functions call it, and programmatic launches (handoff, pool, stop) on Windows call it in-process so arguments never pass through `cmd.exe` re-parsing. npm `claude.cmd` shims are resolved to the package's native binary for the same reason.
-
-Both launchers
-
-1. **Eliminates global lock-in**: Runs `unset CLAUDE_CODE_OAUTH_TOKEN` unconditionally so no stale global env var can leak across accounts.
-2. **Preserves `default` semantics**: Unsets `CLAUDE_CONFIG_DIR` for `default` so Claude Code continues reading `~/.claude.json` and its default login, while named accounts export `CLAUDE_CONFIG_DIR="$HOME/.claude-<name>"`. Claude Code stores interactive logins in the macOS Keychain (`Claude Code-credentials[-<sha256[:8]>]`) or, on Linux and Windows, in `<config_dir>/.credentials.json`; native Claude Code owns refresh. The scheduler checks Keychain item metadata or grant availability and expiry metadata on disk.
-3. **Coexistence of 1-year tokens and interactive logins**:
-   - Normally reads `<profile>/oauth_token` and passes `CLAUDE_CODE_OAUTH_TOKEN` **only** into the launched Claude Code process.
-   - Skips token injection when `--login`/`--keychain`, `CLAUDE_AUTH_MODE=keychain`, `setup-token`, `auth login`, or `auth logout` is passed.
+1. **Launch**: `claude-hub run` (or `claude-<account>`) selects the optimal starting account, ensures the `127.0.0.1` router is running (with automatic zero-downtime upgrade if stale), and sets:
+   - `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/r/<secret>/<initial_account>/<slot_id>`
+   - `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` (gives zero-token `X-Claude-Code-Session-Id`, `X-Claude-Code-Prompt-Id`, and `X-Claude-Code-Request-Class`)
+   - `CLAUDE_CODE_TMPDIR=~/.claude-shared/tmp` (real `0700` persistent scratchpad)
+2. **Proactive & Reactive Switching**:
+   - **Pre-flight & Post-response**: Before sending `/v1/messages` (and right after an HTTP 200 updates unified headers), the router runs `scheduler.py`. If the active account crosses its dynamic ceiling or becomes ineligible for the requested model, the slot switches atomically (compare-and-swap) to the next eligible account in the pool.
+   - **Reactive failover (pre-header)**: If upstream rejects before streaming begins with quota `429`, Fable plan-ineligibility `429` (`org_level_disabled`), or revoked `401`, the router records the scoped window / model capability, swaps `Authorization: Bearer <next_token>`, and retries transparently on the next eligible account—while Claude Code never even sees an error.
+   - **Manual live control**: `claude-switch <id> --to <acct|auto>` or `--unpin` updates the route immediately and persists `routes.json` synchronously for crash safety.
+3. **Thinking Continuity Fallback Chain**:
+   - **Step 1 (Default — Verbatim)**: Forward the full conversation including adaptive/extended `thinking` blocks and signatures unchanged. Verified HTTP 200 across distinct personal orgs on Claude Opus 5.6.
+   - **Step 2 (`api_drop_block`)**: Only if a strict org/model returns HTTP 400 thinking-signature mismatch, retry with official `anthropic-beta: thinking-binding-controls-2026-08-01` and `prefix_mismatch_behavior: "drop_block"`.
+   - **Step 3 (`stripped_foreign_thinking`)**: If Step 2 also returns 400, surgically strip historical `thinking`/`redacted_thinking` blocks while preserving all text, tool calls, and tool results, caching the working mode per `(session_id, account)`.
+   - Every response logs its exact `thinking_continuity` mode (`verbatim`, `api_drop_block`, or `stripped_foreign_thinking`) in SQLite. Hidden provider-side reasoning state is never claimed to transfer.
+4. **Compressed Passive SSE Usage Tap**:
+   - Claude Code receives the exact untouched wire stream with zero buffering (`self.wfile.write` happens first).
+   - In parallel, an incremental side-channel decompressor (`zlib` for `gzip`/`deflate`, plus `zstd`/`br` where available) feeds `_SSEUsageTap`, passively extracting `message.id`, `model`, `input_tokens`, `output_tokens`, `cache_creation.{ephemeral_5m,ephemeral_1h}_input_tokens`, `cache_read_input_tokens`, `output_tokens_details.thinking_tokens`, TTFB, total duration, and tok/s directly into SQLite.
+5. **Strict Non-Replay of Ambiguous POSTs**:
+   - Pre-send TCP/TLS connection errors (`conn.connect()`) retry up to 2 times with exponential backoff + jitter (zero bytes transmitted).
+   - Once request bytes are written—or if a stream truncates mid-response—the router NEVER silently replays a `POST`/`PUT`/`PATCH`, preventing duplicate tool executions, duplicate file edits, or corrupted transcripts.
 
 ---
 
-## 4. What the hub can observe
+## 3. Shared vs. Isolated Local State
 
-Native profile environments identify launch intent. [Claude hooks](https://code.claude.com/docs/en/hooks) report UserPromptSubmit, Stop, StopFailure and Interrupt. Profile and config directory must agree. An observed completion is evidence of a finished turn under a local profile. The hub cannot independently verify a billing principal, a login change inside a running client, or an external service's side effect. No PID or quota sample proves progress. Status line fields update only supplied windows. Native transient throttles may be indistinguishable from quota rejection.
+### Shared (`~/.claude-shared/`, symlinked / NTFS-junctioned into every profile)
+`projects/`, `tasks/`, `plans/`, `todos/`, `teams/`, `agent-memory/`, `agents/`, `commands/`, `output-styles/`, `rules/`, `workflows/`, `skills/`, `plugins/`, `file-history/`, `paste-cache/`, `session-env/`, `history.jsonl`, and persistent `CLAUDE_CODE_TMPDIR` (`~/.claude-shared/tmp/`, enforced real `0700` directory with UDS path-length check).
 
-For a monitored prompt the hub records the current end of its own shared transcript. A later status or terminal hook reads new complete lines, restricted to the matching session under shared projects, at most the last 8 MiB per observation. Copied fork history, missing identifiers, unmonitored work and partial final lines are excluded. Native transcript formats, status line fields, daemon metadata, task-list IDs and scratchpad layout depend on the installed Claude Code version. Test these locally after upgrading Claude Code.
+### Strictly Isolated (local per `~/.claude*` profile)
+`oauth_token`, `oauth_token.meta`, `.credentials.json`, `.claude.json` (`~/.claude.json` for `default`), `daemon/`, `sessions/`, `jobs/`, `policy-limits.json*`, `remote-settings.json*`, `settings.json`.
 
-The local SQLite file is `~/.claude-shared/local/activity.sqlite3`. Schema version 1 uses short transactions, an immediate write transaction for decisions and reservations, and a three-second busy timeout. No prompt, response, raw error body or shell command belongs in the ledger. It contains profile names, local paths, model names, session IDs, outcomes, timing and counts, plus a short token fingerprint for invalidation. Keep it private. Roughly 50,000 events and 100,000 observed messages are retained, pruning every 256 events. Quota windows retain the last reading per profile, authentication method and key. Launchers supply a short setup token fingerprint so a late hook cannot revoke the replacement token. On POSIX this needs system sha256sum or shasum. If neither exists the hook skips setup quota and rejection updates. Interactive login changes inside one profile are not distinguishable. Legacy JSON is read in place. The quota cache and history remain available for existing commands.
+---
 
-History uses UTC calendar days, Monday weeks, months or years, by observation time. Coverage spans the first through last retained message, with possible gaps. Each assistant message ID (request ID fallback) is hashed and counted once across profiles and shared transcripts. Repeated cumulative counts use the largest observed value per field. Distinct responses count individually even in a failed turn. Error events add no invented tokens. Unknown counts remain null, and aggregates total only known fields. The [standard API price snapshot](https://platform.claude.com/docs/en/about-claude/pricing) checked 2026-12-27 covers exact Sonnet 4.5/4.6, Opus 4.5–4.8 and Haiku 4.5 IDs at $3, $5 and $1 per million input respectively. Output, cache creation and reads use 5×, 1.25× and 0.1× input, assuming five-minute writes. Incomplete or unpriced rows are excluded from the estimate. Subscription invoices, discounts and extra fees are outside the estimate.
+## 4. SQLite Schema v2 Ledger & Cross-Machine Encrypted Sync
 
-Only the local test transport measures response first-byte time, elapsed request time, attempt count, acceptance and body bytes delivered. Native CLI traffic bypasses this transport. Internal retries, individual request timing and some interruption causes are unknown in native mode. A live client and an unmatched prompt-start hook indicate a pending turn. Check [workflows](workflows.md) for recovery.
-
-## 5. Machine boundaries
-
-`sync` reconciles profiles on one machine. It keeps divergent siblings and local merge backups. There is no network sync or machine import. Do not mirror the shared directory. A future export could carry immutable token observations keyed by response ID, with maxima on duplicate imports. Transcript branches, tasks, plans and memory would need explicit conflict copies for offline edits, a manifest of hashes, temporary staging and atomic publish after verification. Keep credentials, account mappings, user settings, paths, scratch state, PIDs, locks, sockets, live jobs, local DB and router state on their originating machine.
-
-## 6. Cross-Platform Design
-
-All OS-specific behavior lives in one module, `claude_hub/compat.py`, so the rest of the code base is platform-neutral.
-
-| Concern | macOS / Linux | Windows |
-|---|---|---|
-| Shared directory links | symlinks | symlinks with Developer Mode, otherwise NTFS junctions (no privilege needed) |
-| Shared `history.jsonl` | symlink | symlink, otherwise a hard link (append-only file, so it stays in sync) |
-| Account wrappers | `/bin/sh` scripts exporting a hint for locating `claude-hub` | `.cmd` files calling `claude-hub launch` |
-| Process liveness | `kill(pid, 0)` plus zombie check | `OpenProcess` + `GetExitCodeProcess` (never `os.kill(pid, 0)`, which sends `CTRL_C_EVENT` on Windows) |
-| Process table | `/proc` (Linux), `ps` (macOS) | `Get-CimInstance Win32_Process`, falling back to Toolhelp32 |
-| Stopping sessions | `SIGTERM`, then `SIGKILL` with `--kill` | `TerminateProcess` |
-| Cross-process locks | `fcntl.flock` | `msvcrt.locking` |
-| Router port binding | `SO_REUSEADDR` | `SO_EXCLUSIVEADDRUSE` (Windows `SO_REUSEADDR` would allow port sharing) |
-| Detached router daemon | new session (`setsid`) | `DETACHED_PROCESS` + new process group |
-| Process hand-off | `execvpe` | foreground child process with Ctrl+C delegated to it |
-| Console | ANSI colors | UTF-8 output and virtual-terminal colors enabled automatically |
-
-Every launch path (`claude-hub launch`, `.cmd` wrappers, PowerShell functions, `/bin/sh` wrappers) resolves the `claude-hub` entry point dynamically, so `uv tool`, `pipx`, `pip --user`, editable installs and plain `python -m claude_hub` all work without assuming `~/.local/bin/claude-hub`.
-
-Deleting a profile (`claude-hub remove --delete-dir`) removes links and junctions before deleting files, so the operation can never recurse into `~/.claude-shared` (a real risk on Windows with Python < 3.12, whose `shutil.rmtree` follows junctions).
+- **Local Ledger (`~/.claude-shared/local/activity.sqlite3`)**: WAL mode, `busy_timeout=5000`, `0600` permissions, auto-migrated from v0.5.0 Schema v1 after taking `activity.sqlite3.v1.bak`. Bounded retention: 500k messages, 250k events, 100k switches, 250k quota samples.
+- **Cross-Machine Sync (`machine_sync.py`)**:
+  - Each machine maintains a persistent random `machine_id` and writes immutable, append-only **AES-256-GCM** encrypted delta segments (`peers/<machine_id>/seg-<seq>-<hlc>.enc`) plus an encrypted heartbeat (`heartbeat.enc`) into a shared folder (iCloud Drive, OneDrive, Syncthing, Dropbox) or private Git repository.
+  - **Hybrid Logical Clock (HLC)** bounds clock skew (`MAX_FUTURE_SKEW_S = 120s`) and gives deterministic last-write-wins ordering for metadata/preferences.
+  - **Idempotent CRDT merges**: Messages deduplicate by hashed `message_id` taking `MAX(field)` (monotone cumulative counts); events/switches/quota samples deduplicate via `sync_applied(op_id)`; windows keep latest observation per `(account, name, generation)`.
+  - **Credential & Locality Firewall**: Recursive pre-encrypt AND post-decrypt validator raises `SyncFirewallError` if any key/value resembles a token (`sk-ant-*`), secret, or local PID. Project paths are reduced to repository basename; credentials remain strictly local to each machine.
+  - **Opt-in transcript sync**: Prefix-append merges clean extensions and preserves divergent offline edits as non-destructive `<session>.conflict-<peer>.jsonl` copies (never re-propagated).

@@ -1,35 +1,49 @@
 # Troubleshooting
 
-Start with `claude-hub doctor`; `claude-hub doctor --fix` repairs links, permissions and wrappers.
+Start with `claude-hub doctor` (or `claude-hub doctor --fix` to repair safe link, permission, and wrapper issues).
 
 ## `claude-work`: command not found
 
-The wrappers live in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). `claude-hub doctor` reports whether that directory is on `PATH`. Then reload your shell or open a new terminal. You can always run `claude-hub launch work` directly.
+Generated wrappers live in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows). Run `claude-hub doctor` to verify `PATH`, then reload your shell (`exec $SHELL` or open a new terminal). You can always invoke `claude-hub launch <account>` or `claude-hub run` directly.
 
-## PowerShell doesn't load the claude-hub functions
+## PowerShell doesn't load `claude.ps1`
 
-Windows PowerShell blocks profile scripts by default. Allow locally created scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then run `. $PROFILE`. The `.cmd` wrappers work regardless of execution policy.
+Windows PowerShell blocks profile scripts by default. Allow locally generated scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then run `. $PROFILE`. The `.cmd` wrappers work regardless of execution policy.
 
 ## `doctor` reports a socket path that is too long
 
-Claude Code creates Unix sockets under its temp directory, and macOS/Linux limit socket paths to 104/108 bytes. Move the scratchpad to a shorter path by editing `tmpdir` in `~/.claude-shared/accounts.json` (for example `~/.claude-tmp`) and run `claude-hub sync`.
+macOS and Linux cap Unix domain socket paths at 104 / 108 bytes. Set a shorter `tmpdir` (e.g. `~/.claude-tmp`) in `~/.claude-shared/accounts.json` and run `claude-hub sync`.
 
-## Missing observations
+## Live router unresponsive, crashed, or outdated
 
-Check the chosen profile with `claude-hub status` and inspect installed hooks in Claude Code. Restart the client after `claude-hub observe --install` and `claude-hub statusline --install`. Hooks require a Claude Code version with the corresponding events enabled. Headless clients might never invoke the status line. A custom status line, policy disabling hooks, interrupted turn, unavailable transcript, client-side account change or a missing profile environment can leave observations incomplete. Check native `/usage` and `/status` when uncertain. `status --probe` actually runs one prompt per account and can spend quota.
+- Check health and live routes: `claude-hub router status` and `claude-hub router logs --lines 50`.
+- Upgrade an outdated router without dropping in-flight streams (POSIX zero-downtime handover): `claude-hub router upgrade`.
+- Recover a hung router: `claude-hub router restart --force` (persisted `routes.json` pins reload automatically).
+- Inspect tripped circuit breakers after upstream outages: `claude-hub router circuits`.
 
-## Authentication rejected
+## Authentication rejected, revoked, or contaminated
 
-For a setup file run `claude-hub token work`. For a native login use `claude-hub launch work --login auth login`. Substitute the affected profile. Existing setup files take precedence over interactive login unless explicitly disabled. Never paste an access token into the setup-token flow. After native sign-in, run a supervised turn with `claude-hub launch work --login` and the observation hooks enabled. A successful turn or explicit successful native probe clears a recorded native login failure. Setup and login failures stay separate.
+- Run `claude-hub accounts --health` to inspect token expiry, organization hashes, and duplicate-token contamination.
+- Replace a revoked or expired 1-year setup-token: `claude-hub token <account>` (automatically clears stale revocation blocks in SQLite and usage cache).
+- Re-authenticate a native interactive login: `claude-hub launch <account> --login auth login`.
+- Never paste the same token into two accounts or export `CLAUDE_CODE_OAUTH_TOKEN` globally in shell RC files.
 
-## Interrupted task
+## Session interrupted mid-stream
 
-Inspect `claude-hub overview --json` and `claude-hub sessions --all`. An unconfirmed turn may have performed external work. Check the transcript, task list, job roster, files and any running children before resuming. See [operation boundaries](workflows.md). A legacy router must be retired when idle. A native session has no live switch endpoint.
+`claude-hub` never blindly replays an ambiguous `POST /v1/messages` after request bytes were transmitted (preventing duplicate file edits or tool calls). Inspect `claude-hub sessions --all` and the transcript in your workspace before continuing or resuming.
 
-## Activity database unavailable
+## Cross-machine sync warnings or conflict copies
 
-Wait for other writers and retry. If corruption persists, finish active clients and close readers first. Make a private backup of the entire `~/.claude-shared/local` directory, then move that directory aside. The next observation creates a new database. This resets history, reservations and scoped readings. Existing profile files, shared transcripts and legacy caches are separate. Preserve the backup for offline recovery.
+- Check peer freshness and clock skew: `claude-hub sync status`.
+- **Tampered / wrong key error**: Verify both machines joined with the same passphrase or `sync.key` (`key_id` in `sync status` must match).
+- **Transcript conflict copy (`<id>.conflict-<peer>.jsonl`)**: Created intentionally when two computers edited the same session offline so neither machine's work is overwritten.
 
-## Reporting a problem
+## SQLite ledger integrity or rollback
 
-Report the versions, platform and reproduction steps in a [new issue](https://github.com/Jerlshin/claude-hub/issues/new/choose). Redact paths, emails and session IDs. Never attach transcripts, credentials, router URLs, the local database or full process output.
+- Verify DB integrity anytime via `claude-hub doctor` (`PRAGMA integrity_check`).
+- If you upgraded from `v0.5.0` and need to revert to Schema v1, see [docs/migration.md](migration.md#rollback-to-v050-or-v040) (`rollback_v2_to_v1()`).
+- For persistent corruption on a single host, stop active sessions, copy `~/.claude-shared/local/` aside as a backup, and restore from `claude-hub sync restore <file>` or `claude-hub sync pull` from a healthy peer.
+
+## Reporting a Problem
+
+Include `claude-hub --version`, OS/Python version, and sanitized reproduction steps in a [GitHub issue](https://github.com/Jerlshin/claude-hub/issues/new/choose). Never attach OAuth tokens, transcripts, `sync.key`, `router/secret`, or `activity.sqlite3`.

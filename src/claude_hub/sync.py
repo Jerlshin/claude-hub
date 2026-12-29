@@ -795,7 +795,7 @@ def generate_shell_loaders(reg: dict[str, Any], *, home: pathlib.Path | None = N
 
     # 3. PowerShell loader (Windows PowerShell 5.1 and PowerShell 7+ on any OS)
     # PowerShell parses unquoted comma-separated tokens passed to a function (e.g.
-    # `claude-pool -a default,stockstar` or `claude --allowedTools Bash,Read`) as an
+    # `claude-pool -a default,backup` or `claude --allowedTools Bash,Read`) as an
     # Object[] element in $args; splatting @args directly flattens that array into separate
     # native arguments. Rejoin array elements so comma lists stay a single argument.
     def ps_call(argv: list[str]) -> str:

@@ -1,13 +1,76 @@
-# Moving from 0.4 to 0.5
+# Migration & Rollback Guide (v0.4 / v0.5 → v1.0)
 
-1. On each machine, finish active routed work first. Save full session IDs from `claude-hub sessions --all --json`. Back up local state privately. When idle, use the old `claude-hub router stop`. Keep the profiles and shared directory in place. There is no background conversion of a running subscription session.
-2. Upgrade using the same installer. With uv, use `uv tool install --force https://github.com/Jerlshin/claude-hub/releases/download/v0.5.0/claude_hub-0.5.0-py3-none-any.whl`. For an existing editable checkout, fast-forward it to the release and reinstall the tool editable from that directory with `uv tool install --force --editable .`. This refreshes the console entry point.
-3. Run `claude-hub --version`, `claude-hub sync` and `claude-hub doctor`. This refreshes generated launchers. Remove old router overrides. Reopen your shell. Existing `claude-pool`, `claude-usage`, `claude-sessions`, `claude-adopt` and `claude-handoff` names remain. The overview replaces bare help after initialization. Use `claude-hub help` for the command list.
-4. Run `claude-hub observe --install` and `claude-hub statusline --install` to enable observations for future sessions. Review any skipped settings and hook trust prompts. A custom status line can also pass the same stdin JSON to `claude-hub statusline` and discard stdout. Use the matching `--uninstall` commands before changing installation paths or downgrading.
-5. Check `claude-hub pool --dry-run --json -- --model opus`. A pool with no eligible profile now fails. Old usage data remains readable by token fingerprint. Missing measurements are uncertain. A passed reset permits reconsideration without asserting measured zero. The new database starts with no historical token totals.
+Upgrading to `claude-hub v1.0.0` is non-destructive, preserves all existing accounts, tokens, shared transcripts, tasks, scratchpads, and `v0.5.0` SQLite analytics, and includes an automatic pre-migration backup with verified rollback.
 
-**Permissions** are independent of account selection. The old implicit bypass also applied to unattended tools and saved respawn flags. New launches follow Claude's permission checks. Prefer native permission rules. For a deliberately isolated trusted run, the old behavior is available through `claude-hub launch work --skip-permissions` or per-process `CLAUDE_HUB_SKIP_PERMISSIONS=1`. Use `--safe-permissions` to suppress inherited bypass. Explicit Claude flags remain your responsibility.
+---
 
-**Authentication** uses the native client. Keep existing private setup files. Do not put credentials in shell startup files. Renew setup tokens with `claude-hub token work`. To use the interactive login while a setup file exists, use `--login` every time or set `CLAUDE_AUTH_MODE=keychain`. Reauthenticate with `claude-hub launch work --login auth login`. Wrappers clear inherited API keys, bearer and OAuth overrides. Setup-token injection refuses an external gateway.
+## Upgrading from v0.5.x to v1.0.0
 
-**Compatibility**. The legacy proxy now accepts only an explicitly configured loopback mock upstream. Do not upgrade an active 0.4 subscription proxy in place. Use `handoff` for native sessions. Cache display flags remain available. `status --probe`, `--cli-probe`, `doctor --probe`, `pool --probe` and `--probe-target` run native prompts that can spend real quota. They are optional.
+1. **Optional private backup**: Copy `~/.claude-shared/local/activity.sqlite3` privately if desired (`v1.0.0` also creates `~/.claude-shared/local/activity.sqlite3.v1.bak` automatically with mode `0600` before altering any table).
+2. **Install v1.0.0**:
+   ```sh
+   uv tool install --force https://github.com/Jerlshin/claude-hub/releases/download/v1.0.0/claude_hub-1.0.0-py3-none-any.whl
+   ```
+   (From a local checkout: `uv tool install --force --editable .` or `./scripts/install.sh` / `.\scripts\install.ps1`.)
+3. **Refresh launchers & verify**:
+   ```sh
+   claude-hub --version
+   claude-hub sync
+   claude-hub doctor
+   ```
+   - On first DB open, `activity.sqlite3` automatically migrates from Schema v1 to Schema v2 (WAL mode) while retaining every historical message, event, window, and offset row.
+   - `claude-hub sync` updates `claude-profile` and all `claude-<account>` wrappers to re-enable live loopback routing by default (`CLAUDE_HUB_PROXY=1`).
+4. **Verify live routing & analytics**:
+   ```sh
+   claude-hub run --dry-run --json
+   claude-hub stats --range 7d
+   claude-hub tui
+   ```
+5. **Optional — enable encrypted cross-machine sync**:
+   ```sh
+   claude-hub sync init ~/Sync/claude-hub --backend folder   # on Machine 1
+   claude-hub sync join ~/Sync/claude-hub                    # on Machine 2
+   claude-hub sync now
+   ```
+
+---
+
+## Upgrading from v0.4.x to v1.0.0
+
+1. **Finish or pause active v0.4 routed work**, then stop the v0.4 router once idle:
+   ```sh
+   claude-router stop
+   ```
+   (Routers from `v0.4.0` support zero-downtime handover once `v1.0.0` is installed via `claude-router upgrade`, though stopping cleanly before a major upgrade is safest.)
+2. **Install v1.0.0** and refresh generated assets:
+   ```sh
+   uv tool install --force https://github.com/Jerlshin/claude-hub/releases/download/v1.0.0/claude_hub-1.0.0-py3-none-any.whl
+   claude-hub sync
+   claude-hub doctor
+   ```
+3. **Note on permissions default**: Inherited from `v0.5.0`, `v1.0.0` respects Claude Code's native permission defaults (`CLAUDE_HUB_SKIP_PERMISSIONS=0`) rather than silently injecting `--dangerously-skip-permissions`. Pass `--dangerously-skip-permissions`, `--skip-permissions`, or set `CLAUDE_HUB_SKIP_PERMISSIONS=1` explicitly when desired.
+4. **Optional native telemetry**: Run `claude-hub statusline --install` and `claude-hub observe --install` so direct (`--direct`) sessions also feed the SQLite analytics ledger.
+
+---
+
+## Rollback to v0.5.0 or v0.4.0
+
+If you ever need to downgrade:
+
+1. **Stop the v1.0.0 router** (drains in-flight responses gracefully):
+   ```sh
+   claude-hub router stop
+   ```
+2. **Restore SQLite Schema v1** (when downgrading to `v0.5.0`, using the automatic backup created before migration):
+   ```sh
+   python3 -c "from claude_hub.ledger import rollback_v2_to_v1; print(rollback_v2_to_v1())"
+   ```
+   *(Or manually copy `~/.claude-shared/local/activity.sqlite3.v1.bak` over `~/.claude-shared/local/activity.sqlite3` and remove `-wal`/`-shm` sidecars.)*
+3. **Reinstall the previous wheel and refresh wrappers**:
+   ```sh
+   uv tool install --force https://github.com/Jerlshin/claude-hub/releases/download/v0.5.0/claude_hub-0.5.0-py3-none-any.whl
+   claude-hub sync
+   claude-hub doctor
+   ```
+
+Profiles (`~/.claude*`), OAuth tokens, shared transcripts, tasks, and scratchpads are untouched by upgrades or rollbacks.

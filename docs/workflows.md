@@ -1,30 +1,101 @@
-# Everyday workflows
+# Everyday Workflows
 
-## Plan one run
+## 1. Launch an Unattended Live-Switching Session
 
-Use `claude-hub launch work` to pin a profile. Use `claude-hub pool -a work,backup --wait 3600 -- --model opus` to choose between two. Pass the model explicitly so the pool can apply model windows. Set an admission ceiling per run with `--threshold`. Inspect the same decision without a reservation using `--dry-run --json`. `claude-hub priority work 2` sets a lower-is-better tie breaker.
+```sh
+# Auto-select the optimal account across your entire fleet and switch mid-session automatically
+claude-hub run --model opus
 
-## Find a stopping point
+# Restrict rotation to specific accounts and wait up to 4 hours if all are temporarily capped
+claude-hub run -a work,backup --wait 14400 --model opus
 
-Use `claude-hub overview --json` for sessions and recent decisions, `claude-hub sessions --all --json` for PID, job and scratchpad evidence, and `claude-hub tui` for details. Compare the full session ID, working directory and live PID before taking over. History shows observed responses. A completed turn can still leave research unfinished. A start with no terminal event means pending if the process is live, otherwise unconfirmed. Look for background jobs or external effects before retrying.
+# Preview the scheduler's exact scoring & explanation without launching
+claude-hub run --model fable --dry-run --json
+```
 
-| Operation | Observable result | Boundary |
-|---|---|---|
-| `pool --resume ID` | Resolves the shared transcript or job ID and cwd. A live source forks. | A stopped source requests the original ID. Claude must accept the resume. |
-| `handoff ID --to backup --fork` | Starts another process with the source ID and `--fork-session`. Existing source children stay in place. | New conversation ID and scratchpad. Existing session-ID task lists are pinned when detected. |
-| `handoff ID --to backup --stop-source` | Checks target and transcript before stopping, checks exit, then requests exact resume. | Children can die. Continuity notes are local reminders. Avoid this if a command is still working. |
-| `adopt ID --to backup` | Requests a background resume on the target daemon and attaches. Check its roster, job directory and PID. | New worker, no process migration. Failed or ambiguous fork attachment returns failure. Check `claude-backup agents` before starting another job. |
-| `switch ID --to backup` | In a loopback fixture, changes the next route without replacing the PID. Verify the next response. | Native subscriptions require a handoff. A route pin is only intent. |
+While Claude Code runs, the local `127.0.0.1` router tracks `5h`, `7d`, and model-scoped (`7d_oi` / Fable) quotas passively from response headers and switches accounts at request boundaries before exhaustion—keeping your terminal, conversation history, scratchpad, tasks, MCPs, and live background commands intact.
 
-Handoff may auto-stop an idle blocked background worker when no active children are detected. Preview with `--dry-run` and use `--keep-source` to avoid this. Exact resume can reuse the shared scratchpad. Caches and signed model thinking may be lost. No tool call, prompt or partial response is automatically replayed by the native launcher.
+---
 
-## Failure decisions
+## 2. Live-Switch, Unpin, or Adjust a Running Session
 
-* Known quota or retry deadlines block admission. Use `pool --wait SECONDS` for a bounded, cancellable wait. A bare 429 can be temporary. A native rate-limit error with no scope stays unclassified. Check native usage before retrying.
-* Claude handles native access renewal. An expired or revoked setup credential needs a new setup flow. A failed interactive login needs native sign-in. Check the recovery command shown in the overview.
-* A network error, overload, cancellation or partial stream is a stopping point for review. Check the latest assistant and tool records in the working directory's transcript and confirm effects before resuming. The native client may itself retry. The hub cannot observe every internal retry.
-* The loopback test router only retries explicitly rejected quota or authentication attempts on eligible alternatives. It forwards Retry-After, transient throttling and overload. An ambiguous POST failure or broken response closes the attempt without replay. Response timing and byte counts describe the local transport.
+```sh
+claude-hub sessions                           # Inspect live FG/BG/routed (⚡) sessions & child shells
+claude-hub switch latest --to backup          # Switch next turn to `backup` (zero restart)
+claude-hub switch latest --unpin              # Return session to automatic scheduler selection
+claude-hub switch latest --pool work,backup --threshold 94   # Update settings without switching account
+```
 
-## Maintain profiles
+You can also switch (`w`) or unpin (`u`) live sessions directly from Tab 3 (`Sessions`) inside `claude-hub tui`.
 
-Use `claude-hub add work`, `claude-hub launch work --login auth login` and `claude-hub remove work` to manage the registry. Removal keeps files unless explicitly asked to delete them. On Windows the generated wrappers are .cmd files. All platforms can use `claude-hub launch`.
+---
+
+## 3. Model-Specific Workflows (Fable vs. Opus / Sonnet)
+
+When running `--model claude-fable-5-2`:
+- If the starting account's plan does not include Fable credits, the router detects the credit-gate 429 (`plan_ineligible`), caches that fact strictly for the `fable` family, and transparently fails over to a Fable-eligible account in your pool.
+- The original account remains 100% eligible for Opus, Sonnet, and Haiku workloads.
+
+---
+
+## 4. Monitor Quotas, Analytics & Interactive TUI
+
+```sh
+claude-hub tui                                # Launch 6-tab live dashboard
+claude-hub tui --tab analytics --range month  # Jump directly to monthly analytics
+claude-hub usage --watch                      # Auto-refreshing fleet capacity & 5h/7d/Fable bars
+claude-hub stats --range today --by model     # Today's tokens, cache hit %, latency & API-equiv cost
+claude-hub stats --from 2026-12-01 --to 2026-12-29 --by project --json
+claude-hub accounts --health                  # Audit token expiry, org isolation & contamination
+```
+
+### TUI Keyboard Reference
+
+| Keys | Action |
+|---|---|
+| `1`–`6`, `Tab` / `Shift+Tab`, `←` / `→` | Switch tabs (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`) |
+| `j` / `k`, `↑` / `↓`, `PgUp` / `PgDn` | Navigate rows or scroll detail inspector |
+| `Enter` / `Esc` | Open / close full detail inspector |
+| `/` | Live filter rows in the current tab (`Esc` clears) |
+| `[` / `]` (Analytics) | Cycle date range (`today`, `yesterday`, `24h`, `week`, `prev-week`, `7d`, `month`, `year`, `all`) |
+| `g` / `m` (Analytics) | Cycle grouping (`account`/`model`/`project`/`session`/`machine`) / metric (`tokens`/`cost`/`requests`) |
+| `w` / `u` (Sessions) | Live-switch routed session to best account / unpin back to auto |
+| `x` (Sync & Health) | Trigger immediate encrypted cross-machine sync (`sync now`) |
+| `r`, `Space`, `+` / `-` | Refresh now / pause auto-refresh / adjust refresh interval (2s–60s) |
+| `?` / `q` / `Ctrl-C` | Toggle help overlay / quit cleanly |
+
+---
+
+## 5. Encrypted Multi-Computer Synchronization (macOS / Windows / Linux)
+
+Synchronize global quota observations, token/cost analytics, switches, model capabilities, and preferences across computers without ever syncing OAuth credentials or live PIDs:
+
+```sh
+# On Computer 1 (e.g. MacBook) using any synced folder (iCloud, OneDrive, Syncthing, Dropbox) or Git repo
+claude-hub sync init ~/Sync/claude-hub --backend folder
+claude-hub sync push
+
+# On Computer 2 (e.g. Windows PC) pointing at the same synced folder
+claude-hub sync join C:\Users\you\Sync\claude-hub --backend folder
+claude-hub sync now
+
+# Inspect peers, freshness & clock skew; create or restore encrypted backups
+claude-hub sync status
+claude-hub sync backup ~/claude-hub-backup.chbak
+claude-hub sync restore ~/claude-hub-backup.chbak
+```
+
+Add `--transcripts` to `init` / `join` to also opt in to encrypted, conflict-safe transcript sync (divergent offline edits are preserved as `<session>.conflict-<peer>.jsonl`).
+
+---
+
+## 6. Direct (`--direct`) & Stopped-Session Handoffs
+
+For sessions launched with `--direct` or already stopped:
+
+```sh
+claude-hub handoff <id> --to backup --fork          # Keep old window & live children running; fork cleanly
+claude-hub handoff <id> --to backup --stop-source   # Save child command note, stop old process, exact resume
+claude-hub adopt <id> --to backup                   # Resume in target account's background daemon
+claude-hub stop <id>                                # Graceful stop (refuses if live child shells exist without --force)
+```
