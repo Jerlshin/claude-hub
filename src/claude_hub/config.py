@@ -395,6 +395,11 @@ def normalize_registry(reg: dict[str, Any], home: pathlib.Path | None = None) ->
         acc.setdefault("email", "")
         acc.setdefault("display_name", name[:2].upper())
         acc.setdefault("priority", 99)
+        raw_aliases = acc.get("aliases")
+        if isinstance(raw_aliases, list):
+            acc["aliases"] = [str(x).strip().lower() for x in raw_aliases if isinstance(x, str) and x.strip()]
+        else:
+            acc["aliases"] = []
     if "claude_md_target" not in reg:
         pdirs = [pathlib.Path(a["config_dir"]) for a in reg["accounts"]]
         md_target = _detect_claude_md_target(h, pdirs)
@@ -451,6 +456,21 @@ def validate_config_dir(
 
 def account_map(reg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {a["name"]: a for a in reg.get("accounts", [])}
+
+
+def resolve_account_name(reg: dict[str, Any], query: str) -> str | None:
+    """Resolve canonical account name or configured alias to canonical account name."""
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    for acc in reg.get("accounts", []):
+        if str(acc.get("name", "")).lower() == q:
+            return str(acc["name"])
+    for acc in reg.get("accounts", []):
+        aliases = acc.get("aliases") or []
+        if q in [str(a).lower() for a in aliases]:
+            return str(acc["name"])
+    return None
 
 
 def validate_account_name(name: str) -> str:
