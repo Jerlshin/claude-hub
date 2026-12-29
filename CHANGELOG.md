@@ -2,6 +2,36 @@
 
 All notable changes to `claude-hub` will be documented in this file.
 
+## [1.1.0] - 2026-12-29
+
+[Cloudflare Free-Tier Deployment Guide](docs/cloud-deployment.md) · [Migration & Rollback (v1.0 → v1.1)](docs/migration.md) · [Architecture](docs/architecture.md)
+
+Distributed state, real-time event-driven synchronization, stable global account identity, and transactional cross-machine workload coordination using Cloudflare Workers + SQLite-backed Durable Objects (Free plan, $0/month) while preserving 100% of `v1.0.0` local-first functionality.
+
+### Added
+- **Stable Global Account Identity (`identity.py`, ADR-006)**: Strictly separates `global_account_id`, `local_profile`, `machine_id`, `credential_generation`, `quota_scope_id`, and per-machine `auth_status`.
+  - Different setup tokens on different computers belonging to the same Claude account now automatically unify via verified native `oauthAccount` metadata (`acct_v1_*` derived from SHA-256 of org + account UUID—never uploading raw UUIDs or credentials).
+  - Setup-token-only profiles stay safely isolated (`acct_local_*`) until explicitly linked by the user (`claude-hub accounts link <profile> <target>`), refusing to merge conflicting verified organizations.
+  - Same local profile names belonging to different verified organizations across computers are never auto-merged and are flagged as collisions in `accounts identity` and `doctor`.
+  - Machine-local HTTP 401/revoked errors update only that machine's `profile_bindings` status—never falsely marking the underlying Claude account unavailable on other computers with healthy credentials.
+- **Cloudflare Workers + SQLite Durable Object Coordinator (`cloud/`, ADR-007)**:
+  - Single personal workspace Durable Object (`HubCoordinator`, `new_sqlite_classes`) using the **WebSocket Hibernation API** (`acceptWebSocket`, `setWebSocketAutoResponse` for 0-wake JSON pings, `serializeAttachment`), running entirely on Cloudflare's Free plan ($0/month).
+  - Authenticated device enrollment (`bootstrap`, single-use short-lived `chi_*` invites, `enroll`, `devices`, immediate `revoke` closing sockets with code `4003`), per-device rate limiting, SHA-256 hashed revocable device tokens, and daily compaction `alarm()` rolling >90-day raw messages into exact `analytics_daily_rollup` buckets.
+  - Dual privacy firewall (`cloud/src/firewall.ts` + Python `assert_cloud_payload_clean`) blocking Claude OAuth/setup/refresh tokens, API keys, router secrets, prompts, responses, PIDs, and local absolute paths.
+- **Deterministic Multi-Device Quota Reconciliation (`reconcile.py` & `cloud/src/reconcile.ts`, ADR-008)**:
+  - Provider percentages are reconciled—never summed across computers (Windows 80% + MacBook 85% = 85%, never 165%)—with 5-minute reset-generation bucketing, out-of-order rejection, forward clock-skew clamping (`+60s`), simultaneous conservative `max(pct)`, same-cycle exhaustion lock protection, and explicit `is_reset_unconfirmed` handling.
+- **Transactional Global Workload Reservations (`scheduler.py`, `router.py`, `cloud/src/coordinator.ts`)**:
+  - `ctx.storage.transactionSync` coordinates global quota snapshots, model capabilities (e.g. Fable plan isolation across computers), and active reservations with idempotency keys, monotonic `fencing_token`s, acquire/renew/release/expire lifecycles, preventing simultaneous machines from double-allocating the last capacity of an account.
+  - Zero cloud latency added to streamed tokens or CLI/TUI reads; offline disconnection falls back cleanly to local-first conservative scheduling (`+5pp` buffer, `cloud_stale` indicator) and durable outbox replay.
+- **Local `asyncio` Cloud Sync Daemon (`cloud_sync.py`)**:
+  - Maintains ONE persistent `wss://` connection per machine (`websockets>=14.0`, `permessage-deflate`), auto-starting alongside `claude-hub run` / router with zero manual sync needed in daily use.
+  - Urgency-tiered SQLite outbox (`immediate` <50ms flush for exhaustions, model caps, switches, identity changes; `batched` 15s/25-item flush for token analytics), durable `cloud_last_seq` catch-up & compact snapshot recovery, jittered exponential reconnection backoff, and authenticated loopback IPC (`/_sync/*`).
+- **SQLite Schema v3 WAL Ledger (`ledger.py`)**: Lossless automatic migration from `v1.0.0` Schema v2 with `activity.sqlite3.v2.bak` (0600) and `rollback_v3_to_v2()`.
+- **Unified Multi-Machine Analytics, CLI & TUI**:
+  - `claude-hub stats --global` (default), `--local`, and `--by machine` merge raw messages and compacted daily rollups without double-counting, converging identically across machines and time zones.
+  - New commands: `sync init <https://...>`, `sync invite`, `sync join <https://...> --code ...`, `sync devices`, `sync revoke <id>`, `sync daemon [start|stop|restart|status]`, `sync doctor`, `sync backup <file> --cloud`, `accounts identity`, and `accounts link <profile> <target>`—preserving 100% of `v1.0.0` folder/Git encrypted sync and all existing commands.
+  - Upgraded 6-tab TUI displaying live cloud connection status & RTT in the header, global reservations & identity verification badges in `Accounts`, `[s]` global/local analytics toggle in `Analytics`, and connected/disconnected devices, active global reservations, outbox queue, and Cloudflare Free-tier usage in `Sync & Health`.
+
 ## [1.0.0] - 2026-12-29
 
 [Migration & Rollback from 0.4 / 0.5](docs/migration.md) · [Architecture](docs/architecture.md) · [Workflows](docs/workflows.md)

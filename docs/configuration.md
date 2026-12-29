@@ -16,6 +16,9 @@
 | `CLAUDE_HUB_NO_NOTIFY` | unset | `1` disables desktop failover notifications |
 | `CLAUDE_HUB_NO_KEYCHAIN` | unset | `1` skips macOS Keychain lookups |
 | `CLAUDE_HUB_ASCII` | unset | `1` renders CLI/TUI charts and widgets using pure 7-bit ASCII |
+| `CLAUDE_HUB_BOOTSTRAP_SECRET` | unset | Non-interactive Cloudflare coordinator `HUB_BOOTSTRAP_SECRET` for `sync init https://...` |
+| `CLAUDE_HUB_SYNC_PING_S` | `55` | Interval (seconds) for zero-wake WebSocket Hibernation JSON keep-alive pings |
+| `CLAUDE_HUB_SYNC_BATCH_S` | `15` | Adaptive flush interval (seconds) for batched analytics outbox events |
 | `NO_COLOR` | unset | Any non-empty value disables ANSI colors |
 
 ---

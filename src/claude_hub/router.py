@@ -1091,8 +1091,24 @@ class RouterState:
         # shared routing state so the new owner's view is never clobbered.
         self.persist_enabled = True
 
+        # Cached local_profile -> global_account_id map refreshed alongside registry
+        self._l2g_cache: dict[str, str] = {}
+        self._l2g_ts: float = 0.0
+
         self._load_routes()
         self._load_model_caps_from_db()
+
+    def global_id_for(self, account: str | None) -> str | None:
+        if not account:
+            return None
+        now = time.monotonic()
+        if not self._l2g_cache or (now - self._l2g_ts) > 15.0:
+            with contextlib.suppress(Exception):
+                from claude_hub.identity import local_to_global_map
+
+                self._l2g_cache = local_to_global_map(self.get_registry_cached(), self.home)
+                self._l2g_ts = now
+        return self._l2g_cache.get(account)
 
     def _load_model_caps_from_db(self) -> None:
         with contextlib.suppress(Exception):
@@ -1148,31 +1164,204 @@ class RouterState:
     def _apply_db_ops(self, ops: list[tuple[str, dict[str, Any]]]) -> None:
         if not ops:
             return
+        notify_cloud = False
         with contextlib.suppress(Exception):
+            from claude_hub.cloud_sync import is_cloud_sync_configured, notify_sync_daemon
+            from claude_hub.identity import hash_project
             from claude_hub.ledger import (
                 database,
+                enqueue_outbox,
                 event,
                 record_message,
                 record_quota_sample,
                 record_switch_event,
+                upsert_global_model_capability,
+                upsert_global_window,
                 upsert_model_capability,
                 upsert_window,
             )
+            from claude_hub.models import PRICING_VERSION, estimate_message_cost
 
+            cloud_on = is_cloud_sync_configured(self.home)
             with database(self.home, write=True) as db:
                 for kind, p in ops:
                     if kind == "window":
                         upsert_window(db, **p)
+                        acct = p.get("account")
+                        gid = self.global_id_for(acct)
+                        if gid and p.get("name") == "auth":
+                            if cloud_on:
+                                enqueue_outbox(
+                                    db,
+                                    "profile_auth",
+                                    {
+                                        "global_account_id": gid,
+                                        "local_profile": str(acct),
+                                        "auth_status": "revoked",
+                                        "auth_kind": "setup-token" if p.get("generation") else "login",
+                                        "machine_id": self.machine_id,
+                                    },
+                                    urgency="immediate",
+                                )
+                                notify_cloud = True
+                        elif gid and p.get("name"):
+                            rec = upsert_global_window(
+                                db,
+                                global_account_id=gid,
+                                window_name=str(p["name"]),
+                                scope_id=str(p.get("scope_id") or ""),
+                                pct=p.get("pct"),
+                                resets_at=p.get("resets"),
+                                status=p.get("status"),
+                                observed_at=p.get("seen"),
+                                source_machine=self.machine_id,
+                            )
+                            if cloud_on and rec.accepted:
+                                is_imm = rec.significant_change or rec.window.status == "rejected"
+                                enqueue_outbox(
+                                    db,
+                                    "quota_observation",
+                                    {
+                                        "global_account_id": gid,
+                                        "window_name": rec.window.window_name,
+                                        "scope_id": rec.window.scope_id,
+                                        "pct": rec.window.pct,
+                                        "resets_at": rec.window.resets_at,
+                                        "status": rec.window.status,
+                                        "observed_at": rec.window.observed_at,
+                                        "confidence": rec.window.confidence,
+                                        "burn_rate": rec.window.burn_rate,
+                                        "source_machine": self.machine_id,
+                                    },
+                                    urgency="immediate" if is_imm else "batched",
+                                )
+                                if is_imm:
+                                    notify_cloud = True
                     elif kind == "quota_sample":
-                        record_quota_sample(db, **p)
+                        gid = self.global_id_for(p.get("account"))
+                        record_quota_sample(db, global_account_id=gid, **p)
                     elif kind == "model_cap":
                         upsert_model_capability(db, **p)
+                        gid = self.global_id_for(p.get("account"))
+                        if gid and p.get("model_family"):
+                            upsert_global_model_capability(
+                                db,
+                                global_account_id=gid,
+                                model_family=str(p["model_family"]),
+                                state=str(p.get("state") or "unknown"),
+                                reason=str(p.get("reason") or ""),
+                                resets_at=p.get("resets_at"),
+                                observed_at=p.get("seen"),
+                                scope_id=p.get("scope_id"),
+                                source_machine=self.machine_id,
+                            )
+                            if cloud_on:
+                                enqueue_outbox(
+                                    db,
+                                    "model_capability",
+                                    {
+                                        "global_account_id": gid,
+                                        "model_family": str(p["model_family"]),
+                                        "state": str(p.get("state") or "unknown"),
+                                        "reason": str(p.get("reason") or ""),
+                                        "resets_at": p.get("resets_at"),
+                                        "observed_at": p.get("seen") or time.time(),
+                                        "scope_id": p.get("scope_id"),
+                                        "source_machine": self.machine_id,
+                                    },
+                                    urgency="immediate",
+                                )
+                                notify_cloud = True
                     elif kind == "message":
-                        record_message(db, **p)
+                        gid = self.global_id_for(p.get("account"))
+                        msg_key = record_message(db, global_account_id=gid, **p)
+                        if cloud_on and gid:
+                            cost_usd, _ = estimate_message_cost(
+                                p.get("model"),
+                                input_tokens=p.get("input_tokens"),
+                                output_tokens=p.get("output_tokens"),
+                                cache_creation_tokens=p.get("cache_creation_tokens"),
+                                cache_read_tokens=p.get("cache_read_tokens"),
+                                cache_5m_tokens=p.get("cache_5m_tokens"),
+                                cache_1h_tokens=p.get("cache_1h_tokens"),
+                            )
+                            enqueue_outbox(
+                                db,
+                                "analytics_message",
+                                {
+                                    "msg_key": msg_key,
+                                    "at": p.get("now") or time.time(),
+                                    "global_account_id": gid,
+                                    "model": p.get("model"),
+                                    "session_id": p.get("session"),
+                                    "project_hash": hash_project(p.get("project")),
+                                    "machine_id": self.machine_id,
+                                    "input_tokens": int(p.get("input_tokens") or 0),
+                                    "output_tokens": int(p.get("output_tokens") or 0),
+                                    "cache_creation": int(p.get("cache_creation_tokens") or 0),
+                                    "cache_read": int(p.get("cache_read_tokens") or 0),
+                                    "cache_5m": int(p.get("cache_5m_tokens") or 0),
+                                    "cache_1h": int(p.get("cache_1h_tokens") or 0),
+                                    "thinking_tokens": int(p.get("thinking_tokens") or 0),
+                                    "cost_usd": cost_usd,
+                                    "pricing_version": PRICING_VERSION if cost_usd is not None else None,
+                                    "source": p.get("source") or "router-sse",
+                                },
+                                urgency="batched",
+                            )
                     elif kind == "switch":
-                        record_switch_event(db, **p)
+                        from_gid = self.global_id_for(p.get("from_account"))
+                        to_gid = self.global_id_for(p.get("to_account"))
+                        record_switch_event(db, from_global_id=from_gid, to_global_id=to_gid, **p)
+                        if cloud_on and to_gid:
+                            trig = str(p.get("trigger") or "auto")
+                            is_imm = "failover" in trig or "proactive" in trig
+                            enqueue_outbox(
+                                db,
+                                "switch_event",
+                                {
+                                    "at": p.get("at") or time.time(),
+                                    "session_id": p.get("session"),
+                                    "from_global_id": from_gid,
+                                    "to_global_id": to_gid,
+                                    "model": p.get("model"),
+                                    "trigger": trig,
+                                    "reason": p.get("reason"),
+                                    "policy": p.get("policy"),
+                                    "recovery_ms": p.get("recovery_ms"),
+                                    "thinking_continuity": p.get("thinking_continuity"),
+                                    "machine_id": self.machine_id,
+                                },
+                                urgency="immediate" if is_imm else "batched",
+                            )
+                            if is_imm:
+                                notify_cloud = True
                     elif kind == "event":
-                        event(db, **p)
+                        gid = self.global_id_for(p.get("account"))
+                        event(db, global_account_id=gid, **p)
+                        if cloud_on:
+                            enqueue_outbox(
+                                db,
+                                "analytics_event",
+                                {
+                                    "at": p.get("now") or time.time(),
+                                    "global_account_id": gid,
+                                    "model": p.get("model"),
+                                    "session_id": p.get("session"),
+                                    "project_hash": hash_project(p.get("project")),
+                                    "machine_id": self.machine_id,
+                                    "outcome": p.get("outcome") or "unknown",
+                                    "reason": p.get("reason"),
+                                    "first_ms": p.get("first_ms"),
+                                    "total_ms": p.get("total_ms"),
+                                    "output_tok_s": p.get("output_tok_s"),
+                                    "request_class": p.get("request_class"),
+                                    "thinking_continuity": p.get("thinking_continuity"),
+                                },
+                                urgency="batched",
+                            )
+            if notify_cloud:
+                notify_sync_daemon(self.home)
 
     def _flush_loop(self) -> None:
         while True:
@@ -1862,6 +2051,24 @@ class RouterState:
                         best = cand
                 if best is not None:
                     out[name] = best
+        # Overlay cross-machine reconciled global_windows from local SQLite (0 cloud network calls)
+        with contextlib.suppress(Exception):
+            from claude_hub.usage import _overlay_global_windows
+
+            l2g = {a["name"]: g for a in accounts if (g := self.global_id_for(a["name"]))}
+            for acc in accounts:
+                name = acc["name"]
+                fp = self.token_fp_for(name)
+                merged = _overlay_global_windows(
+                    out.get(name),
+                    name,
+                    cur_fp=fp,
+                    home=self.home,
+                    now=now,
+                    l2g=l2g,
+                )
+                if merged is not None and usage_still_relevant(merged, now=now):
+                    out[name] = merged
         return out
 
     def get_account_usage(self, account: str) -> AccountUsage | None:
@@ -2057,6 +2264,36 @@ class RouterState:
             inflight_snap = dict(self._acct_inflight)
             caps_snap = dict(self._model_caps)
 
+        # Incorporate remote active reservations and global model capabilities from local SQLite
+        remote_busy: dict[str, int] = {}
+        global_caps: dict[tuple[str, str], dict[str, Any]] = {}
+        with contextlib.suppress(Exception):
+            from claude_hub.ledger import active_global_reservations, database, database_path
+
+            if database_path(self.home).is_file():
+                g2l = {g: a["name"] for a in usable_accs if (g := self.global_id_for(a["name"]))}
+                with database(self.home, write=False) as db:
+                    for gres in active_global_reservations(db, now=now):
+                        if str(gres.get("machine_id") or "") == self.machine_id:
+                            continue
+                        lp = g2l.get(str(gres.get("global_account_id") or ""))
+                        if lp:
+                            remote_busy[lp] = remote_busy.get(lp, 0) + 1
+                    if fam:
+                        for row in db.execute(
+                            "SELECT global_account_id, state, reason, resets_at, observed_at "
+                            "FROM global_model_capabilities WHERE model_family=?",
+                            (fam,),
+                        ):
+                            lp = g2l.get(str(row["global_account_id"]))
+                            if lp:
+                                global_caps[(lp, fam)] = {
+                                    "state": row["state"],
+                                    "reason": row["reason"],
+                                    "resets_at": row["resets_at"],
+                                    "seen": float(row["observed_at"] or 0.0),
+                                }
+
         for acc in usable_accs:
             name = acc["name"]
             u = usage_map.get(name)
@@ -2145,6 +2382,9 @@ class RouterState:
                 )
 
             mc = caps_snap.get((name, fam)) if fam else None
+            gmc = global_caps.get((name, fam)) if fam else None
+            if gmc and (mc is None or float(gmc.get("seen") or 0.0) >= float(mc.get("seen") or 0.0)):
+                mc = gmc
             c_state, c_until, c_streak = self.circuits.get(name, now=now)
             candidates.append(
                 AccountCandidate(
@@ -2156,7 +2396,7 @@ class RouterState:
                     model_cap_state=mc.get("state") if mc else None,
                     model_cap_reason=mc.get("reason") if mc else None,
                     model_cap_resets_at=mc.get("resets_at") if mc else None,
-                    active_sessions=inflight_snap.get(name, 0),
+                    active_sessions=inflight_snap.get(name, 0) + remote_busy.get(name, 0),
                     retry_until=u.retry_until if u else None,
                     circuit_state=c_state,
                     circuit_until=c_until,
@@ -2180,7 +2420,50 @@ class RouterState:
         )
         if not decision.selected:
             return None
-        return decision.selected, tokens_by_name[decision.selected], decision.reason or eff_policy
+        chosen = decision.selected
+        why_txt = decision.reason or eff_policy
+        # Coordinate failover/switch reservation with cloud coordinator if connected (bounded 0.8s)
+        with contextlib.suppress(Exception):
+            from claude_hub.cloud_sync import is_cloud_sync_connected, request_global_reservation
+
+            if is_cloud_sync_connected(self.home):
+                min_tier = 1 if (not proactive) else 2
+                viable = sorted(
+                    [e for e in decision.accounts if e.account not in exclude and e.tier >= min_tier],
+                    key=lambda e: e.rank,
+                    reverse=True,
+                )
+                req_cands = []
+                for e in viable:
+                    gid = self.global_id_for(e.account)
+                    if gid and e.account in tokens_by_name:
+                        acc_o = next((a for a in usable_accs if a["name"] == e.account), None)
+                        req_cands.append(
+                            {
+                                "global_account_id": gid,
+                                "local_profile": e.account,
+                                "score": round(e.score, 3),
+                                "base_threshold": float(eff_threshold),
+                                "dynamic_margin": bool(eff_dynamic),
+                                "priority": int(acc_o.get("priority", 99)) if acc_o else 99,
+                            }
+                        )
+                if req_cands:
+                    resp = request_global_reservation(
+                        self.home,
+                        idempotency_key=f"rsw-{self.machine_id}-{secrets.token_hex(6)}",
+                        candidates=req_cands,
+                        model=model or None,
+                        estimated_cost_pct=3.0,
+                        ttl_s=45.0,
+                        timeout=0.8,
+                    )
+                    if isinstance(resp, dict) and resp.get("granted"):
+                        sel_p = str(resp.get("selected_local_profile") or chosen)
+                        if sel_p in tokens_by_name:
+                            chosen = sel_p
+                            why_txt = f"{why_txt} · global reservation"
+        return chosen, tokens_by_name[chosen], why_txt
 
     def snapshot_routes(self) -> dict[str, Any]:
         """Return a JSON-safe snapshot of active & recent routes (pruning stale dead slots)."""
@@ -3529,6 +3812,11 @@ def ensure_router_running(home: pathlib.Path | None = None, *, upgrade_stale: bo
     sessions are streaming; routers too old to support handover are left alone.
     """
     h = home or resolve_home()
+    with contextlib.suppress(Exception):
+        from claude_hub.cloud_sync import ensure_sync_daemon_running, is_cloud_sync_configured
+
+        if is_cloud_sync_configured(h):
+            ensure_sync_daemon_running(h, wait_s=0.3)
     st = get_router_status(h)
     if st.get("running"):
         if upgrade_stale and st.get("stale") and "handover" in (st.get("features") or []) and not IS_WINDOWS:

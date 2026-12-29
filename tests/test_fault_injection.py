@@ -559,10 +559,10 @@ def test_v050_sqlite_v1_migration_and_rollback(tmp_path):
     conn.commit()
     conn.close()
 
-    # Open with v1.0.0 -> auto-migrates to v2 and preserves v1 backup
+    # Open with v1.1.0 -> auto-migrates v1 -> v2 -> v3 and preserves v1 backup
     with database(home, write=True) as db:
         ver = int(db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
-        assert ver == SCHEMA_VERSION == 2
+        assert ver == SCHEMA_VERSION == 3
         row = db.execute("SELECT * FROM messages WHERE key='v1-msg-key'").fetchone()
         assert row["input"] == 100 and row["output"] == 40 and row["reads"] == 300
         wrow = db.execute("SELECT pct FROM windows WHERE account='work' AND name='five_hour'").fetchone()

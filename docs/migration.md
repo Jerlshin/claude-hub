@@ -1,10 +1,42 @@
-# Migration & Rollback Guide (v0.4 / v0.5 → v1.0)
+# Migration & Rollback Guide (v0.4 / v0.5 / v1.0 → v1.1)
 
-Upgrading to `claude-hub v1.0.0` is non-destructive, preserves all existing accounts, tokens, shared transcripts, tasks, scratchpads, and `v0.5.0` SQLite analytics, and includes an automatic pre-migration backup with verified rollback.
+Upgrading to `claude-hub v1.1.0` is non-destructive, preserves all existing accounts, tokens, shared transcripts, tasks, scratchpads, router configs, encrypted folder/Git sync stores, and SQLite analytics, and includes automatic pre-migration backups (`activity.sqlite3.v1.bak` / `activity.sqlite3.v2.bak`) with verified rollback.
 
 ---
 
-## Upgrading from v0.5.x to v1.0.0
+## Upgrading from v1.0.x to v1.1.0
+
+1. **Install v1.1.0**:
+   ```sh
+   uv tool install --force https://github.com/Jerlshin/claude-hub/releases/download/v1.1.0/claude_hub-1.1.0-py3-none-any.whl
+   ```
+   (From a local checkout: `uv tool install --force --editable .` or `./scripts/install.sh` / `.\scripts\install.ps1`.)
+2. **Refresh launchers & verify**:
+   ```sh
+   claude-hub --version
+   claude-hub sync
+   claude-hub doctor
+   claude-hub accounts identity
+   ```
+   - On first DB open, `activity.sqlite3` automatically backs up Schema v2 to `~/.claude-shared/local/activity.sqlite3.v2.bak` (`0600`) and upgrades losslessly to **Schema v3** (WAL mode).
+   - If the live router is running, upgrade it without dropping streams via `claude-router upgrade`.
+3. **Optional — enable real-time Cloudflare Free-tier coordination**:
+   See [docs/cloud-deployment.md](cloud-deployment.md) to deploy `cloud/` ($0/month), enroll your computers (`sync init https://...` / `sync invite` / `sync join`), and confirm any setup-token-only profile links via `claude-hub accounts link`.
+
+### Rollback from v1.1.0 to v1.0.0
+
+```sh
+claude-hub sync daemon stop
+claude-hub router stop
+python3 -c "from claude_hub.ledger import rollback_v3_to_v2; print(rollback_v3_to_v2())"
+uv tool install --force https://github.com/Jerlshin/claude-hub/releases/download/v1.0.0/claude_hub-1.0.0-py3-none-any.whl
+claude-hub sync
+claude-hub doctor
+```
+
+---
+
+## Upgrading from v0.5.x to v1.1.0
 
 1. **Optional private backup**: Copy `~/.claude-shared/local/activity.sqlite3` privately if desired (`v1.0.0` also creates `~/.claude-shared/local/activity.sqlite3.v1.bak` automatically with mode `0600` before altering any table).
 2. **Install v1.0.0**:

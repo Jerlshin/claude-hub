@@ -14,6 +14,13 @@ from typing import Any
 
 from claude_hub import __version__
 from claude_hub.auth import ProbeResult, audit_all_accounts_auth, probe_accounts_concurrent
+from claude_hub.cloud_sync import (
+    cloud_health_check,
+    fetch_cloud_metrics,
+    get_sync_daemon_status,
+    list_cloud_devices_remote,
+    load_cloud_config,
+)
 from claude_hub.compat import (
     IS_WINDOWS,
     current_uid,
@@ -25,6 +32,7 @@ from claude_hub.compat import (
     same_path,
 )
 from claude_hub.config import detect_hub_command
+from claude_hub.identity import inspect_identity_diagnostics
 from claude_hub.ledger import SCHEMA_VERSION, db_integrity_check
 from claude_hub.machine_sync import sync_status
 from claude_hub.paths import (
@@ -466,13 +474,67 @@ def run_doctor(
     except Exception as exc:  # noqa: BLE001
         add("WARN", "auth", f"Auth lifecycle check failed: {exc}")
 
-    # 7d. Cross-machine encrypted sync status
+    # 7d. Cross-machine sync & global account identity status
+    try:
+        cst = get_sync_daemon_status(h, query_ipc=False)
+        if cst.get("configured"):
+            outbox_n = int((cst.get("outbox") or {}).get("pending_total", 0))
+            if cst.get("connected"):
+                rtt = f", RTT {cst['rtt_ms']:.0f}ms" if cst.get("rtt_ms") is not None else ""
+                add(
+                    "PASS",
+                    "cloud",
+                    f"Cloud sync connected ({cst.get('url')}, workspace '{cst.get('workspace_id')}', "
+                    f"{cst.get('devices_connected', 0)}/{cst.get('devices_total', 0)} online{rtt}, "
+                    f"{outbox_n} queued)",
+                )
+            elif cst.get("state") == "revoked":
+                add("FAIL", "cloud", f"Cloud sync device revoked on {cst.get('url')}; re-enroll with `claude-hub sync join`")
+            else:
+                add(
+                    "WARN",
+                    "cloud",
+                    f"Cloud sync configured ({cst.get('url')}) but state={cst.get('state')} "
+                    f"({outbox_n} pending outbox events; local-first operation active)",
+                )
+        else:
+            add("INFO", "cloud", "Real-time cloud sync not configured (optional: `claude-hub sync init https://...`)")
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "cloud", f"Cloud sync status check failed: {exc}")
+
+    try:
+        diag = inspect_identity_diagnostics(reg, home=h)
+        for col in diag.get("collisions") or []:
+            add("WARN", "identity", str(col["message"]))
+        unver = [i for i in diag.get("local_identities") or [] if i.get("verification_level") == "unverified"]
+        sugg = diag.get("suggestions") or []
+        if sugg:
+            add(
+                "INFO",
+                "identity",
+                f"{len(sugg)} unverified profile link suggestion(s); run `claude-hub accounts identity` to review",
+            )
+        elif unver:
+            add(
+                "INFO",
+                "identity",
+                f"{len(unver)} setup-token-only profile(s) use local identity until linked (`claude-hub accounts identity`)",
+            )
+        else:
+            add(
+                "PASS",
+                "identity",
+                f"Global account identity verified/confirmed for all {len(diag.get('local_identities') or [])} profile(s)",
+            )
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "identity", f"Identity diagnostics failed: {exc}")
+
     try:
         sst = sync_status(h)
         if sst.get("configured"):
             tpath = pathlib.Path(str(sst.get("target") or ""))
             if not tpath.is_dir():
-                add("WARN", "sync", f"Sync store missing: {short_path(str(tpath), h)}")
+                add("WARN", "sync", f"Folder/Git backup store missing: {short_path(str(tpath), h)}")
             else:
                 peers_n = len(sst.get("peers") or [])
                 add(
@@ -481,7 +543,7 @@ def run_doctor(
                     f"Encrypted {sst.get('backend')} sync configured ({peers_n} peer(s), key {sst.get('key_id')})",
                 )
         else:
-            add("INFO", "sync", "Cross-machine sync not configured (optional: `claude-hub sync init <dir>`)")
+            add("INFO", "sync", "Encrypted folder/Git backup sync not configured (optional: `claude-hub sync init <dir>`)")
     except Exception as exc:  # noqa: BLE001
         add("WARN", "sync", f"Sync status check failed: {exc}")
 
@@ -545,5 +607,96 @@ def run_doctor(
 
     if probe:
         report.probes = probe_accounts_concurrent(reg.get("accounts", []), home=h)
+
+    return report
+
+
+def run_sync_doctor(reg: dict[str, Any], *, home: pathlib.Path | None = None) -> DoctorReport:
+    """Deep end-to-end diagnostics for real-time Cloudflare cloud sync, daemon, outbox & identity."""
+    h = home or resolve_home()
+    report = DoctorReport()
+
+    def add(level: str, category: str, message: str) -> None:
+        report.checks.append(CheckResult(level=level, category=category, message=message))
+
+    cfg = load_cloud_config(h)
+    if not cfg or not cfg.get("url") or not cfg.get("device_token"):
+        add(
+            "INFO",
+            "cloud",
+            "Cloud sync is not configured. Run `claude-hub sync init https://<your-worker>.workers.dev` "
+            "or `claude-hub sync join https://<your-worker>.workers.dev --code <chi_...>`.",
+        )
+    else:
+        url = str(cfg["url"])
+        add("PASS", "config", f"Coordinator URL: {url} (workspace '{cfg.get('workspace_id', 'default')}', device {cfg.get('device_id')})")
+        # 1. Reachability (/health)
+        try:
+            hlth = cloud_health_check(url, timeout=8.0)
+            add("PASS", "network", f"Coordinator /health OK (service={hlth.get('service')} v{hlth.get('version')})")
+        except Exception as exc:  # noqa: BLE001
+            add("FAIL", "network", f"Coordinator /health unreachable: {exc}")
+
+        # 2. Device auth & enrollment (/v1/devices)
+        try:
+            devs = list_cloud_devices_remote(home=h)
+            dlist = devs.get("devices") or []
+            online = sum(1 for d in dlist if d.get("connected") and not d.get("revoked_at"))
+            add("PASS", "auth", f"Device token authenticated ({online}/{len(dlist)} device(s) currently connected)")
+        except Exception as exc:  # noqa: BLE001
+            add("FAIL", "auth", f"Device authentication check failed: {exc}")
+
+        # 3. Free-tier resource usage (/v1/metrics)
+        try:
+            m = fetch_cloud_metrics(home=h, timeout=8.0)
+            req_pct = (float(m.get("today_billable_reqs_est", 0)) / max(1, float(m.get("free_tier_daily_req_limit", 100_000)))) * 100.0
+            wr_pct = (float(m.get("today_sql_writes_est", 0)) / max(1, float(m.get("free_tier_daily_sql_write_limit", 100_000)))) * 100.0
+            mb = float(m.get("sqlite_bytes", 0)) / (1024 * 1024)
+            lvl = "WARN" if max(req_pct, wr_pct) >= 80.0 else "PASS"
+            add(
+                lvl,
+                "quota",
+                f"Cloudflare Free tier: {m.get('today_billable_reqs_est', 0)}/{m.get('free_tier_daily_req_limit', 100_000)} "
+                f"reqs ({req_pct:.1f}%), {m.get('today_sql_writes_est', 0)}/{m.get('free_tier_daily_sql_write_limit', 100_000)} "
+                f"SQL writes ({wr_pct:.1f}%), {mb:.2f} MB / 5120 MB storage",
+            )
+        except Exception as exc:  # noqa: BLE001
+            add("WARN", "quota", f"Could not fetch coordinator metrics: {exc}")
+
+        # 4. Local sync daemon & outbox health
+        st = get_sync_daemon_status(h, query_ipc=True)
+        outbox = st.get("outbox") or {}
+        if st.get("daemon_running") and st.get("connected"):
+            rtt = f" (RTT {st['rtt_ms']:.1f}ms)" if st.get("rtt_ms") is not None else ""
+            add("PASS", "daemon", f"Sync daemon running (pid {st['daemon_pid']}, connected{rtt}, head seq #{st.get('head_seq', 0)})")
+        elif st.get("daemon_running"):
+            add("WARN", "daemon", f"Sync daemon running (pid {st['daemon_pid']}) but state={st.get('state')}: {st.get('last_error') or 'connecting'}")
+        else:
+            add("WARN", "daemon", "Sync daemon is not running (`claude-hub sync daemon start` or auto-starts on next run)")
+        pend = int(outbox.get("pending_total", 0))
+        failed = int(outbox.get("failed", 0))
+        if failed > 0:
+            add("WARN", "outbox", f"{pend} pending outbox event(s), {failed} retrying after error")
+        else:
+            add("PASS", "outbox", f"{pend} pending outbox event(s) ({outbox.get('acked', 0)} acknowledged)")
+
+    # 5. Global account identity mapping check
+    try:
+        diag = inspect_identity_diagnostics(reg, home=h)
+        ver_n = sum(1 for i in diag["local_identities"] if i["verification_level"] == "verified")
+        conf_n = sum(1 for i in diag["local_identities"] if i["verification_level"] == "confirmed")
+        unv_n = sum(1 for i in diag["local_identities"] if i["verification_level"] == "unverified")
+        add("PASS", "identity", f"Local profiles: {ver_n} verified, {conf_n} confirmed, {unv_n} local-only")
+        for col in diag["collisions"]:
+            add("WARN", "identity", col["message"])
+        for s in diag["suggestions"]:
+            add("INFO", "identity", f"Suggested link: `{s['command']}` ({s['reason']})")
+    except Exception as exc:  # noqa: BLE001
+        add("WARN", "identity", f"Identity check failed: {exc}")
+
+    # 6. Optional encrypted folder/git backup sync
+    sst = sync_status(h)
+    if sst.get("configured"):
+        add("PASS", "backup", f"Optional encrypted {sst.get('backend')} sync active at {short_path(str(sst.get('target') or ''), h)}")
 
     return report

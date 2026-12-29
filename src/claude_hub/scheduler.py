@@ -8,18 +8,27 @@ reservations, session affinity/cache-warmth hysteresis, and circuit-breaker heal
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import pathlib
 import re
 import time
+import uuid
 from collections import Counter
 from typing import Any
 
+from .cloud_sync import (
+    is_cloud_sync_configured,
+    is_cloud_sync_connected,
+    request_global_reservation,
+)
 from .errors import NoEligibleAccountError
-from .ledger import acquire_lease, database, event
+from .identity import local_to_global_map
+from .ledger import acquire_lease, active_global_reservations, database, event
 from .models import model_family
 from .paths import machine_id
+from .reconcile import QuotaWindowState, compute_reset_generation, reconcile_quota_window
 from .usage import _opt_float, load_usage_cache
 
 VALID_POLICIES: tuple[str, ...] = ("smart", "headroom", "priority", "round_robin")
@@ -165,6 +174,10 @@ class ScheduleDecision:
     accounts: list[EvaluatedAccount]
     switched: bool = False
     switch_hysteresis_held: bool = False
+    reservation_id: str | None = None
+    fencing_token: int | None = None
+    cloud_coordinated: bool = False
+    cloud_stale: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -178,6 +191,10 @@ class ScheduleDecision:
             "ready_at": self.ready_at,
             "switched": self.switched,
             "switch_hysteresis_held": self.switch_hysteresis_held,
+            "reservation_id": self.reservation_id,
+            "fencing_token": self.fencing_token,
+            "cloud_coordinated": self.cloud_coordinated,
+            "cloud_stale": self.cloud_stale,
             "accounts": [a.to_dict() for a in self.accounts],
         }
 
@@ -731,9 +748,15 @@ def decide_schedule(
     profiles = {a["name"]: inspect_credential(a, cur_t) for a in accounts}
     cache = load_usage_cache(home)
     mid = machine_id(home)
+    l2g = local_to_global_map({"accounts": accounts}, home)
+    g2l = {g: p for p, g in l2g.items()}
+    cloud_configured = is_cloud_sync_configured(home)
+    cloud_connected = is_cloud_sync_connected(home) if cloud_configured else False
+    cloud_stale = cloud_configured and not cloud_connected
+    eff_threshold = max(50.0, threshold - 5.0) if cloud_stale else threshold
 
     candidates: list[AccountCandidate] = []
-    with database(home, write=reserve) as db:
+    with database(home, write=False) as db:
         if not model and session:
             prev_mod = db.execute(
                 "SELECT model FROM events WHERE session=? AND model IS NOT NULL "
@@ -745,7 +768,20 @@ def decide_schedule(
                 fam = model_family(model)
 
         busy: Counter[str] = Counter(extra_busy or {})
-        busy.update(r[0] for r in db.execute("SELECT account FROM leases WHERE until>?", (cur_t,)))
+        local_lease_sessions: set[tuple[str, str]] = set()
+        for r in db.execute("SELECT account, session FROM leases WHERE until>?", (cur_t,)):
+            busy[r[0]] += 1
+            if r[1]:
+                local_lease_sessions.add((str(r[0]), str(r[1])))
+        for gres in active_global_reservations(db, now=cur_t):
+            local_prof = g2l.get(str(gres.get("global_account_id") or ""))
+            if not local_prof:
+                continue
+            gres_mid = str(gres.get("machine_id") or "")
+            gres_sid = str(gres.get("session_id") or "")
+            # Count every active remote reservation; avoid double-counting own local lease
+            if gres_mid != mid or (gres_sid and (local_prof, gres_sid) not in local_lease_sessions):
+                busy[local_prof] += 1
         busy.update(
             r[0]
             for r in db.execute(
@@ -776,6 +812,7 @@ def decide_schedule(
 
         for acc in accounts:
             name = acc["name"]
+            gid = l2g.get(name)
             kind, fp, blocked = profiles[name]
             data = cache.get(name, {})
             if data.get("token_fp", "") != fp:
@@ -850,6 +887,61 @@ def decide_schedule(
                         scope_id=r["scope_id"],
                     )
 
+            # Reconcile cross-machine global_windows keyed by global_account_id
+            # (works even when remote machine uses a different setup token fingerprint!).
+            if gid:
+                for gw in db.execute(
+                    "SELECT * FROM global_windows WHERE global_account_id=?",
+                    (gid,),
+                ):
+                    key = str(gw["window_name"])
+                    cur_w = by_key.get(key)
+                    existing_state = (
+                        QuotaWindowState(
+                            global_account_id=gid,
+                            window_name=key,
+                            scope_id=str(cur_w.scope_id or ""),
+                            pct=cur_w.pct,
+                            resets_at=cur_w.reset_at,
+                            reset_generation=compute_reset_generation(cur_w.reset_at),
+                            status="rejected" if cur_w.state == "exhausted" else "allowed",
+                            observed_at=float(cur_w.observed_at or 0.0),
+                            confidence=cur_w.confidence,
+                            burn_rate=cur_w.burn_rate_per_h,
+                            source_machine=mid,
+                        )
+                        if (cur_w is not None and cur_w.observed_at is not None and cur_w.pct is not None)
+                        else None
+                    )
+                    rec_out = reconcile_quota_window(
+                        existing_state,
+                        global_account_id=gid,
+                        window_name=key,
+                        scope_id=str(gw["scope_id"] or ""),
+                        pct=_opt_float(gw["pct"]),
+                        resets_at=_opt_float(gw["resets_at"]),
+                        status=gw["status"],
+                        observed_at=_opt_float(gw["observed_at"]),
+                        confidence=float(gw["confidence"] if gw["confidence"] is not None else 1.0),
+                        burn_rate=_opt_float(gw["burn_rate"]),
+                        source_machine=str(gw["source_machine"] or "cloud"),
+                        now=cur_t,
+                    )
+                    if rec_out.accepted:
+                        rw = rec_out.window
+                        by_key[key] = build_window_snapshot(
+                            key,
+                            rw.pct,
+                            rw.resets_at,
+                            rw.observed_at,
+                            f"cloud:{rw.source_machine}" if rw.source_machine else "cloud",
+                            requested_model=model,
+                            now=cur_t,
+                            burn_rate_per_h=rw.burn_rate,
+                            status=rw.status,
+                            scope_id=rw.scope_id or None,
+                        )
+
             if acc.get("five_hour_applicable") is False and by_key["five_hour"].state == "unknown":
                 by_key["five_hour"] = build_window_snapshot(
                     "five_hour",
@@ -873,19 +965,31 @@ def decide_schedule(
                     else f"run claude-hub launch {name} --login auth login"
                 )
 
-            # Check model-specific capability row
+            # Check model-specific capability row (local + global reconciled by observed_at)
             mc_state: str | None = None
             mc_reason: str | None = None
             mc_reset: float | None = None
+            mc_seen = 0.0
             if fam:
                 mc = db.execute(
-                    "SELECT state, reason, resets_at FROM model_capabilities WHERE account=? AND model_family=?",
+                    "SELECT state, reason, resets_at, seen FROM model_capabilities WHERE account=? AND model_family=?",
                     (name, fam),
                 ).fetchone()
                 if mc is not None:
                     mc_state = mc["state"]
                     mc_reason = mc["reason"]
                     mc_reset = _opt_float(mc["resets_at"])
+                    mc_seen = float(mc["seen"] or 0.0)
+                if gid:
+                    gmc = db.execute(
+                        "SELECT state, reason, resets_at, observed_at FROM global_model_capabilities "
+                        "WHERE global_account_id=? AND model_family=?",
+                        (gid, fam),
+                    ).fetchone()
+                    if gmc is not None and float(gmc["observed_at"] or 0.0) >= mc_seen:
+                        mc_state = gmc["state"]
+                        mc_reason = gmc["reason"]
+                        mc_reset = _opt_float(gmc["resets_at"])
 
             c_state, c_until, c_streak = (circuit_states or {}).get(name, ("CLOSED", None, 0))
             candidates.append(
@@ -912,7 +1016,7 @@ def decide_schedule(
             now=cur_t,
             model=model,
             policy=policy,
-            threshold=threshold,
+            threshold=eff_threshold,
             dynamic_margin=dynamic_margin,
             current_account=current_account,
             cache_warm=cache_warm,
@@ -923,11 +1027,88 @@ def decide_schedule(
             estimated_cost_pct=estimated_cost_pct,
         )
 
-        if reserve:
+    if cloud_stale:
+        stale_note = "cloud offline — conservative margin"
+        decision = dataclasses.replace(
+            decision,
+            cloud_stale=True,
+            reason=f"{decision.reason} · {stale_note}" if decision.reason else stale_note,
+        )
+
+    # Transactional global reservation via Cloudflare coordinator OUTSIDE any SQLite write lock
+    # so the local sync daemon can persist the granted reservation immediately without contention!
+    if reserve and cloud_connected and decision.selected:
+        excl = exclude or set()
+        min_tier = 1 if allow_grace_tier else 2
+        viable = sorted(
+            [e for e in decision.accounts if e.account not in excl and e.tier >= min_tier],
+            key=lambda e: e.rank,
+            reverse=True,
+        )
+        req_cands = []
+        for e in viable:
+            gid = l2g.get(e.account)
+            if not gid:
+                continue
+            acc_obj = next((a for a in accounts if a["name"] == e.account), None)
+            req_cands.append(
+                {
+                    "global_account_id": gid,
+                    "local_profile": e.account,
+                    "score": round(e.score, 3),
+                    "base_threshold": float(eff_threshold),
+                    "dynamic_margin": bool(dynamic_margin),
+                    "priority": int(acc_obj.get("priority", 99)) if acc_obj else 99,
+                }
+            )
+        if req_cands:
+            idemp = f"res-{mid}-{session or 'launch'}-{uuid.uuid4().hex[:10]}"
+            resp = None
+            with contextlib.suppress(Exception):
+                resp = request_global_reservation(
+                    home,
+                    idempotency_key=idemp,
+                    candidates=req_cands,
+                    session_id=session,
+                    model=model or None,
+                    estimated_cost_pct=max(3.0, estimated_cost_pct),
+                    ttl_s=45.0,
+                    timeout=1.2,
+                )
+            if isinstance(resp, dict) and "granted" in resp:
+                if resp.get("granted"):
+                    res_obj = resp.get("reservation") or {}
+                    sel_prof = str(resp.get("selected_local_profile") or decision.selected)
+                    if sel_prof not in {a["name"] for a in accounts}:
+                        sel_prof = g2l.get(str(res_obj.get("global_account_id") or ""), decision.selected)
+                    reason_txt = decision.reason or str(resp.get("reason") or "global reservation")
+                    if "global reservation" not in reason_txt:
+                        reason_txt = f"{reason_txt} · global reservation"
+                    decision = dataclasses.replace(
+                        decision,
+                        selected=sel_prof,
+                        reason=reason_txt,
+                        reservation_id=str(res_obj.get("reservation_id") or "") or None,
+                        fencing_token=int(res_obj["fencing_token"]) if res_obj.get("fencing_token") is not None else None,
+                        cloud_coordinated=True,
+                    )
+                else:
+                    decision = dataclasses.replace(
+                        decision,
+                        selected=None,
+                        reason=str(resp.get("reason") or "all accounts reserved globally"),
+                        ready_at=_opt_float(resp.get("earliest_ready_at")) or decision.ready_at,
+                        cloud_coordinated=True,
+                    )
+
+    if reserve:
+        with database(home, write=True) as db:
             if decision.selected:
+                sel_gid = l2g.get(decision.selected)
                 acquire_lease(
                     db,
                     account=decision.selected,
+                    global_account_id=sel_gid,
                     ttl=30.0,
                     session=session,
                     model=model or None,
@@ -938,6 +1119,7 @@ def decide_schedule(
                     db,
                     "selected",
                     account=decision.selected,
+                    global_account_id=sel_gid,
                     session=session,
                     project=project,
                     model=model or None,

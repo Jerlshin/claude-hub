@@ -47,6 +47,7 @@ classifiers = [
 ]
 dependencies = [
   "cryptography>=43.0",
+  "websockets>=14.0",
 ]
 
 [project.optional-dependencies]
@@ -73,7 +74,25 @@ path = "src/claude_hub/__init__.py"
 packages = ["src/claude_hub"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "scripts", "README.md", "CHANGELOG.md", "LICENSE", "SECURITY.md"]
+only-include = [
+  "src",
+  "tests",
+  "docs",
+  "scripts",
+  "cloud/src",
+  "cloud/test",
+  "cloud/package.json",
+  "cloud/package-lock.json",
+  "cloud/tsconfig.json",
+  "cloud/vitest.config.ts",
+  "cloud/wrangler.jsonc",
+  "README.md",
+  "CHANGELOG.md",
+  "LICENSE",
+  "SECURITY.md",
+  "pyproject.toml",
+]
+exclude = ["cloud/node_modules", "cloud/.wrangler", ".arei"]
 
 
 [tool.pytest.ini_options]

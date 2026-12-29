@@ -1,0 +1,19 @@
+{
+  "name": "claude-hub-coordinator",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Zero-cost Cloudflare Workers + SQLite Durable Object coordinator for Claude Hub v1.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250801.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
+    "wrangler": "^4.0.0"
+  }
+}

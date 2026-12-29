@@ -1095,6 +1095,13 @@ def _start_bg_and_attach(
 def execute_pool(plan: PoolPlan, reg: dict[str, Any], *, home: pathlib.Path | None = None) -> int:
     """Start router (unless --direct), register the pooled slot, and launch Claude Code."""
     h = home or resolve_home()
+    try:
+        from claude_hub.cloud_sync import ensure_sync_daemon_running, is_cloud_sync_configured
+
+        if is_cloud_sync_configured(h):
+            ensure_sync_daemon_running(h, wait_s=0.3)
+    except Exception:
+        pass
     if plan.resume_session_id:
         sync_legacy_session_tmp(pathlib.Path(reg["tmpdir"]), plan.resume_session_id, plan.cwd)
 

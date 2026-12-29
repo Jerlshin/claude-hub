@@ -124,3 +124,10 @@ class SyncFirewallError(SyncError):
     """Raised if sensitive credentials or machine-local fields attempt to cross sync."""
 
     code = "SYNC_FIREWALL_VIOLATION"
+
+
+class CloudSyncError(SyncError):
+    """Raised on Cloudflare Durable Object coordinator communication or enrollment errors."""
+
+    code = "CLOUD_SYNC_ERROR"
+    recoverable = True

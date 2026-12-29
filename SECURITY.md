@@ -18,11 +18,12 @@
 4. **Process-scoped injection & external gateway guard**:
    - Both launchers (`claude-profile` and `claude-hub launch`) clear inherited `CLAUDE_CODE_OAUTH_TOKEN` and inject the profile's token only into the launched `claude` process.
    - Launchers refuse to inject a personal setup-token when an external `ANTHROPIC_BASE_URL` is configured.
-5. **Cross-machine sync encryption & credential firewall**:
-   - All cross-machine sync segments (`seg-*.enc`), heartbeats, opt-in transcripts, and encrypted backups use **AES-256-GCM** authenticated encryption (with scrypt key derivation for passphrases and AAD context binding). Tampered segments fail authentication and are rejected.
-   - A strict recursive serialization firewall (`SyncFirewallError`) inspects every outbound and inbound payload and refuses any key or value matching OAuth/API tokens (`sk-ant-*`), refresh tokens, local PIDs, or raw secret blobs.
-   - Credentials remain strictly machine-local (each machine authenticates its own profiles independently).
-   - Sync passphrases are never accepted as CLI flags (avoiding `ps` and shell-history leaks); use hidden prompts, `--passphrase-stdin`, or a `0600` `--key-file`.
+5. **Cross-machine sync encryption, revocable device auth & dual credential firewall**:
+   - **Real-time Cloudflare coordination (`cloud_sync.py` & `cloud/`)**: Uses TLS (`wss://` / `https://`) with per-device revocable bearer tokens (`chd_*`) stored strictly as SHA-256 hashes on the Durable Object coordinator and mode `0600` locally (`~/.claude-shared/local/cloud-sync.json`), short-lived single-use invite codes (`chi_*`), and instant revocation (`claude-hub sync revoke <id>` closes the WebSocket with code `4003`).
+   - **Dual recursive privacy firewall**: Both the outbound Python outbox (`assert_cloud_payload_clean`) and inbound Cloudflare Worker (`assertPayloadClean`) reject any payload containing OAuth/setup/refresh tokens (`sk-ant-*`), API keys, Bearer headers, router secrets, raw prompts/responses, local PIDs, or absolute filesystem paths (POSIX/Windows home dirs). Project paths are hashed to `repo#<6-hex>` and org/account/email identifiers are domain-separated SHA-256 hashes.
+   - **Encrypted folder/Git backup sync (`machine_sync.py`)**: All sync segments (`seg-*.enc`), heartbeats, opt-in transcripts, and encrypted backups use **AES-256-GCM** authenticated encryption (scrypt KDF + AAD context binding).
+   - Credentials remain strictly machine-local (each machine authenticates its own Claude profiles independently).
+   - Bootstrap secrets and sync passphrases are never accepted as visible CLI flags (avoiding `ps` and shell-history leaks); use hidden prompts, stdin flags, or environment variables.
 6. **Cross-account contamination detection**:
    - `claude-hub token` rejects pasting a token already stored under another account.
    - `claude-hub doctor` and `claude-hub accounts --health` detect duplicate token fingerprints (`FAIL`) and shared organization UUIDs (`warning`).
@@ -36,8 +37,9 @@ Run `claude-hub doctor` at any time to verify permissions, symlink integrity, tm
 
 | Version | Supported |
 |---|:---:|
-| 1.0.x | Yes |
-| 0.5.x | Security migration to 1.0.x |
+| 1.1.x | Yes |
+| 1.0.x | Upgrade to 1.1.x |
+| 0.5.x | Security migration to 1.1.x |
 | < 0.5 | No |
 
 ## Reporting a Vulnerability
