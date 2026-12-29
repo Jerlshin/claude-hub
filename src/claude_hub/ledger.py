@@ -14,12 +14,13 @@ import os
 import pathlib
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from typing import Any
 
-from .compat import secure_chmod
+from .compat import file_lock, secure_chmod
 from .errors import DatabaseBusyError, SchemaVersionError, StorageError
 from .models import PRICING_VERSION, estimate_message_cost
 from .paths import ensure_private_real_dir, local_dir, machine_id
@@ -280,6 +281,49 @@ def _has_v1_tables(db: sqlite3.Connection) -> bool:
     return row is not None
 
 
+_SCHEMA_INIT_LOCK = threading.Lock()
+
+
+def _ensure_schema(db: sqlite3.Connection, db_file: pathlib.Path, base: pathlib.Path, home: pathlib.Path | None) -> None:
+    """Serialize one-time schema initialization / v1->v2 migration across threads and processes."""
+    version = int(db.execute("PRAGMA user_version").fetchone()[0])
+    if version == SCHEMA_VERSION:
+        return
+    if version > SCHEMA_VERSION:
+        raise SchemaVersionError(
+            f"Activity database uses schema v{version}, newer than supported v{SCHEMA_VERSION}. "
+            "Upgrade claude-hub."
+        )
+    with _SCHEMA_INIT_LOCK, file_lock(base / ".activity.init.lock", timeout=15.0):
+        # Re-read inside lock: another thread/process may have already initialized or migrated!
+        version = int(db.execute("PRAGMA user_version").fetchone()[0])
+        if version == SCHEMA_VERSION:
+            return
+        if version > SCHEMA_VERSION:
+            raise SchemaVersionError(
+                f"Activity database uses schema v{version}, newer than supported v{SCHEMA_VERSION}. "
+                "Upgrade claude-hub."
+            )
+        with contextlib.suppress(sqlite3.OperationalError):
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+        if version == 0 and not _has_v1_tables(db):
+            db.executescript(SCHEMA_V2)
+            mid = machine_id(home)
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+                db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('machine_id', ?)", (mid,))
+                db.commit()
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+        else:
+            _migrate_v1_to_v2(db, db_file, home or base.parent.parent)
+        secure_chmod(db_file, 0o600)
+
+
 @contextlib.contextmanager
 def database(home: pathlib.Path | None, *, write: bool = False) -> Iterator[sqlite3.Connection]:
     """Open the private local SQLite ledger inside a transaction (WAL mode)."""
@@ -287,44 +331,15 @@ def database(home: pathlib.Path | None, *, write: bool = False) -> Iterator[sqli
     ensure_private_real_dir(base)
     db_file = base / "activity.sqlite3"
     try:
-        with contextlib.closing(sqlite3.connect(db_file, timeout=5.0, isolation_level=None)) as db:
+        with contextlib.closing(sqlite3.connect(db_file, timeout=15.0, isolation_level=None)) as db:
             db.row_factory = sqlite3.Row
-            with contextlib.suppress(sqlite3.OperationalError):
-                db.execute("PRAGMA journal_mode=WAL")
-                db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA busy_timeout=15000")
             db.execute("PRAGMA foreign_keys=ON")
-            version = int(db.execute("PRAGMA user_version").fetchone()[0])
-            if version == 0 and not _has_v1_tables(db):
-                db.execute("BEGIN IMMEDIATE")
-                try:
-                    db.executescript(SCHEMA_V2)
-                    mid = machine_id(home)
-                    db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
-                    db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('machine_id', ?)", (mid,))
-                    if db.in_transaction:
-                        db.commit()
-                except BaseException:
-                    if db.in_transaction:
-                        db.rollback()
-                    raise
-                secure_chmod(db_file, 0o600)
-            elif version in (0, 1):
-                db.execute("BEGIN IMMEDIATE")
-                try:
-                    _migrate_v1_to_v2(db, db_file, home or base.parent.parent)
-                    if db.in_transaction:
-                        db.commit()
-                except BaseException:
-                    if db.in_transaction:
-                        db.rollback()
-                    raise
-                secure_chmod(db_file, 0o600)
-            elif version > SCHEMA_VERSION:
-                raise SchemaVersionError(
-                    f"Activity database uses schema v{version}, newer than supported v{SCHEMA_VERSION}. "
-                    "Upgrade claude-hub."
-                )
+            _ensure_schema(db, db_file, base, home)
+            with contextlib.suppress(sqlite3.OperationalError):
+                if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                    db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
 
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
