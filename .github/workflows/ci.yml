@@ -37,11 +37,11 @@ jobs:
             Write-Host "install.ps1 parses cleanly"'
       - name: Secret & personal-path hygiene check
         run: |
-          if grep -rnE --exclude-dir=__pycache__ "sk-ant-(oat|ort|api)[0-9]{2}-[A-Za-z0-9_-]{20,}" src scripts docs README.md; then
+          if grep -rnE --exclude-dir=__pycache__ --exclude-dir=node_modules "sk-ant-(oat|ort|api)[0-9]{2}-[A-Za-z0-9_-]{20,}" src scripts docs cloud README.md; then
             echo "ERROR: real Anthropic token pattern found in repo!" >&2
             exit 1
           fi
-          if grep -rn --exclude-dir=__pycache__ "/Users/" src scripts docs README.md; then
+          if grep -rn --exclude-dir=__pycache__ --exclude-dir=node_modules "/Users/" src scripts docs cloud README.md; then
             echo "ERROR: hardcoded macOS /Users/ path found in repo!" >&2
             exit 1
           fi
@@ -54,6 +54,30 @@ jobs:
           name: dist
           path: dist/
           retention-days: 7
+
+  cloud-worker:
+    name: Cloud Coordinator (TypeScript, Vitest & Wrangler Bundle)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: cloud/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: Run coordinator Vitest suite
+        run: npm test
+      - name: Verify Cloudflare Worker bundle dry-run
+        run: npx wrangler deploy --dry-run --outdir dist-dryrun && rm -rf dist-dryrun
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})

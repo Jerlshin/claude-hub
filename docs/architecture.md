@@ -1,6 +1,6 @@
-# Architecture & Internals (v1.0.0)
+# Architecture & Internals (v1.1.0)
 
-`claude-hub` is a CLI-native infrastructure layer operating beneath Claude Code across macOS, Linux, and Windows. It unifies independently authenticated Claude accounts into a single resilient, quota-aware execution environment without modifying user project repositories or injecting AI handoff summaries.
+`claude-hub` is a CLI-native, local-first distributed infrastructure layer operating beneath Claude Code across macOS, Linux, and Windows. It unifies independently authenticated Claude accounts into a single resilient, quota-aware execution environment without modifying user project repositories or injecting AI handoff summaries.
 
 ---
 
@@ -14,11 +14,14 @@ flowchart TB
     Claude["Claude Code Process (Single PID, Children, MCPs, Tasks)"]
     Router["127.0.0.1 Loopback Auth Router (router.py)"]
     Sched["Dynamic Quota Scheduler (scheduler.py)"]
+    Ident["Global Account Identity & Reconciler (identity.py, reconcile.py)"]
     Models["Model Capabilities & Pricing (models.py)"]
     Auth["Auth Lifecycle & Isolation (auth.py)"]
-    Ledger["SQLite Schema v2 WAL Ledger (ledger.py)"]
-    Sync["AES-256-GCM CRDT Sync (machine_sync.py)"]
-    Analytics["Analytics & Forecasting (analytics.py)"]
+    Ledger["SQLite Schema v3 WAL Ledger (ledger.py)"]
+    SyncD["Local Asyncio Sync Daemon (cloud_sync.py)"]
+    BackupSync["Optional AES-256-GCM Folder/Git Backup (machine_sync.py)"]
+    CF["Cloudflare Worker + SQLite Durable Object (HubCoordinator)"]
+    Analytics["Global & Local Analytics (analytics.py)"]
     API["https://api.anthropic.com"]
 
     User --> CLI
@@ -28,26 +31,34 @@ flowchart TB
     Router --> Sched
     Router --> Models
     Router --> Auth
+    Sched --> Ident
     Router -->|"Keep-Alive Pool + Pre-send Backoff"| API
-    Router -->|"Passive SSE Tap + Headers"| Ledger
+    Router -->|"Passive SSE Tap + Headers + Outbox"| Ledger
     Claude -.->|"Optional Native Hooks & Statusline"| Ledger
     CLI --> Analytics --> Ledger
-    CLI --> Sync <--> Ledger
+    Ledger <-->|"SQLite Outbox + Reconciled Global Cache"| SyncD
+    Sched <-->|"Loopback IPC: Transactional Reserve"| SyncD
+    SyncD <-->|"1 Persistent WSS/Machine (Hibernation API)"| CF
+    CLI --> BackupSync <--> Ledger
 ```
 
 ### Explicit Module Boundaries
 
 | Module | Responsibility |
 |---|---|
-| `errors.py` | Typed domain exception hierarchy (`ClaudeHubError`, `AuthError`, `SyncCryptoError`, `SyncFirewallError`, `StorageError`, …) |
+| `errors.py` | Typed domain exception hierarchy (`ClaudeHubError`, `AuthError`, `SyncCryptoError`, `SyncFirewallError`, `CloudSyncError`, `StorageError`, …) |
+| `identity.py` | Canonical global account identity (`acct_v1_*` verified from native `oauthAccount`, `acct_link_*` user-confirmed, `acct_local_*` isolated), SHA-256 `org_hash`/`account_hash`/`email_hash`/`project_hash`, collision detection, and explicit `accounts link` |
+| `reconcile.py` | Deterministic multi-device quota window reconciliation (mirrors `cloud/src/reconcile.ts`): never sums provider percentages, reset-generation bucketing, clock-skew clamp, simultaneous conservative max, exhaustion guard, `is_reset_unconfirmed` |
+| `cloud_sync.py` | Local per-machine `asyncio` WebSocket daemon (`websockets>=14.0`, `permessage-deflate`, 55s zero-wake auto-response pings), urgency-tiered outbox flusher, catch-up/snapshot recovery, authenticated loopback IPC (`/_sync/*`), and HTTPS enrollment/admin client |
+| `cloud/` (TypeScript) | Cloudflare Worker + SQLite-backed `HubCoordinator` Durable Object (`new_sqlite_classes`, WebSocket Hibernation API), dual privacy firewall, transactional fencing-token reservations (`transactionSync`), daily >90d rollup compaction `alarm()`, Free-tier resource metrics |
 | `models.py` | Model family classifier (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, generic future), `anthropic-ratelimit-unified-*` + `7d_oi` + `usage-scopes` parser, Fable credit-gate isolator, versioned Dec 2026 pricing (5m & 1h cache writes) |
-| `ledger.py` | WAL-mode SQLite Schema v2 persistence (`windows`, `model_capabilities`, `events`, `messages`, `switches`, `leases`, `quota_samples`, `account_meta`, `preferences`, `sync_*`), lossless v1 → v2 migration + backup & rollback |
-| `scheduler.py` | Unified dynamic quota-aware scheduler: confidence decay, dynamic safety margins, earliest-expiring capacity urgency, EWMA burn velocity, runway forecasting, concurrent leases, cache-warmth affinity, anti-oscillation hysteresis, circuit breakers |
+| `ledger.py` | WAL-mode SQLite Schema v3 persistence (local tables + `account_identities`, `global_accounts`, `global_windows`, `global_model_capabilities`, `global_reservations`, `sync_outbox`, `cloud_devices`, `cloud_profile_bindings`, `analytics_daily_rollup`), lossless v1 → v2 → v3 migrations + backups & rollbacks |
+| `scheduler.py` | Unified dynamic quota-aware scheduler combining local + reconciled `global_windows`, remote `global_reservations`, transactional coordinator reservation acquisition when connected, and conservative `+5pp` offline margin when disconnected |
 | `router.py` | Authenticated `127.0.0.1` loopback proxy daemon, zero-buffering compressed SSE usage tap, thinking-signature fallback chain, pre-send TCP/TLS backoff, strict non-replay of ambiguous POSTs, sleep/wake socket reset, POSIX zero-downtime handover, crash-safe route persistence |
 | `auth.py` | Credential lifecycle (1-year setup-tokens, Keychain/`.credentials.json`), org-hash identity inspection, duplicate-token & shared-org contamination detection, token rotation & revocation recovery |
-| `machine_sync.py` | Local-first AES-256-GCM encrypted per-peer append-only op-log sync (`folder` / `git`), HLC clock-skew handling, idempotent CRDT merges, opt-in conflict-safe transcript sync, encrypted backups, strict credential/PID firewall |
-| `analytics.py` | Arbitrary date-range queries, grouping (`account`/`model`/`project`/`session`/`machine`/`global`), time-series buckets, cache hit rate & savings, latency percentiles, throughput, runway forecasting |
-| `tui.py` & `ui.py` | Non-blocking 6-tab live TUI (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`), Unicode & ASCII charts, narrow-terminal layouts, `NO_COLOR` |
+| `machine_sync.py` | Optional AES-256-GCM encrypted folder/Git backup & compatibility sync (`folder` / `git`), HLC clock-skew handling, opt-in conflict-safe transcript sync, encrypted backups |
+| `analytics.py` | Unified `--global` / `--local` / `--by machine` queries seamlessly merging raw `messages` with compacted `analytics_daily_rollup` buckets (zero double-counting), time-series buckets, cache hit rate & savings, latency percentiles, throughput, runway forecasting |
+| `tui.py` & `ui.py` | Non-blocking 6-tab live TUI (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`) with multi-device presence, global reservations, Free-tier cloud metrics, `[s]` global/local scope toggle, Unicode & ASCII charts, narrow-terminal layouts, `NO_COLOR` |
 | `launcher.py` & `assets/claude-profile.sh` | Behavior-identical Python & POSIX `/bin/sh` process launchers with isolated per-process credential injection |
 | `handoff.py`, `sessions.py`, `stop.py` | Live process/child shell/monitor inspection, zero-restart switch planning, legacy/direct resume & fork handoffs, safe process stopping |
 | `compat.py` & `paths.py` | Cross-platform abstraction (macOS, Linux, Windows: junctions/hard links, Win32 process tables, `fcntl`/`msvcrt` locks, non-blocking console key polling) |
@@ -88,12 +99,14 @@ flowchart TB
 
 ---
 
-## 4. SQLite Schema v2 Ledger & Cross-Machine Encrypted Sync
+## 4. SQLite Schema v3 Ledger, Real-Time Cloudflare Coordination & Backup Sync
 
-- **Local Ledger (`~/.claude-shared/local/activity.sqlite3`)**: WAL mode, `busy_timeout=5000`, `0600` permissions, auto-migrated from v0.5.0 Schema v1 after taking `activity.sqlite3.v1.bak`. Bounded retention: 500k messages, 250k events, 100k switches, 250k quota samples.
-- **Cross-Machine Sync (`machine_sync.py`)**:
-  - Each machine maintains a persistent random `machine_id` and writes immutable, append-only **AES-256-GCM** encrypted delta segments (`peers/<machine_id>/seg-<seq>-<hlc>.enc`) plus an encrypted heartbeat (`heartbeat.enc`) into a shared folder (iCloud Drive, OneDrive, Syncthing, Dropbox) or private Git repository.
-  - **Hybrid Logical Clock (HLC)** bounds clock skew (`MAX_FUTURE_SKEW_S = 120s`) and gives deterministic last-write-wins ordering for metadata/preferences.
-  - **Idempotent CRDT merges**: Messages deduplicate by hashed `message_id` taking `MAX(field)` (monotone cumulative counts); events/switches/quota samples deduplicate via `sync_applied(op_id)`; windows keep latest observation per `(account, name, generation)`.
-  - **Credential & Locality Firewall**: Recursive pre-encrypt AND post-decrypt validator raises `SyncFirewallError` if any key/value resembles a token (`sk-ant-*`), secret, or local PID. Project paths are reduced to repository basename; credentials remain strictly local to each machine.
-  - **Opt-in transcript sync**: Prefix-append merges clean extensions and preserves divergent offline edits as non-destructive `<session>.conflict-<peer>.jsonl` copies (never re-propagated).
+- **Local Ledger (`~/.claude-shared/local/activity.sqlite3`)**: WAL mode, `busy_timeout=15000`, `0600` permissions, auto-migrated losslessly from Schema v1 (`v0.5.0`) or Schema v2 (`v1.0.0`) after creating `activity.sqlite3.v1.bak` / `activity.sqlite3.v2.bak` (`0600`). Bounded retention: 500k messages, 250k events, 100k switches, 250k quota samples, plus permanent `analytics_daily_rollup` history.
+- **Real-Time Cloudflare Durable Object Coordination (`cloud/` + `cloud_sync.py`)**:
+  - One logical SQLite-backed Durable Object (`HubCoordinator`) per personal workspace on Cloudflare's Free plan ($0/month).
+  - One persistent `wss://` WebSocket per machine using the **WebSocket Hibernation API** (`setWebSocketAutoResponse` handles 55s JSON keep-alive pings with 0 DO wake-ups).
+  - **Event urgency tiers**: `immediate` (<50ms flush for quota exhaustions, >=3pp jumps, Fable/model capability updates, identity changes, failovers) vs `batched` (15s / 25-item flush for token analytics).
+  - **Transactional reservations**: `ctx.storage.transactionSync` evaluates global windows, model capabilities, and active reservations atomically with `idempotency_key` deduplication and monotonic `fencing_token`s, preventing concurrent machines from double-allocating shared headroom.
+  - **Local-first durability**: Outbox queues durably in local SQLite (`sync_outbox`); CLI/TUI/router always read local SQLite with 0 cloud polling; offline mode adds a conservative `+5pp` margin and reconciles via incremental `cloud_last_seq` catch-up or compact snapshot upon reconnect.
+- **Optional Encrypted Folder/Git Backup Sync (`machine_sync.py`)**:
+  - Preserved from `v1.0.0` as an optional offline backup and compatibility transport (`AES-256-GCM`, HLC skew clamping, opt-in conflict-safe transcript sync, `.chbak` backups).

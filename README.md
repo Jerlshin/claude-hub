@@ -2,9 +2,10 @@
 
 **Unified, CLI-native live orchestration layer for managing multiple Claude Code subscription accounts across macOS, Linux, and Windows.**
 
-`claude-hub` makes multiple independently authenticated Claude accounts feel like one resilient, quota-aware execution environment—operating transparently beneath Claude Code with **zero-restart live account switching at request boundaries**, intelligent expiring-capacity scheduling, model-specific capability isolation, durable SQLite analytics, an interactive 6-tab terminal dashboard, and AES-256-GCM encrypted cross-machine synchronization.
+`claude-hub` makes multiple independently authenticated Claude accounts feel like one resilient, quota-aware, **multi-computer distributed** execution environment—operating transparently beneath Claude Code with **zero-restart live account switching at request boundaries**, intelligent expiring-capacity scheduling, model-specific capability isolation, durable SQLite analytics, an interactive 6-tab terminal dashboard, and **real-time Cloudflare Durable Objects coordination** (Free plan, $0/month) alongside AES-256-GCM encrypted folder/Git backups.
 
-> **Upgrading from v0.4 or v0.5?** Read [docs/migration.md](docs/migration.md) (automatic lossless SQLite v1 → v2 migration with backup & rollback).
+> **Upgrading from v1.0 / v0.5 / v0.4?** Read [docs/migration.md](docs/migration.md) (automatic lossless SQLite migration with backup & rollback).
+> **Setting up real-time multi-computer sync?** Read [docs/cloud-deployment.md](docs/cloud-deployment.md).
 
 ---
 
@@ -16,17 +17,17 @@
 - **Intelligent quota-aware scheduling**: Dynamically scores accounts using earliest-expiring usable weekly/5h capacity, EWMA burn velocity, confidence-adjusted dynamic safety margins, concurrent leases, session cache-warmth affinity, anti-oscillation hysteresis, and circuit breakers—with an intelligible explanation for every decision.
 - **Comprehensive persistent analytics (`claude-hub stats`)**: Durable WAL-mode SQLite ledger passively captures input, output, 5m & 1h cache creation, cache read, and thinking tokens from compressed SSE streams and native hooks—with daily/weekly/monthly/yearly/custom reports, latency percentiles (TTFB & total p50–p99), tok/s throughput, cache hit rates & savings, and versioned API-equivalent cost estimates (distinct from subscription charges).
 - **Interactive 6-tab TUI (`claude-hub tui`)**: Flicker-free live auto-refreshing dashboard (`Overview`, `Accounts`, `Sessions`, `Analytics`, `Timeline`, `Sync & Health`) with Unicode + ASCII fallback charts, narrow-terminal layouts, keyboard switching, and `NO_COLOR` support.
-- **Local-first encrypted cross-machine sync (`claude-hub sync init|join|now`)**: AES-256-GCM authenticated op-log sync over a shared folder or private Git repo across macOS, Windows, and Linux—with HLC clock-skew handling, idempotent CRDT merges, opt-in conflict-safe transcript sync, and a strict firewall ensuring OAuth tokens and local PIDs never leave the host.
+- **Real-time multi-computer coordination (`claude-hub sync init https://...`)**: Optional zero-cost Cloudflare Workers + SQLite Durable Objects coordinator using the WebSocket Hibernation API (`$0/month` Free plan). Unifies accounts across MacBook, Windows, and Linux even when each machine uses different setup tokens (`accounts identity` / `accounts link`), propagates quota exhaustions & Fable model limits immediately, prevents conflicting cross-machine reservations via transactional fencing tokens, converges global analytics across 90-day rollups (`stats --global --by machine`), and degrades gracefully to local-first operation offline. All Claude credentials, prompts, responses, PIDs, and source files stay strictly local (enforced by a dual privacy firewall). Optional v1.0.0 AES-256-GCM folder/Git sync remains supported for offline backups.
 
 ---
 
 ## Installation
 
-Requires **Python 3.10+** and [Claude Code](https://code.claude.com/docs/en/overview). Single runtime dependency: `cryptography` (prebuilt abi3 wheels).
+Requires **Python 3.10+** and [Claude Code](https://code.claude.com/docs/en/overview). Lightweight runtime dependencies: `cryptography` and `websockets` (prebuilt wheels).
 
 ```sh
 # Install the release wheel with uv (recommended)
-uv tool install https://github.com/Jerlshin/claude-hub/releases/download/v1.0.0/claude_hub-1.0.0-py3-none-any.whl
+uv tool install https://github.com/Jerlshin/claude-hub/releases/download/v1.1.0/claude_hub-1.1.0-py3-none-any.whl
 
 # Or one-command installer (macOS / Linux)
 curl -fsSL https://raw.githubusercontent.com/Jerlshin/claude-hub/main/scripts/install.sh | bash
@@ -69,10 +70,16 @@ claude-hub stats --range month --by model
 claude-hub accounts --health
 claude-hub sessions --all
 
-# Encrypted cross-machine sync (macOS <-> Windows <-> Linux; never syncs tokens)
+# Real-time Cloudflare Free-tier coordination across MacBook <-> Windows <-> Linux
+claude-hub sync init https://<your-worker>.workers.dev   # Bootstrap workspace on Machine 1
+claude-hub sync invite                                   # Mint single-use invite code
+claude-hub sync join https://<your-worker>.workers.dev --code chi_...   # Machine 2
+claude-hub accounts identity                             # Inspect verified global account IDs
+claude-hub stats --global --by machine                   # Unified multi-machine analytics
+claude-hub sync doctor                                   # Deep connectivity & Free-tier check
+
+# Optional encrypted folder/Git backup sync (offline-compatible)
 claude-hub sync init ~/Sync/claude-hub --backend folder
-claude-hub sync join ~/Sync/claude-hub    # on your other computer
-claude-hub sync now
 claude-hub sync backup ~/claude-hub.chbak
 ```
 
@@ -90,11 +97,12 @@ claude-hub sync backup ~/claude-hub.chbak
 ## Documentation
 
 - [Architecture & Internals](docs/architecture.md)
+- [Cloudflare Free-Tier Deployment & Operations](docs/cloud-deployment.md)
 - [Workflows & Operations](docs/workflows.md)
 - [Configuration & Scheduling](docs/configuration.md)
-- [Migration & Rollback (v0.4 / v0.5 → v1.0)](docs/migration.md)
+- [Migration & Rollback (v0.4 / v0.5 / v1.0 → v1.1)](docs/migration.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Security Policy](SECURITY.md)
-- [Engineering Plan & Verification Matrix](docs/ENGINEERING_PLAN.md)
-- [Architectural Decision Records](docs/adr/) · [Protocol Research Log](docs/research/2026-12-protocol-and-ecosystem.md)
+- [v1.1.0 Engineering Plan & Acceptance Matrix](docs/V1_1_ENGINEERING_PLAN.md)
+- [Architectural Decision Records](docs/adr/) · [Cloudflare Research Log](docs/research/2026-12-cloudflare-distributed-sync.md)
 - [Changelog](CHANGELOG.md)

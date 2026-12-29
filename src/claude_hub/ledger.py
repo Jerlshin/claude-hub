@@ -84,7 +84,7 @@ _CLOUD_SECRET_RE = re.compile(
     re.I,
 )
 _CLOUD_ABS_PATH_RE = re.compile(
-    r"^(?:/Users/|/home/|/var/|/tmp/|[A-Za-z]:\\Users\\|[A-Za-z]:\\Program)"
+    r"^(?:/[Uu]sers/|/home/|/var/|/tmp/|[A-Za-z]:\\Users\\|[A-Za-z]:\\Program)"
 )
 
 

@@ -14,10 +14,10 @@ Direct inspection of `v1.0.0` (`8d24dab`) confirmed every architectural limitati
    - `scheduler.py` queried `WHERE account=? AND generation=?` with the local setup-token fingerprint, silently ignoring quota observations synced from another machine using a different setup token for the same Claude account.
    - `usage.py` (`_record_from_cache_entry`) and `router.py` (`get_usage_snapshot`) similarly filtered out records whose `token_fp != local_fp`.
 2. **Profile-name identity ambiguity (`config.py`, `machine_sync.py`):**
-   - Local profile names (e.g. `stockstar` on macOS vs `stockstartai` on Windows, or two distinct `default` profiles on two machines) were used directly as global keys without verifying `organizationUuid` / `accountUuid` or supporting explicit user-confirmed profile linking.
+   - Local profile names (e.g. `backup` on macOS vs `backup-alt` on Windows, or two distinct `default` profiles on two machines) were used directly as global keys without verifying `organizationUuid` / `accountUuid` or supporting explicit user-confirmed profile linking.
 3. **Real native identity inventory (verified read-only on this MacBook):**
-   - Profiles authenticated interactively (`default`, `eduruby`, `tekaccel`, `teamfun`) populate `oauthAccount` in `.claude.json` with `accountUuid`, `organizationUuid`, `emailAddress`, `billingType`, `organizationType`, `organizationRateLimitTier`, `userRateLimitTier`, `seatTier`, and `hasExtraUsageEnabled`.
-   - Setup-token-only profiles (e.g. `stockstar`, never interactively logged in via browser on that machine) have empty `oauthAccount: {}` in `.claude.json`.
+   - Profiles authenticated interactively (e.g. `default`, `work`, `research`) populate `oauthAccount` in `.claude.json` with `accountUuid`, `organizationUuid`, `emailAddress`, `billingType`, `organizationType`, `organizationRateLimitTier`, `userRateLimitTier`, `seatTier`, and `hasExtraUsageEnabled`.
+   - Setup-token-only profiles (never interactively logged in via browser on that machine) have empty `oauthAccount: {}` in `.claude.json`.
    - Therefore, global identity MUST support BOTH automatic verified native identity (`org_uuid + account_uuid` cryptographic digest) AND explicit user-confirmed profile linking (`claude-hub accounts link`) with email-hash/name matching suggestions—while strictly refusing to auto-merge profiles with conflicting verified org hashes.
 4. **Eventually-consistent leases & manual push/pull (`machine_sync.py`):**
    - Folder/Git sync requires explicit `sync now` / `push` / `pull`, cannot serialize concurrent workload reservations across two machines racing for the same remaining capacity, and relies on external folder-sync latency (seconds to minutes).

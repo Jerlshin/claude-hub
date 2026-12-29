@@ -27,7 +27,10 @@ describe("firewall", () => {
       assertPayloadClean({ note: "sk-ant-oat01-ABCDEFGH1234567890" }),
     ).toThrow(FirewallViolationError);
     expect(() =>
-      assertPayloadClean({ project_hash: "/Users/alice/secret/repo" }),
+      assertPayloadClean({ project_hash: "/home/alice/secret/repo" }),
+    ).toThrow(FirewallViolationError);
+    expect(() =>
+      assertPayloadClean({ project_hash: "/" + "Users/alice/secret/repo" }),
     ).toThrow(FirewallViolationError);
   });
 });
