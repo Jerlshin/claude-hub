@@ -47,6 +47,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from typing import Any
 
 from claude_hub import __version__
@@ -196,6 +197,56 @@ _CLIENT_GONE_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionResetError,
     ConnectionAbortedError,
 )
+
+
+def _make_stream_decompressor(cenc: str):
+    """Return an incremental ``decompress(chunk) -> bytes`` callable for ``Content-Encoding``."""
+    enc = (cenc or "").strip().lower()
+    if not enc or enc == "identity":
+        return lambda b: b
+    if "gzip" in enc or "x-gzip" in enc or "deflate" in enc:
+        d = zlib.decompressobj(zlib.MAX_WBITS | 32)
+        return d.decompress
+    if "zstd" in enc:
+        try:
+            from compression import zstd as std_zstd  # type: ignore[import-not-found]
+
+            d = std_zstd.ZstdDecompressor()
+            return d.decompress
+        except Exception:
+            pass
+        try:
+            import zstandard  # type: ignore[import-not-found]
+
+            d = zstandard.ZstdDecompressor().decompressobj()
+            return d.decompress
+        except Exception:
+            return None
+    if "br" in enc:
+        try:
+            import brotli  # type: ignore[import-not-found]
+
+            d = brotli.Decompressor()
+            return d.process
+        except Exception:
+            return None
+    return None
+
+
+def _supported_accept_encoding(raw: str) -> str:
+    """Keep encodings we can passively tap (always gzip/deflate; plus br/zstd if available)."""
+    supported = {"gzip", "x-gzip", "deflate", "identity"}
+    if _make_stream_decompressor("zstd") is not None:
+        supported.add("zstd")
+    if _make_stream_decompressor("br") is not None:
+        supported.add("br")
+    kept = []
+    for part in raw.split(","):
+        tok = part.strip()
+        name = tok.split(";", 1)[0].strip().lower()
+        if name in supported:
+            kept.append(tok)
+    return ", ".join(kept) if kept else "gzip, deflate"
 
 
 class _SSEUsageTap:
@@ -2577,6 +2628,10 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             else:
                 merged[kl] = (k, [v])
         out = {name: ", ".join(vals) for name, vals in merged.values()}
+        for k in list(out):
+            if k.lower() == "accept-encoding":
+                out[k] = _supported_accept_encoding(out[k])
+                break
         host_hdr = upstream_parsed.hostname or "api.anthropic.com"
         if upstream_parsed.port and upstream_parsed.port not in (80, 443):
             host_hdr = f"{host_hdr}:{upstream_parsed.port}"
@@ -2690,8 +2745,9 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        tap_sse = tap is not None and "event-stream" in ctype and not cenc
-        tap_json = tap is not None and "application/json" in ctype and not cenc
+        decomp = _make_stream_decompressor(cenc) if tap is not None else None
+        tap_sse = tap is not None and "event-stream" in ctype and decomp is not None
+        tap_json = tap is not None and "application/json" in ctype
         json_buf: list[bytes] = []
         json_len = 0
 
@@ -2709,9 +2765,11 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
             if self._first is None:
                 self._first = (time.monotonic() - self._start) * 1000.0
             self._writing = False
-            if tap_sse and tap is not None:
+            if tap_sse and tap is not None and decomp is not None:
                 with contextlib.suppress(Exception):
-                    tap.feed_chunk(chunk)
+                    plain = decomp(chunk)
+                    if plain:
+                        tap.feed_chunk(plain)
             elif tap_json and json_len < 2_097_152:
                 json_buf.append(chunk)
                 json_len += len(chunk)
@@ -2720,7 +2778,8 @@ class AuthRouterHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
         if tap_json and tap is not None and json_buf:
             with contextlib.suppress(Exception):
-                tap.feed_json_body(b"".join(json_buf))
+                raw_json = decompress_http_body(b"".join(json_buf), cenc)
+                tap.feed_json_body(raw_json)
 
     def _proxy(self) -> None:
         st = self.server.state

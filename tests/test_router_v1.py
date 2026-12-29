@@ -326,3 +326,38 @@ def test_circuit_breaker_and_sse_unit() -> None:
     tap.feed_chunk(b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":55}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n')
     assert tap.message_id == "m1" and tap.model == "claude-sonnet-5-6"
     assert tap.input_tokens == 100 and tap.output_tokens == 55 and tap.stream_complete
+
+
+def test_gzip_compressed_sse_stream_captures_usage() -> None:
+    import zlib
+
+    from claude_hub.router import _make_stream_decompressor
+
+    raw = (
+        b"event: message_start\n"
+        b'data: {"type":"message_start","message":{"id":"msg_gz","model":"claude-opus-5-6",'
+        b'"usage":{"input_tokens":22,"cache_read_input_tokens":5000,'
+        b'"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":300}}}}\n\n'
+        b"event: message_delta\n"
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"output_tokens":77,"output_tokens_details":{"thinking_tokens":40}}}\n\n'
+        b"event: message_stop\n"
+        b'data: {"type":"message_stop"}\n\n'
+    )
+    comp = zlib.compressobj(6, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    gz = comp.compress(raw) + comp.flush()
+    decomp = _make_stream_decompressor("gzip")
+    assert decomp is not None
+    tap = _SSEUsageTap()
+    for i in range(0, len(gz), 13):
+        out = decomp(gz[i : i + 13])
+        if out:
+            tap.feed_chunk(out)
+    assert tap.message_id == "msg_gz"
+    assert tap.input_tokens == 22
+    assert tap.output_tokens == 77
+    assert tap.cache_5m_tokens == 100
+    assert tap.cache_1h_tokens == 300
+    assert tap.cache_read_tokens == 5000
+    assert tap.thinking_tokens == 40
+    assert tap.stream_complete is True

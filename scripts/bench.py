@@ -1,8 +1,15 @@
-"""Run with an installed wheel's Python in a throwaway HOME, on macOS or Linux."""
+"""Comprehensive performance benchmark suite for Claude Hub v1.0.0.
+
+Runs in a throwaway temporary HOME against a local loopback mock upstream so it never
+touches real credentials, running sessions, or external APIs. Outputs JSON with `--json`.
+"""
+
+from __future__ import annotations
 
 import concurrent.futures
 import http.client
 import http.server
+import json
 import os
 import pathlib
 import statistics
@@ -20,22 +27,42 @@ class Mock(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        cl = int(self.headers.get("Content-Length", "0") or "0")
+        if cl:
+            self.rfile.read(cl)
         parts = [
-            b'event: message_start\ndata: {"type":"message_start"}\n\n',
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_b","model":"claude-sonnet-5-6","usage":{"input_tokens":120,"cache_read_input_tokens":1800}}}\n\n',
+            b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":45}}\n\n',
             b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
         ]
         self.send_response(200)
         self.send_header("Content-Length", str(sum(map(len, parts))))
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("anthropic-ratelimit-unified-status", "allowed")
+        self.send_header("anthropic-ratelimit-unified-5h-utilization", "0.15")
+        self.send_header("anthropic-ratelimit-unified-7d-utilization", "0.22")
         self.end_headers()
         self.wfile.write(parts[0])
         self.wfile.flush()
         time.sleep(0.01)
-        self.wfile.write(parts[1])
+        self.wfile.write(parts[1] + parts[2])
 
 
-def run(home, upstream):
+def _rss_kib(pid: int) -> int | None:
+    try:
+        out = subprocess.check_output(["ps", "-p", str(pid), "-o", "rss="], text=True, timeout=3).strip()
+        return int(out)
+    except Exception:
+        return None
+
+
+def _percentile(vals: list[float], pct: float) -> float:
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * pct / 100.0))))
+    return round(s[idx], 2)
+
+
+def run(home: pathlib.Path, upstream: int) -> dict:
     os.environ.update(
         HOME=str(home),
         USERPROFILE=str(home),
@@ -43,80 +70,189 @@ def run(home, upstream):
         CLAUDE_HUB_BIN_DIR=str(home / "bin"),
         CLAUDE_HUB_NO_KEYCHAIN="1",
         CLAUDE_HUB_NO_NOTIFY="1",
+        CLAUDE_HUB_NO_AUTO_SYNC="1",
         CLAUDE_HUB_ROUTER_PORT="0",
         CLAUDE_HUB_API_BASE=f"http://127.0.0.1:{upstream}",
     )
+    from claude_hub.analytics import compute_analytics
+    from claude_hub.ledger import database, record_message, upsert_window
+    from claude_hub.machine_sync import init_machine_sync, join_machine_sync, pull_sync, push_sync
     from claude_hub.router import ensure_router_secret, start_router_daemon, stop_router_daemon
+    from claude_hub.tui import TUI_TABS, TuiState, load_tui_data, render_frame
 
     exe = pathlib.Path(sys.executable).with_name("claude-hub")
+    cmd_prefix = [str(exe)] if exe.is_file() else [sys.executable, "-m", "claude_hub"]
+
+    results: dict = {"cli_ms": {}, "router": {}, "memory_kib": {}, "sqlite": {}, "sync": {}, "tui_ms": {}}
+
+    # 1. Cold CLI startup
     times = []
-    for _ in range(12):
-        t = time.perf_counter()
-        subprocess.run([exe, "--version"], check=True, stdout=subprocess.DEVNULL)
-        times.append((time.perf_counter() - t) * 1000)
-    print("cold ms", round(statistics.median(times), 2))
+    for _ in range(10):
+        t0 = time.perf_counter()
+        subprocess.run([*cmd_prefix, "--version"], check=True, stdout=subprocess.DEVNULL)
+        times.append((time.perf_counter() - t0) * 1000.0)
+    results["cli_ms"]["version"] = {"p50": round(statistics.median(times), 2), "p95": _percentile(times, 95)}
+
     for account in ("default", "work", "a", "b", "c", "d"):
         profile = home / (".claude" if account == "default" else ".claude-" + account)
         profile.mkdir(mode=0o700)
-        (profile / "oauth_token").write_text("synthetic-" + account)
+        (profile / "oauth_token").write_text("sk-ant-oat01-" + account.ljust(90, "X"))
         (profile / "settings.json").write_text("{}")
     os.environ["CLAUDE_HUB_CLAUDE_BIN"] = sys.executable
-    subprocess.run([exe, "init", "--no-clone-tmp"], check=True, stdout=subprocess.DEVNULL)
-    for args in (["pool", "--dry-run", "--json"], ["status", "--json"]):
+    subprocess.run([*cmd_prefix, "init", "--no-clone-tmp"], check=True, stdout=subprocess.DEVNULL)
+
+    for label, args in (
+        ("run_dry_run", ["run", "--dry-run", "--json"]),
+        ("status_json", ["status", "--json"]),
+        ("stats_json", ["stats", "--range", "7d", "--json"]),
+    ):
         times = []
-        for _ in range(12):
-            t = time.perf_counter()
-            subprocess.run([exe, *args], check=True, stdout=subprocess.DEVNULL)
-            times.append((time.perf_counter() - t) * 1000)
-        print(args[0], "ms", round(statistics.median(times), 2))
+        for _ in range(10):
+            t0 = time.perf_counter()
+            subprocess.run([*cmd_prefix, *args], check=True, stdout=subprocess.DEVNULL)
+            times.append((time.perf_counter() - t0) * 1000.0)
+        results["cli_ms"][label] = {"p50": round(statistics.median(times), 2), "p95": _percentile(times, 95)}
+
+    # 2. Live Router latency, concurrency, and memory growth
     st = start_router_daemon(home, port=0, auto_failover=False)
     try:
-        print(
-            "idle KiB",
-            subprocess.check_output(["ps", "-p", str(st["pid"]), "-o", "rss="], text=True).strip(),
-        )
+        idle_rss = _rss_kib(st["pid"])
+        results["memory_kib"]["router_idle"] = idle_rss
         secret = ensure_router_secret(home)
-        for workers in (1, 6):
-            for port in (upstream, st["port"]):
 
-                def send(i, port=port, workers=workers):
+        for workers in (1, 6):
+            for port_kind, port in (("direct", upstream), ("proxy", st["port"])):
+
+                def send(i: int, port: int = port, workers: int = workers):
                     prefix = "" if port == upstream else f"/r/{secret}/default/bench{i % workers}"
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                    t = time.perf_counter()
+                    t0 = time.perf_counter()
                     conn.request(
                         "POST",
                         prefix + "/v1/messages",
-                        b'{"model":"sonnet","stream":true}',
-                        {"Authorization": "Bearer synthetic", "Connection": "close"},
+                        b'{"model":"claude-sonnet-5-6","stream":true,"messages":[]}',
+                        {"Authorization": "Bearer sk-ant-oat01-synthetic", "Connection": "close"},
                     )
                     resp = conn.getresponse()
                     assert resp.status == 200 and resp.read(1)
                     first = time.perf_counter()
                     assert b"message_stop" in resp.read()
                     conn.close()
-                    return (first - t) * 1000, (time.perf_counter() - t) * 1000
+                    return (first - t0) * 1000.0, (time.perf_counter() - t0) * 1000.0
 
                 with concurrent.futures.ThreadPoolExecutor(workers) as executor:
                     list(executor.map(send, range(6)))
                     rows = list(executor.map(send, range(120)))
-                print(
-                    workers,
-                    "direct" if port == upstream else "proxy",
-                    [
-                        (round(statistics.median(a), 2), round(sorted(a)[113], 2))
-                        for a in zip(*rows, strict=True)
-                    ],
-                )
+                ttfbs = [r[0] for r in rows]
+                totals = [r[1] for r in rows]
+                results["router"][f"w{workers}_{port_kind}"] = {
+                    "ttfb_p50_ms": round(statistics.median(ttfbs), 2),
+                    "ttfb_p95_ms": _percentile(ttfbs, 95),
+                    "total_p50_ms": round(statistics.median(totals), 2),
+                    "total_p95_ms": _percentile(totals, 95),
+                }
+
+        # Check proxy overhead delta & post-load RSS
+        for w in (1, 6):
+            d = results["router"][f"w{w}_direct"]
+            p = results["router"][f"w{w}_proxy"]
+            results["router"][f"w{w}_proxy_overhead_ms"] = round(p["ttfb_p50_ms"] - d["ttfb_p50_ms"], 2)
+
+        post_rss = _rss_kib(st["pid"])
+        results["memory_kib"]["router_post_240_reqs"] = post_rss
+        if idle_rss and post_rss:
+            results["memory_kib"]["router_delta"] = post_rss - idle_rss
     finally:
-        stop_router_daemon(home)
+        stop_router_daemon(home, drain_timeout=2)
+
+    # 3. SQLite WAL write & analytics read throughput (500 messages)
+    now = time.time()
+    t0 = time.perf_counter()
+    with database(home, write=True) as db:
+        for i in range(500):
+            record_message(
+                db,
+                message_id=f"bench-msg-{i}",
+                account=("default", "work", "a", "b", "c", "d")[i % 6],
+                model=("claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2")[i % 3],
+                session=f"sess-{i % 10}",
+                project=f"repo-{i % 4}",
+                input_tokens=1200,
+                output_tokens=400,
+                cache_creation_tokens=2000,
+                cache_read_tokens=15000,
+                cache_5m_tokens=500,
+                cache_1h_tokens=1500,
+                thinking_tokens=300,
+                now=now - (500 - i) * 600,
+            )
+        for acct in ("default", "work", "a", "b", "c", "d"):
+            upsert_window(db, account=acct, name="five_hour", generation="", pct=35.0, resets=now + 7200, seen=now, source="bench")
+            upsert_window(db, account=acct, name="seven_day", generation="", pct=40.0, resets=now + 86400 * 3, seen=now, source="bench")
+    write_ms = (time.perf_counter() - t0) * 1000.0
+
+    an_times = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        compute_analytics(home, range_name="all", group_by="account")
+        an_times.append((time.perf_counter() - t0) * 1000.0)
+    results["sqlite"] = {
+        "write_500_msgs_ms": round(write_ms, 2),
+        "writes_per_sec": round(500.0 / max(write_ms / 1000.0, 1e-6), 1),
+        "analytics_500_msgs_p50_ms": round(statistics.median(an_times), 2),
+        "analytics_500_msgs_p95_ms": _percentile(an_times, 95),
+    }
+
+    # 4. AES-256-GCM Encrypted Cross-Machine Sync throughput (500 messages)
+    sync_dir = home / "sync-store"
+    peer_b = home / "peer-b"
+    (peer_b / ".claude-shared").mkdir(parents=True)
+    init_machine_sync(sync_dir, backend="folder", passphrase="bench-passphrase", home=home)
+    join_machine_sync(sync_dir, backend="folder", passphrase="bench-passphrase", home=peer_b)
+    t0 = time.perf_counter()
+    push_rep = push_sync(home)
+    push_ms = (time.perf_counter() - t0) * 1000.0
+    t0 = time.perf_counter()
+    pull_rep = pull_sync(peer_b)
+    pull_ms = (time.perf_counter() - t0) * 1000.0
+    results["sync"] = {
+        "pushed_ops": push_rep.pushed_ops,
+        "push_encrypt_ms": round(push_ms, 2),
+        "pulled_ops": pull_rep.pulled_ops,
+        "pull_decrypt_merge_ms": round(pull_ms, 2),
+    }
+
+    # 5. TUI data load + 6-tab frame render latency
+    t0 = time.perf_counter()
+    tdata = load_tui_data(home, range_name="all", group_by="account")
+    load_ms = (time.perf_counter() - t0) * 1000.0
+    frame_times = []
+    for _ in range(10):
+        for tab in range(len(TUI_TABS)):
+            st_ui = TuiState(tab=tab)
+            t0 = time.perf_counter()
+            render_frame(st_ui, tdata, width=120, height=36, color=True)
+            frame_times.append((time.perf_counter() - t0) * 1000.0)
+    results["tui_ms"] = {
+        "load_snapshot_ms": round(load_ms, 2),
+        "render_frame_p50_ms": round(statistics.median(frame_times), 2),
+        "render_frame_p95_ms": _percentile(frame_times, 95),
+    }
+
+    return results
 
 
 if __name__ == "__main__":
+    as_json = "--json" in sys.argv
     http.server.ThreadingHTTPServer.request_queue_size = 64
     with (
         http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server,
         tempfile.TemporaryDirectory() as tmp,
     ):
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        run(pathlib.Path(tmp), server.server_port)
+        res = run(pathlib.Path(tmp), server.server_port)
         server.shutdown()
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(json.dumps(res, indent=2))
