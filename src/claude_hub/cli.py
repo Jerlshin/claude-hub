@@ -29,6 +29,22 @@ from claude_hub.auth import (
     probe_accounts_concurrent,
     save_account_token,
 )
+from claude_hub.cloud_sync import (
+    bootstrap_cloud_sync,
+    create_cloud_invite,
+    ensure_sync_daemon_running,
+    fetch_cloud_backup,
+    fetch_cloud_metrics,
+    flush_sync_daemon,
+    get_sync_daemon_status,
+    is_cloud_sync_configured,
+    join_cloud_sync,
+    list_cloud_devices_remote,
+    notify_sync_daemon,
+    revoke_cloud_device,
+    stop_sync_daemon,
+    sync_now_http,
+)
 from claude_hub.compat import (
     IS_MACOS,
     IS_WINDOWS,
@@ -48,7 +64,7 @@ from claude_hub.config import (
     save_registry,
     validate_account_name,
 )
-from claude_hub.doctor import CheckResult, DoctorReport, run_doctor
+from claude_hub.doctor import CheckResult, DoctorReport, run_doctor, run_sync_doctor
 from claude_hub.handoff import (
     LiveSwitchPlan,
     build_handoff_plan,
@@ -60,7 +76,8 @@ from claude_hub.handoff import (
     parse_account_list,
     resolve_session,
 )
-from claude_hub.ledger import database
+from claude_hub.identity import inspect_identity_diagnostics, link_profile_to_global
+from claude_hub.ledger import database, list_cloud_devices
 from claude_hub.machine_sync import (
     create_encrypted_backup,
     init_machine_sync,
@@ -1138,6 +1155,83 @@ def cmd_status(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
     theme = _make_theme(args)
+
+    # Sub-actions: `claude-hub accounts identity` and `claude-hub accounts link <profile> <target>`
+    sub_args = list(getattr(args, "accounts_args", None) or [])
+    if sub_args:
+        sub_cmd = sub_args[0].strip().lower()
+        if sub_cmd == "identity":
+            diag = inspect_identity_diagnostics(reg, home=home)
+            if args.json:
+                print(json.dumps(diag, indent=2))
+                return 0
+            meta = [
+                ("Machine ID", theme.cyan_bold(diag["machine_id"])),
+                ("Local profiles", str(len(diag["local_identities"]))),
+                ("Global accounts", str(len(diag["global_accounts"]))),
+            ]
+            for line in render_header(theme, "Global Account Identity Mapping", f"v{__version__}", meta=meta):
+                print(line)
+            rows_id = []
+            for ident in diag["local_identities"]:
+                lvl = str(ident.get("verification_level") or "unverified")
+                badge = (
+                    theme.badge_ok("verified")
+                    if lvl == "verified"
+                    else (theme.badge_info("confirmed") if lvl == "confirmed" else theme.badge_warn("local-only"))
+                )
+                rows_id.append(
+                    (
+                        [
+                            theme.bold(str(ident["local_profile"])),
+                            theme.cyan(str(ident["display_slug"])),
+                            theme.dim(str(ident["global_account_id"])),
+                            badge,
+                            theme.dim(str(ident.get("org_hash") or "·")[:18]),
+                        ],
+                        [],
+                    )
+                )
+            cols = [
+                Column("LOCAL PROFILE"),
+                Column("GLOBAL SLUG"),
+                Column("GLOBAL ACCOUNT ID"),
+                Column("TRUST"),
+                Column("ORG HASH", flex=True),
+            ]
+            for line in render_table(theme, cols, rows_id):
+                print(line)
+            for col in diag.get("collisions") or []:
+                print(f"  {theme.yellow_bold('! COLLISION')} {col['message']}")
+            if diag.get("suggestions"):
+                print()
+                print(theme.bold("Suggested profile links:"))
+                for s in diag["suggestions"]:
+                    print(f"  {theme.cyan('›')} {s['command']}  {theme.dim('(' + s['reason'] + ')')}")
+            return 0
+
+        if sub_cmd == "link":
+            if len(sub_args) < 3:
+                raise ValueError("Usage: `claude-hub accounts link <local_profile> <global_slug_or_id> [--slug NAME]`")
+            linked = link_profile_to_global(
+                reg,
+                sub_args[1],
+                sub_args[2],
+                home=home,
+                display_slug=getattr(args, "slug", None),
+            )
+            notify_sync_daemon(home)
+            if args.json:
+                print(json.dumps(linked.to_dict(), indent=2))
+                return 0
+            print(
+                f"{theme.green_bold('✓')} Linked local profile {theme.bold(linked.local_profile)} "
+                f"→ {theme.cyan_bold(linked.display_slug)} ({linked.global_account_id}, {linked.verification_level})"
+            )
+            return 0
+
+        raise ValueError(f"Unknown accounts subcommand '{sub_cmd}'. Use: identity, link.")
+
     live_sessions = collect_sessions(reg, home=home, include_children=False)
     accounts = sorted(reg["accounts"], key=lambda a: a.get("priority", 99))
     router_st = get_router_status(home)
@@ -2547,6 +2641,24 @@ def _read_passphrase(args: argparse.Namespace, *, confirm: bool = False, optiona
     return pw
 
 
+def _is_cloud_url(value: str | None) -> bool:
+    if not value:
+        return False
+    low = value.strip().lower()
+    return low.startswith(("https://", "http://", "wss://", "ws://"))
+
+
+def _read_bootstrap_secret(args: argparse.Namespace) -> str:
+    env_sec = os.environ.get("CLAUDE_HUB_BOOTSTRAP_SECRET", "").strip()
+    if getattr(args, "bootstrap_secret_stdin", False):
+        return sys.stdin.read().strip()
+    if env_sec:
+        return env_sec
+    if sys.stdin.isatty():
+        return getpass.getpass("Cloudflare worker HUB_BOOTSTRAP_SECRET (input hidden): ").strip()
+    raise ValueError("Provide HUB_BOOTSTRAP_SECRET via CLAUDE_HUB_BOOTSTRAP_SECRET or --bootstrap-secret-stdin.")
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     home = resolve_home()
     theme = _make_theme(args)
@@ -2581,7 +2693,33 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     if action == "init":
         if not target:
-            raise ValueError("Usage: `claude-hub sync init <sync-directory> [--backend folder|git]`")
+            raise ValueError(
+                "Usage: `claude-hub sync init <https://worker.workers.dev>` (real-time cloud sync) "
+                "OR `claude-hub sync init <sync-directory> [--backend folder|git]`"
+            )
+        if _is_cloud_url(target):
+            sec = _read_bootstrap_secret(args)
+            res = bootstrap_cloud_sync(
+                target,
+                sec,
+                workspace_id=getattr(args, "workspace", "default") or "default",
+                home=home,
+                auto_start=not getattr(args, "no_auto_start", False),
+            )
+            daemon_info = None
+            if not getattr(args, "no_auto_start", False):
+                daemon_info = ensure_sync_daemon_running(home, wait_s=2.0)
+            res["daemon_started"] = bool(daemon_info)
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return 0
+            print(f"{theme.green_bold('✓')} Initialized real-time Cloudflare sync at {theme.cyan_bold(res['url'])}")
+            print(f"  Workspace  : {res['workspace_id']}  ·  Device ID: {res['device_id']}")
+            print(f"  Machine ID : {theme.cyan_bold(res['machine_id'])}")
+            print(f"  Privacy    : {theme.green('Claude credentials, prompts & code are NEVER uploaded')}")
+            print(theme.dim("  Add another computer: `claude-hub sync invite`"))
+            return 0
+
         pw = _read_passphrase(args, confirm=True, optional=True)
         cfg = init_machine_sync(
             target,
@@ -2599,9 +2737,57 @@ def cmd_sync(args: argparse.Namespace) -> int:
         print(theme.dim("  Join another machine with: `claude-hub sync join <same-sync-dir>`"))
         return 0
 
+    if action == "invite":
+        ttl_m = int(getattr(args, "ttl", 15) or 15)
+        inv = create_cloud_invite(home=home, ttl_minutes=ttl_m)
+        cst = get_sync_daemon_status(home, query_ipc=False)
+        url = cst.get("url") or "<worker-url>"
+        ws = inv.get("workspace_id") or cst.get("workspace_id") or "default"
+        join_cmd = f"claude-hub sync join {url} --code {inv['invite_code']}" + (
+            f" --workspace {ws}" if ws != "default" else ""
+        )
+        inv["join_command"] = join_cmd
+        if args.json:
+            print(json.dumps(inv, indent=2))
+            return 0
+        print(f"{theme.green_bold('✓')} Created single-use device invite (valid {inv.get('ttl_minutes', ttl_m)} min)")
+        print(f"  Invite code: {theme.cyan_bold(str(inv['invite_code']))}")
+        print(f"  Run on the new computer:\n    {theme.bold(join_cmd)}")
+        return 0
+
     if action == "join":
         if not target:
-            raise ValueError("Usage: `claude-hub sync join <sync-directory> [--key-file PATH|--passphrase-stdin]`")
+            raise ValueError(
+                "Usage: `claude-hub sync join <https://worker.workers.dev> --code <chi_...>` "
+                "OR `claude-hub sync join <sync-directory> [--key-file PATH|--passphrase-stdin]`"
+            )
+        if _is_cloud_url(target):
+            code = (getattr(args, "code", None) or "").strip()
+            if not code:
+                if sys.stdin.isatty():
+                    code = getpass.getpass("Single-use invite code (chi_...): ").strip()
+                else:
+                    raise ValueError("Pass `--code <chi_...>` to join a Cloudflare sync workspace.")
+            res = join_cloud_sync(
+                target,
+                code,
+                workspace_id=getattr(args, "workspace", "default") or "default",
+                home=home,
+                auto_start=not getattr(args, "no_auto_start", False),
+            )
+            daemon_info = None
+            if not getattr(args, "no_auto_start", False):
+                daemon_info = ensure_sync_daemon_running(home, wait_s=2.0)
+            res["daemon_started"] = bool(daemon_info)
+            if args.json:
+                print(json.dumps(res, indent=2))
+                return 0
+            print(f"{theme.green_bold('✓')} Enrolled in real-time Cloudflare sync at {theme.cyan_bold(res['url'])}")
+            print(f"  Workspace  : {res['workspace_id']}  ·  Device ID: {res['device_id']}")
+            print(f"  Machine ID : {theme.cyan_bold(res['machine_id'])}")
+            print(theme.dim("  Next: authenticate local Claude profiles and check `claude-hub accounts identity`."))
+            return 0
+
         pw = _read_passphrase(args, confirm=False, optional=bool(args.key_file))
         cfg = join_machine_sync(
             target,
@@ -2619,81 +2805,274 @@ def cmd_sync(args: argparse.Namespace) -> int:
         print(theme.dim("  Run `claude-hub sync now` to pull peer analytics and push local state."))
         return 0
 
-    if action in ("push", "pull", "now"):
-        if action == "push":
-            rep = push_sync(home, force=bool(args.force))
-        elif action == "pull":
-            rep = pull_sync(home)
+    if action == "devices":
+        if is_cloud_sync_configured(home):
+            try:
+                remote = list_cloud_devices_remote(home=home)
+                devs = remote.get("devices") or []
+                source_lbl = "live coordinator"
+            except Exception:
+                with database(home, write=False) as db:
+                    devs = list_cloud_devices(db)
+                source_lbl = "local cache (offline)"
         else:
-            rep = sync_now(home)
+            with database(home, write=False) as db:
+                devs = list_cloud_devices(db)
+            source_lbl = "local cache"
         if args.json:
-            print(json.dumps(rep.to_dict(), indent=2))
+            print(json.dumps({"source": source_lbl, "devices": devs}, indent=2))
+            return 0
+        for line in render_header(theme, "Enrolled Sync Devices", source_lbl):
+            print(line)
+        if not devs:
+            print(theme.dim("  No devices enrolled yet. Run `claude-hub sync init https://...`"))
+            return 0
+        rows_d = []
+        for d in devs:
+            if d.get("revoked_at"):
+                st_badge = theme.badge_err("REVOKED")
+            elif d.get("connected"):
+                st_badge = theme.badge_ok("ONLINE")
+            else:
+                st_badge = theme.badge_muted("OFFLINE")
+            age = format_duration(time.time() - float(d["last_seen"])) + " ago" if d.get("last_seen") else "·"
+            rows_d.append(
+                (
+                    [
+                        theme.bold(str(d.get("hostname") or d["machine_id"])),
+                        theme.dim(str(d.get("device_id") or "")),
+                        theme.dim(str(d["machine_id"])),
+                        str(d.get("platform") or "?"),
+                        st_badge,
+                        age,
+                    ],
+                    [],
+                )
+            )
+        cols = [
+            Column("HOSTNAME"),
+            Column("DEVICE ID"),
+            Column("MACHINE ID"),
+            Column("PLATFORM"),
+            Column("STATE"),
+            Column("LAST SEEN", flex=True),
+        ]
+        for line in render_table(theme, cols, rows_d):
+            print(line)
+        return 0
+
+    if action == "revoke":
+        if not target:
+            raise ValueError("Usage: `claude-hub sync revoke <device_id_or_machine_id>`")
+        res = revoke_cloud_device(target, home=home)
+        if args.json:
+            print(json.dumps(res, indent=2))
             return 0
         print(
-            f"{theme.green_bold('✓')} Cross-machine sync ({action}) complete: "
-            f"pushed {rep.pushed_ops} op(s), pulled {rep.pulled_ops} op(s) from {rep.peers_seen} peer(s)"
-            + (f" ({rep.skipped_duplicates} duplicate(s) skipped)" if rep.skipped_duplicates else "")
+            f"{theme.green_bold('✓')} Revoked device {theme.bold(str(res.get('revoked_device_id')))} "
+            f"(machine {res.get('machine_id')}) and closed active sessions."
         )
-        if rep.transcripts_pushed or rep.transcripts_pulled or rep.transcript_conflicts:
+        return 0
+
+    if action == "daemon":
+        sub_act = (target or "status").strip().lower()
+        if sub_act == "start":
+            info = ensure_sync_daemon_running(home, wait_s=3.0)
+            st = get_sync_daemon_status(home, query_ipc=True)
+            if args.json:
+                print(json.dumps({"started": bool(info), "status": st}, indent=2))
+                return 0 if info else 1
+            if info:
+                print(f"{theme.green_bold('✓')} Sync daemon running (pid {info['pid']}, state={st['state']})")
+                return 0
+            print(f"{theme.yellow_bold('!')} Sync daemon could not start (is cloud sync configured?).", file=sys.stderr)
+            return 1
+        if sub_act == "stop":
+            stopped = stop_sync_daemon(home)
+            if args.json:
+                print(json.dumps({"stopped": stopped}, indent=2))
+                return 0
+            print(f"{theme.green_bold('✓')} Sync daemon stopped." if stopped else theme.dim("Sync daemon was not running."))
+            return 0
+        if sub_act == "restart":
+            stop_sync_daemon(home)
+            info = ensure_sync_daemon_running(home, wait_s=3.0)
+            st = get_sync_daemon_status(home, query_ipc=True)
+            if args.json:
+                print(json.dumps({"restarted": bool(info), "status": st}, indent=2))
+                return 0 if info else 1
+            print(f"{theme.green_bold('✓')} Sync daemon restarted (pid {info['pid'] if info else '?'}, state={st['state']})")
+            return 0
+        st = get_sync_daemon_status(home, query_ipc=True)
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        print(
+            f"Sync daemon: {'running (pid ' + str(st['daemon_pid']) + ')' if st['daemon_running'] else 'stopped'} "
+            f"· state={st['state']} · outbox={st['outbox']['pending_total']} pending"
+        )
+        return 0
+
+    if action == "doctor":
+        reg = load_registry(home)
+        report = run_sync_doctor(reg, home=home)
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2))
+            return 1 if report.failures else 0
+        for line in render_header(theme, "claude-hub sync doctor", f"v{__version__}"):
+            print(line)
+        for c in report.checks:
+            tag = {
+                "PASS": theme.green_bold("✓ PASS"),
+                "INFO": theme.cyan_bold("i INFO"),
+                "WARN": theme.yellow_bold("! WARN"),
+                "FAIL": theme.red_bold("✕ FAIL"),
+            }.get(c.level, c.level)
+            print(f"  {tag}  {theme.dim(c.category.ljust(9))}  {c.message}")
+        return 1 if report.failures else 0
+
+    if action in ("push", "pull", "now"):
+        cloud_res: dict[str, Any] | None = None
+        folder_rep = None
+        if action == "now" and is_cloud_sync_configured(home):
+            cloud_res = flush_sync_daemon(home, force_snapshot=bool(getattr(args, "snapshot", False)))
+            if cloud_res is None or not cloud_res.get("ok"):
+                cloud_res = sync_now_http(home=home, force_snapshot=bool(getattr(args, "snapshot", False)))
+
+        folder_cfg = sync_status(home).get("configured")
+        if folder_cfg or cloud_res is None:
+            if action == "push":
+                folder_rep = push_sync(home, force=bool(args.force))
+            elif action == "pull":
+                folder_rep = pull_sync(home)
+            else:
+                folder_rep = sync_now(home)
+
+        if args.json:
+            if cloud_res is not None and folder_rep is None:
+                print(json.dumps(cloud_res, indent=2))
+            elif cloud_res is not None and folder_rep is not None:
+                print(json.dumps({"cloud": cloud_res, "folder": folder_rep.to_dict()}, indent=2))
+            else:
+                print(json.dumps(folder_rep.to_dict(), indent=2))
+            return 0
+        if cloud_res is not None:
             print(
-                f"  Transcripts: +{rep.transcripts_pushed} pushed · +{rep.transcripts_pulled} pulled"
-                + (f" · {rep.transcript_conflicts} conflict copy(ies)" if rep.transcript_conflicts else "")
+                f"{theme.green_bold('✓')} Real-time cloud sync ({cloud_res.get('transport', 'ws')}): "
+                f"pushed {cloud_res.get('pushed', 0)} · acked {cloud_res.get('acked', 0)} · "
+                f"pull={cloud_res.get('pull_mode', 'ok')} · head seq #{cloud_res.get('head_seq', 0)}"
             )
-        for w in rep.warnings:
-            print(f"  {theme.yellow('!')} {w}", file=sys.stderr)
+        if folder_rep is not None:
+            print(
+                f"{theme.green_bold('✓')} Cross-machine sync ({action}) complete: "
+                f"pushed {folder_rep.pushed_ops} op(s), pulled {folder_rep.pulled_ops} op(s) from {folder_rep.peers_seen} peer(s)"
+                + (f" ({folder_rep.skipped_duplicates} duplicate(s) skipped)" if folder_rep.skipped_duplicates else "")
+            )
+            if folder_rep.transcripts_pushed or folder_rep.transcripts_pulled or folder_rep.transcript_conflicts:
+                print(
+                    f"  Transcripts: +{folder_rep.transcripts_pushed} pushed · +{folder_rep.transcripts_pulled} pulled"
+                    + (f" · {folder_rep.transcript_conflicts} conflict copy(ies)" if folder_rep.transcript_conflicts else "")
+                )
+            for w in folder_rep.warnings:
+                print(f"  {theme.yellow('!')} {w}", file=sys.stderr)
         return 0
 
     if action in ("status", "peers"):
         st = sync_status(home)
+        cst = get_sync_daemon_status(home, query_ipc=True)
+        if cst.get("configured") and cst.get("connected") and not cst.get("cloud_metrics"):
+            with contextlib.suppress(Exception):
+                cst["cloud_metrics"] = fetch_cloud_metrics(home=home, timeout=4.0)
         if args.json:
-            print(json.dumps(st, indent=2))
+            print(json.dumps({**st, "cloud": cst}, indent=2))
             return 0
-        if not st.get("configured"):
-            print(f"Machine ID: {theme.cyan_bold(st['machine_id'])}")
-            print(theme.dim("Cross-machine sync is not configured. Run `claude-hub sync init <dir>` to enable."))
-            return 0
-        meta = [
-            ("Machine ID", theme.cyan_bold(st["machine_id"])),
-            ("Backend", f"{st['backend']}  →  {short_path(st['target'], home)}"),
-            ("Key ID", f"{st.get('key_id')}  ·  push seq #{st.get('push_seq', 0)}"),
-            ("Freshness", f"{format_duration(st.get('freshness_s'))} ago" if st.get("freshness_s") is not None else "never synced"),
-            ("Transcripts", "enabled (encrypted)" if st.get("include_transcripts") else "disabled (metadata/analytics only)"),
-        ]
-        for line in render_header(theme, "Cross-Machine Encrypted Sync", f"v{__version__}", meta=meta):
-            print(line)
-        peers = st.get("peers") or []
-        if not peers:
-            print(theme.dim("  No remote peers discovered yet."))
-        else:
-            rows_p = [
-                (
-                    [
-                        theme.bold(str(p.get("hostname") or p["machine_id"])),
-                        theme.dim(str(p["machine_id"])),
-                        str(p.get("platform") or "?"),
-                        f"#{p.get('last_pulled_seq', 0)}",
-                        f"{p.get('clock_skew_ms', 0):+.0f}ms",
-                        format_duration(time.time() - float(p["last_seen"])) + " ago" if p.get("last_seen") else "·",
-                    ],
-                    [],
+
+        if cst.get("configured"):
+            st_badge = (
+                theme.badge_ok("CONNECTED")
+                if cst.get("connected")
+                else (theme.badge_err("REVOKED") if cst.get("state") == "revoked" else theme.badge_warn(str(cst.get("state") or "offline").upper()))
+            )
+            rtt_s = f"{cst['rtt_ms']:.1f}ms" if cst.get("rtt_ms") is not None else "·"
+            ack_s = f"{format_duration(time.time() - float(cst['last_ack_at']))} ago" if cst.get("last_ack_at") else "·"
+            meta_c = [
+                ("Coordinator", f"{theme.cyan_bold(str(cst['url']))}  (workspace '{cst.get('workspace_id')}')"),
+                ("State", f"{st_badge}  ·  RTT {rtt_s}  ·  seq #{cst.get('head_seq', 0)}  ·  last ack {ack_s}"),
+                ("Devices", f"{cst.get('devices_connected', 0)}/{cst.get('devices_total', 0)} online  ·  {cst.get('active_reservations', 0)} active reservation(s)"),
+                ("Outbox", f"{cst['outbox']['pending_total']} pending ({cst['outbox']['pending_immediate']} imm, {cst['outbox']['pending_batched']} batch)  ·  {cst['outbox']['acked']} acked"),
+            ]
+            cm = cst.get("cloud_metrics")
+            if isinstance(cm, dict):
+                mb = float(cm.get("sqlite_bytes", 0)) / (1024 * 1024)
+                meta_c.append(
+                    (
+                        "Free Tier",
+                        f"{cm.get('today_billable_reqs_est', 0)}/{cm.get('free_tier_daily_req_limit', 100_000)} reqs/d  ·  "
+                        f"{cm.get('today_sql_writes_est', 0)}/{cm.get('free_tier_daily_sql_write_limit', 100_000)} writes/d  ·  "
+                        f"{mb:.2f} MB / 5120 MB",
+                    )
                 )
-                for p in peers
-            ]
-            cols = [
-                Column("HOSTNAME"),
-                Column("MACHINE ID"),
-                Column("OS"),
-                Column("SEQ", align="right"),
-                Column("SKEW", align="right"),
-                Column("LAST SEEN", flex=True),
-            ]
-            for line in render_table(theme, cols, rows_p):
+            for line in render_header(theme, "Real-Time Cloudflare Coordination", f"v{__version__}", meta=meta_c):
                 print(line)
+
+        if not st.get("configured") and not cst.get("configured"):
+            print(f"Machine ID: {theme.cyan_bold(st['machine_id'])}")
+            print(theme.dim("Cross-machine sync is not configured. Run `claude-hub sync init https://...` or `claude-hub sync init <dir>`."))
+            return 0
+        if st.get("configured"):
+            meta = [
+                ("Machine ID", theme.cyan_bold(st["machine_id"])),
+                ("Backend", f"{st['backend']}  →  {short_path(st['target'], home)}"),
+                ("Key ID", f"{st.get('key_id')}  ·  push seq #{st.get('push_seq', 0)}"),
+                ("Freshness", f"{format_duration(st.get('freshness_s'))} ago" if st.get("freshness_s") is not None else "never synced"),
+                ("Transcripts", "enabled (encrypted)" if st.get("include_transcripts") else "disabled (metadata/analytics only)"),
+            ]
+            for line in render_header(theme, "Encrypted Folder/Git Backup Sync", f"v{__version__}", meta=meta):
+                print(line)
+            peers = st.get("peers") or []
+            if not peers:
+                print(theme.dim("  No remote peers discovered yet."))
+            else:
+                rows_p = [
+                    (
+                        [
+                            theme.bold(str(p.get("hostname") or p["machine_id"])),
+                            theme.dim(str(p["machine_id"])),
+                            str(p.get("platform") or "?"),
+                            f"#{p.get('last_pulled_seq', 0)}",
+                            f"{p.get('clock_skew_ms', 0):+.0f}ms",
+                            format_duration(time.time() - float(p["last_seen"])) + " ago" if p.get("last_seen") else "·",
+                        ],
+                        [],
+                    )
+                    for p in peers
+                ]
+                cols = [
+                    Column("HOSTNAME"),
+                    Column("MACHINE ID"),
+                    Column("OS"),
+                    Column("SEQ", align="right"),
+                    Column("SKEW", align="right"),
+                    Column("LAST SEEN", flex=True),
+                ]
+                for line in render_table(theme, cols, rows_p):
+                    print(line)
         return 0
 
     if action == "backup":
         if not target:
-            raise ValueError("Usage: `claude-hub sync backup <output-file.chbak> [--passphrase-stdin]`")
+            raise ValueError("Usage: `claude-hub sync backup <output-file.chbak> [--passphrase-stdin|--cloud]`")
+        if getattr(args, "cloud", False):
+            snap = fetch_cloud_backup(home=home)
+            out_p = pathlib.Path(target).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+            secure_chmod(out_p, 0o600)
+            if args.json:
+                print(json.dumps({"backup": str(out_p), "kind": "cloud_snapshot"}, indent=2))
+                return 0
+            print(f"{theme.green_bold('✓')} Exported credential-free cloud snapshot backup -> {short_path(str(out_p), home)}")
+            return 0
         pw = _read_passphrase(args, confirm=True, optional=True)
         out_p = create_encrypted_backup(target, passphrase=pw, home=home)
         if args.json:
@@ -2717,19 +3096,21 @@ def cmd_sync(args: argparse.Namespace) -> int:
         return 0
 
     raise ValueError(
-        f"Unknown sync action '{action}'. Use: local, init, join, push, pull, now, status, peers, backup, restore."
+        f"Unknown sync action '{action}'. Use: local, init, invite, join, devices, revoke, daemon, doctor, push, pull, now, status, peers, backup, restore."
     )
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
     home = resolve_home()
     theme = _make_theme(args)
+    scope = "local" if getattr(args, "local_only", False) else "global"
     data = compute_analytics(
         home,
         range_name=args.range,
         from_date=args.from_date,
         to_date=args.to_date,
         group_by=args.by,
+        scope=scope,
         account_filter=args.account,
         model_filter=args.model,
         machine_filter=args.machine,
@@ -2742,11 +3123,13 @@ def cmd_stats(args: argparse.Namespace) -> int:
     lat = data["latency_ms"]
     reqs = data["requests"]
     sw = data["switches"]
+    cs = data.get("cloud_sync") or {}
     tw = term_width()
 
     hit_s = f"{tot['cache_hit_rate_pct']:.1f}%" if tot.get("cache_hit_rate_pct") is not None else "·"
     thk_s = format_tokens(tot["thinking_tokens"]) if tot["thinking_observed_responses"] else "n/a (not exposed)"
-    grp_note = f"(grouped by {data['group_by']})"
+    scope_lbl = "LOCAL" if scope == "local" else ("GLOBAL · live" if cs.get("connected") else ("GLOBAL · stale" if cs.get("stale") else "GLOBAL"))
+    grp_note = f"({scope_lbl} · grouped by {data['group_by']})"
     tok_break = (
         f"(in {format_tokens(tot['input_tokens'])} · out {format_tokens(tot['output_tokens'])} · "
         f"cache-w {format_tokens(tot['cache_creation_tokens'])} "
@@ -3299,6 +3682,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_an.add_argument("--from", dest="from_date", default=None, metavar="YYYY-MM-DD", help="Custom UTC start date (inclusive)")
     p_an.add_argument("--to", dest="to_date", default=None, metavar="YYYY-MM-DD", help="Custom UTC end date (inclusive)")
     p_an.add_argument("--by", "--group", dest="by", choices=list(VALID_GROUPS), default="account", help="Grouping dimension (default: account)")
+    an_scope = p_an.add_mutually_exclusive_group()
+    an_scope.add_argument("--global", dest="global_scope", action="store_true", help="Aggregate across all synchronized computers (default)")
+    an_scope.add_argument("--local", dest="local_only", action="store_true", help="Restrict analytics to this computer only")
     p_an.add_argument("--account", default=None, help="Filter to a single account")
     p_an.add_argument("--model", default=None, help="Filter by model substring (e.g. opus, fable)")
     p_an.add_argument("--machine", default=None, help="Filter to a specific synced machine ID")
@@ -3366,10 +3752,19 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_st = _add_sub(
         "status",
         aliases=("accounts",),
-        help="Show all accounts, auth methods, live sessions, router, and quota status",
-        description="Display every configured Claude Code account, auth source, live session count, local router status, auth lifecycle health, and cached or live 5h/7d quotas.",
-        epilog="Examples:\n  claude-accounts\n  claude-accounts --health\n  claude-accounts --probe\n  claude-accounts --json",
+        help="Show all accounts, auth methods, global identity mapping, live sessions, router, and quota status",
+        description=(
+            "Display every configured Claude Code account, auth source, live session count, local router status,\n"
+            "auth lifecycle health, and cached or live 5h/7d quotas.\n"
+            "\n"
+            "Identity subcommands:\n"
+            "  claude-hub accounts identity                 Show local->global account IDs, collisions & link hints\n"
+            "  claude-hub accounts link <profile> <target>  Confirm linking a setup-token profile to a global account"
+        ),
+        epilog="Examples:\n  claude-accounts\n  claude-accounts identity\n  claude-accounts link backup work\n  claude-accounts --health\n  claude-accounts --probe\n  claude-accounts --json",
     )
+    p_st.add_argument("accounts_args", nargs="*", help="Optional subcommand: `identity` or `link <profile> <target>`")
+    p_st.add_argument("--slug", default=None, help="Optional display slug when running `accounts link`")
     p_st.add_argument("--probe", action="store_true", help="Run native prompts (spends quota)")
     p_st.add_argument("--cli-probe", action="store_true", help="Alias for --probe (spends quota)")
     p_st.add_argument("--health", action="store_true", help="Audit credential expiry, org isolation & cross-account contamination")
@@ -3703,39 +4098,67 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sp.set_defaults(func=cmd_stop)
 
-    # sync (local profile links + encrypted cross-machine sync)
+    # sync (local profile links + real-time Cloudflare cloud coordination + encrypted folder/Git backup)
     p_sy = _add_sub(
         "sync",
-        help="Repair local shared-state links OR synchronize encrypted analytics across computers",
+        help="Repair local shared-state links OR manage real-time Cloudflare cloud sync & encrypted folder/Git backups",
         description=(
             "Without arguments (`claude-hub sync` or `claude-hub sync local`): idempotently re-link\n"
             "every local profile to ~/.claude-shared and refresh wrappers & shell loaders.\n"
             "\n"
-            "With a cross-machine action (`init`, `join`, `push`, `pull`, `now`, `status`, `peers`,\n"
-            "`backup`, `restore`): synchronize AES-256-GCM encrypted quota/usage analytics across\n"
-            "macOS, Windows, and Linux via a synced folder or private Git repository (OAuth tokens\n"
-            "and local PIDs are strictly firewalled and never synchronized)."
+            "Real-time Cloudflare Durable Object sync:\n"
+            "  claude-hub sync init https://<worker>.workers.dev          Bootstrap workspace & enroll machine\n"
+            "  claude-hub sync invite                                     Mint single-use code for a new computer\n"
+            "  claude-hub sync join https://<worker>.workers.dev --code … Enroll another computer\n"
+            "  claude-hub sync status | devices | revoke <id> | doctor    Inspect & manage connected devices\n"
+            "  claude-hub sync daemon [start|stop|restart|status]         Manage local WebSocket sync daemon\n"
+            "\n"
+            "Encrypted folder/Git backup & offline compatibility backend:\n"
+            "  claude-hub sync init <dir> [--backend folder|git]          Initialize encrypted folder/Git store\n"
+            "  claude-hub sync backup <file> / restore <file>             Credential-free backup & restore"
         ),
         epilog=(
             "Examples:\n"
             "  claude-hub sync                                          # Repair local profile links\n"
-            "  claude-hub sync init ~/Sync/claude-hub --backend folder  # Initialize encrypted sync\n"
-            "  claude-hub sync join ~/Sync/claude-hub                   # Join from another machine\n"
-            "  claude-hub sync now                                      # Pull peer deltas & push local\n"
-            "  claude-hub sync status                                   # Show peers, freshness & skew\n"
-            "  claude-hub sync backup ~/claude-hub-backup.chbak         # Encrypted analytics backup\n"
-            "  claude-hub sync restore ~/claude-hub-backup.chbak        # Restore backup idempotently"
+            "  claude-hub sync init https://hub.example.workers.dev     # Enable real-time cloud coordination\n"
+            "  claude-hub sync invite                                   # Add a second computer\n"
+            "  claude-hub sync status                                   # Cloud + folder sync health\n"
+            "  claude-hub sync doctor                                   # Deep connectivity & Free-tier check\n"
+            "  claude-hub sync init ~/Sync/claude-hub --backend folder  # Optional encrypted folder backup"
         ),
     )
     p_sy.add_argument(
         "action",
         nargs="?",
         default="local",
-        choices=["local", "init", "join", "push", "pull", "now", "status", "peers", "backup", "restore"],
+        choices=[
+            "local",
+            "init",
+            "invite",
+            "join",
+            "devices",
+            "revoke",
+            "daemon",
+            "doctor",
+            "push",
+            "pull",
+            "now",
+            "status",
+            "peers",
+            "backup",
+            "restore",
+        ],
         help="Sync action (default: local profile link sync)",
     )
-    p_sy.add_argument("target", nargs="?", default=None, help="Sync directory (for init/join) or file path (for backup/restore)")
-    p_sy.add_argument("--backend", choices=["folder", "git"], default="folder", help="Cross-machine sync backend (default: folder)")
+    p_sy.add_argument("target", nargs="?", default=None, help="Coordinator URL, sync directory, device ID, daemon action, or backup path")
+    p_sy.add_argument("--workspace", default="default", help="(cloud) Workspace ID (default: default)")
+    p_sy.add_argument("--code", default=None, help="(cloud) Single-use invite code (`chi_...`) for `sync join`")
+    p_sy.add_argument("--ttl", type=int, default=15, help="(cloud) Invite expiration in minutes (1..60, default: 15)")
+    p_sy.add_argument("--bootstrap-secret-stdin", action="store_true", help="(cloud) Read HUB_BOOTSTRAP_SECRET from stdin")
+    p_sy.add_argument("--no-auto-start", action="store_true", help="(cloud) Do not auto-start local sync daemon")
+    p_sy.add_argument("--snapshot", action="store_true", help="(cloud `sync now`) Request a fresh compact snapshot")
+    p_sy.add_argument("--cloud", action="store_true", help="(`sync backup`) Export credential-free cloud snapshot backup")
+    p_sy.add_argument("--backend", choices=["folder", "git"], default="folder", help="Folder/Git sync backend (default: folder)")
     p_sy.add_argument("--passphrase-stdin", action="store_true", help="Read encryption passphrase from stdin (non-interactive)")
     p_sy.add_argument("--no-passphrase", action="store_true", help="Use machine-local random 256-bit key instead of passphrase")
     p_sy.add_argument("--key-file", default=None, help="Base64 256-bit key file (0600) for `sync join`")

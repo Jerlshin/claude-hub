@@ -18,9 +18,16 @@ from typing import Any
 from .admission import decide
 from .analytics import VALID_GROUPS, VALID_RANGES, compute_analytics, forecast_account_runway
 from .auth import audit_all_accounts_auth
+from .cloud_sync import (
+    flush_sync_daemon,
+    get_sync_daemon_status,
+    is_cloud_sync_configured,
+    sync_now_http,
+)
 from .compat import console_keys_poll
 from .config import load_registry
-from .ledger import database
+from .identity import inspect_identity_diagnostics
+from .ledger import active_global_reservations, database, list_cloud_devices
 from .machine_sync import sync_now, sync_status
 from .paths import resolve_home, short_path
 from .router import get_router_status, load_router_config, query_router_routes, router_request
@@ -86,6 +93,7 @@ class TuiState:
     range_idx: int = ANALYTICS_RANGES.index("7d")
     group_idx: int = 0  # account
     metric_idx: int = 0  # tokens
+    analytics_scope: str = "global"  # global | local
     model_filter: str = ""
     status_msg: str = ""
     status_msg_until: float = 0.0
@@ -113,9 +121,10 @@ def load_tui_data(
     *,
     range_name: str = "7d",
     group_by: str = "account",
+    scope: str = "global",
     model: str = "",
 ) -> dict[str, Any]:
-    """Assemble a fresh, passive read-only snapshot for all 6 TUI tabs (0 LLM tokens)."""
+    """Assemble a fresh, passive read-only snapshot for all 6 TUI tabs (0 LLM tokens, 0 cloud polling)."""
     h = resolve_home() if home is None else home
     reg = load_registry(h)
     accounts = sorted(reg.get("accounts") or [], key=lambda a: a.get("priority", 99))
@@ -147,15 +156,18 @@ def load_tui_data(
 
     auth_audits, _contamination = audit_all_accounts_auth(reg, home=h)
     auth_by_acct = {a.account: a for a in auth_audits}
+    identity_diag = inspect_identity_diagnostics(reg, home=h)
+    ident_by_acct = {i["local_profile"]: i for i in identity_diag.get("local_identities") or []}
 
     forecasts = {f["account"]: f["windows"] for f in forecast_account_runway(h)}
-    analytics = compute_analytics(h, range_name=range_name, group_by=group_by)
+    analytics = compute_analytics(h, range_name=range_name, group_by=group_by, scope=scope)
     today_stats = (
         analytics
-        if range_name == "today"
-        else compute_analytics(h, range_name="today", group_by="global")
+        if (range_name == "today" and scope == "global")
+        else compute_analytics(h, range_name="today", group_by="global", scope=scope)
     )
     sync_st = sync_status(h)
+    cloud_st = get_sync_daemon_status(h, query_ipc=False)
 
     with database(h, write=False) as db:
         switches = [
@@ -170,6 +182,18 @@ def load_tui_data(
         ]
         caps_rows = [dict(r) for r in db.execute("SELECT * FROM model_capabilities")]
         win_rows = [dict(r) for r in db.execute("SELECT * FROM windows")]
+        cloud_devs = list_cloud_devices(db)
+        global_res = active_global_reservations(db)
+        gid_to_slug = {
+            str(r["global_account_id"]): str(r["display_slug"])
+            for r in db.execute("SELECT global_account_id, display_slug FROM global_accounts")
+        }
+
+    res_by_gid: dict[str, int] = {}
+    for gr in global_res:
+        gid = str(gr.get("global_account_id") or "")
+        if gid:
+            res_by_gid[gid] = res_by_gid.get(gid, 0) + 1
 
     caps_by_acct: dict[str, list[dict[str, Any]]] = {}
     for c in caps_rows:
@@ -216,12 +240,18 @@ def load_tui_data(
         fw = forecasts.get(name, {})
         wmap = wins_by_acct.get(name, {})
         fable_w = wmap.get("seven_day_fable")
+        ident = ident_by_acct.get(name) or {}
+        gid = ident.get("global_account_id")
         acct_rows.append(
             {
                 "account": name,
                 "email": acc.get("email", ""),
                 "priority": acc.get("priority", 99),
                 "aliases": acc.get("aliases") or [],
+                "global_account_id": gid,
+                "global_slug": ident.get("display_slug") or name,
+                "verification_level": ident.get("verification_level") or "unverified",
+                "global_reservations": res_by_gid.get(str(gid or ""), 0),
                 "usage": u,
                 "eligible": bool(cap.get("eligible", False)),
                 "reason": str(cap.get("reason") or ""),
@@ -255,6 +285,11 @@ def load_tui_data(
         "today": today_stats,
         "timeline": timeline[:150],
         "sync": sync_st,
+        "cloud_sync": cloud_st,
+        "cloud_devices": cloud_devs,
+        "global_reservations": global_res,
+        "gid_to_slug": gid_to_slug,
+        "identity": identity_diag,
     }
 
 
@@ -271,8 +306,9 @@ def _tab_items(tab: int, data: dict[str, Any], query: str) -> list[Any]:
     elif tab == 4:
         items = list(data["timeline"])
     else:
+        cdevs = list(data.get("cloud_devices") or [])
         peers = list(data["sync"].get("peers") or [])
-        items = peers
+        items = cdevs if cdevs else peers
     if not q:
         return items
     return [it for it in items if q in str(it).lower()]
@@ -294,8 +330,19 @@ def _render_header_bar(theme: Theme, state: TuiState, data: dict[str, Any], widt
         r_badge = theme.green(f"{theme.bolt}router:{router_st.get('port')}")
     else:
         r_badge = theme.dim("router:standby")
+    cs = data.get("cloud_sync") or {}
+    if cs.get("configured"):
+        if cs.get("connected"):
+            rtt = f" {cs['rtt_ms']:.0f}ms" if cs.get("rtt_ms") is not None else ""
+            c_badge = theme.green(f"cloud:live{rtt}")
+        elif cs.get("state") == "revoked":
+            c_badge = theme.red("cloud:revoked")
+        else:
+            c_badge = theme.yellow(f"cloud:{cs.get('state', 'offline')}")
+    else:
+        c_badge = theme.dim("cloud:off")
     pause_badge = theme.yellow("PAUSED") if state.paused else theme.dim(f"{int(state.refresh_interval)}s")
-    top_line = f"{theme.cyan_bold('claude-hub')}  {r_badge}  {pause_badge}"
+    top_line = f"{theme.cyan_bold('claude-hub')}  {r_badge}  {c_badge}  {pause_badge}"
     if state.query or state.filtering:
         top_line += f"  {theme.yellow('/' + state.query + ('_' if state.filtering else ''))}"
 
@@ -362,11 +409,17 @@ def _render_overview(theme: Theme, state: TuiState, data: dict[str, Any], width:
 
     # Cache & Sync strip
     hit_s = f"{today['cache_hit_rate_pct']:.1f}%" if today.get("cache_hit_rate_pct") is not None else "·"
-    sync_s = (
-        f"{len(sync_st.get('peers') or [])} peers ({format_duration(sync_st.get('freshness_s'))} ago)"
-        if sync_st.get("configured")
-        else "local-only (`sync init`)"
-    )
+    cs = data.get("cloud_sync") or {}
+    if cs.get("configured"):
+        dev_s = f"{cs.get('devices_connected', 0)}/{cs.get('devices_total', 0)} devices"
+        res_n = int(cs.get("active_reservations") or 0)
+        q_n = int((cs.get("outbox") or {}).get("pending_total") or 0)
+        st_lbl = theme.green("live") if cs.get("connected") else theme.yellow(str(cs.get("state") or "offline"))
+        sync_s = f"cloud:{st_lbl} ({dev_s}, {res_n} res, {q_n} queued)"
+    elif sync_st.get("configured"):
+        sync_s = f"{len(sync_st.get('peers') or [])} peers ({format_duration(sync_st.get('freshness_s'))} ago)"
+    else:
+        sync_s = "local-only (`sync init`)"
     lines.append("")
     lines.append(
         f"  {theme.dim('Cache hit (today):')} {theme.cyan(hit_s)}  "
@@ -462,6 +515,13 @@ def _render_accounts(theme: Theme, state: TuiState, data: dict[str, Any], width:
             sub_bits.append(f"tok:{a['auth_expires']}")
         elif a["auth_source"]:
             sub_bits.append(f"auth:{a['auth_source']}")
+        if a.get("global_reservations"):
+            sub_bits.append(theme.cyan(f"res:{a['global_reservations']}"))
+        v_lvl = a.get("verification_level")
+        if v_lvl == "verified":
+            sub_bits.append("id:verified")
+        elif v_lvl == "confirmed":
+            sub_bits.append("id:linked")
         if a["reason"]:
             sub_bits.append(a["reason"])
         lines.append(f"    {theme.dim(' · '.join(sub_bits))}")
@@ -526,10 +586,12 @@ def _render_analytics(theme: Theme, state: TuiState, data: dict[str, Any], width
         f"(in {format_tokens(tot['input_tokens'])} · out {format_tokens(tot['output_tokens'])} · "
         f"cr {format_tokens(tot['cache_creation_tokens'])} · rd {format_tokens(tot['cache_read_tokens'])})"
     )
+    scope_badge = theme.green_bold("GLOBAL") if state.analytics_scope == "global" else theme.yellow("LOCAL")
     lines: list[str] = [
         f"  {theme.bold('Range:')} {theme.cyan_bold(an['range']['name'])} {theme.dim('([ / ])')}  "
         f"{theme.bold('Group:')} {theme.cyan_bold(state.group_by)} {theme.dim('(g)')}  "
-        f"{theme.bold('Metric:')} {theme.cyan_bold(state.metric)} {theme.dim('(m)')}",
+        f"{theme.bold('Metric:')} {theme.cyan_bold(state.metric)} {theme.dim('(m)')}  "
+        f"{theme.bold('Scope:')} {scope_badge} {theme.dim('(s)')}",
         f"  {theme.bold('Tokens:')} {format_tokens(tot['total_tokens'])} {theme.dim(tok_detail)}",
     ]
     thk_s = format_tokens(tot["thinking_tokens"]) if tot["thinking_observed_responses"] else "n/a"
@@ -611,40 +673,87 @@ def _render_timeline(theme: Theme, state: TuiState, data: dict[str, Any], width:
 
 def _render_sync_health(theme: Theme, state: TuiState, data: dict[str, Any], width: int, body_h: int) -> list[str]:
     sync_st = data["sync"]
+    cs = data.get("cloud_sync") or {}
     router_st = data["router"]
+    cdevs = data.get("cloud_devices") or []
+    gres = data.get("global_reservations") or []
+    gid_slug = data.get("gid_to_slug") or {}
+    ident = data.get("identity") or {}
     lines: list[str] = [
-        f"  {theme.bold('CROSS-MACHINE SYNC')}  {theme.dim('(press [x] to sync now)')}",
-        f"  Machine ID  {theme.cyan_bold(str(sync_st.get('machine_id') or '?'))}",
+        f"  {theme.bold('REAL-TIME CLOUD COORDINATION')}  {theme.dim('(press [x] to flush & sync now)')}",
+        f"  Machine ID  {theme.cyan_bold(str(cs.get('machine_id') or sync_st.get('machine_id') or '?'))}",
     ]
-    if sync_st.get("configured"):
-        fresh = format_duration(sync_st.get("freshness_s"))
+    if cs.get("configured"):
+        st_lbl = (
+            theme.badge_ok("CONNECTED")
+            if cs.get("connected")
+            else (theme.badge_err("REVOKED") if cs.get("state") == "revoked" else theme.badge_warn(str(cs.get("state") or "offline").upper()))
+        )
+        rtt_s = f"{cs['rtt_ms']:.1f}ms" if cs.get("rtt_ms") is not None else "·"
+        ack_s = f"{format_duration(time.time() - float(cs['last_ack_at']))} ago" if cs.get("last_ack_at") else "·"
+        outbox = cs.get("outbox") or {}
         lines.append(
-            f"  Backend     {sync_st.get('backend')}  {theme.dim(theme.arrow)}  {short_path(str(sync_st.get('target') or ''), data['home'])}"
+            f"  Cloud       {st_lbl}  {theme.dim(str(cs.get('url') or ''))}  ws:{cs.get('workspace_id') or 'default'}"
         )
         lines.append(
-            f"  Key ID      {theme.dim(str(sync_st.get('key_id') or '?'))}  "
-            f"Seq #{sync_st.get('push_seq', 0)}  Last sync: {fresh} ago  "
-            f"Transcripts: {'on' if sync_st.get('include_transcripts') else 'off'}"
+            f"  Transport   RTT {rtt_s}  seq #{cs.get('head_seq', 0)}  ack {ack_s}  "
+            f"outbox:{outbox.get('pending_total', 0)} ({outbox.get('pending_immediate', 0)} imm)"
         )
-    else:
-        lines.append(theme.dim("  Not configured. Run `claude-hub sync init <shared-folder-or-git-repo>` to enable."))
-
-    peers = _tab_items(5, data, state.query)
-    lines.append("")
-    lines.append(f"  {theme.bold('PEERS')} ({len(peers)})")
-    if not peers:
-        lines.append(theme.dim("  No remote peers discovered yet."))
-    else:
-        for i, p in enumerate(peers[: max(1, body_h - 11)]):
-            ptr = theme.cyan_bold(">") if i == state.index else " "
-            age = format_duration(time.time() - float(p["last_seen"])) if p.get("last_seen") else "·"
-            skew = f"{p.get('clock_skew_ms', 0):+.0f}ms"
+        cm = cs.get("cloud_metrics")
+        if isinstance(cm, dict):
+            mb = float(cm.get("sqlite_bytes", 0)) / (1024 * 1024)
             lines.append(
-                f" {ptr} {theme.bold(str(p.get('hostname') or p['machine_id']))} "
-                f"({p.get('platform') or '?'})  seq #{p.get('last_pulled_seq', 0)}  "
-                f"seen {age} ago  skew {skew}"
+                f"  Free Tier   reqs {cm.get('today_billable_reqs_est', 0)}/{cm.get('free_tier_daily_req_limit', 100_000)}  "
+                f"sql-w {cm.get('today_sql_writes_est', 0)}/{cm.get('free_tier_daily_sql_write_limit', 100_000)}  "
+                f"{mb:.2f} MB / 5120 MB"
+            )
+    else:
+        lines.append(theme.dim("  Cloud sync not configured. Run `claude-hub sync init https://<worker>.workers.dev`."))
+
+    # Connected & Disconnected Machines
+    lines.append("")
+    lines.append(f"  {theme.bold('MACHINES')} ({len(cdevs)})")
+    if cdevs:
+        for i, d in enumerate(cdevs[: max(2, body_h // 5)]):
+            ptr = theme.cyan_bold(">") if i == state.index else " "
+            dot = theme.red("✕") if d.get("revoked_at") else (theme.green("●") if d.get("connected") else theme.dim("○"))
+            age = format_duration(time.time() - float(d["last_seen"])) + " ago" if d.get("last_seen") else "·"
+            lines.append(
+                f" {ptr} {dot} {theme.bold(pad_cell(str(d.get('hostname') or d['machine_id']), 16))} "
+                f"{pad_cell(str(d.get('platform') or '?'), 14)} {theme.dim(str(d['machine_id'])[:10])}  seen {age}"
+            )
+    elif sync_st.get("configured"):
+        peers = list(sync_st.get("peers") or [])
+        lines.append(theme.dim(f"  Folder/Git backup ({sync_st.get('backend')}): {len(peers)} peer(s)"))
+    else:
+        lines.append(theme.dim("  No remote devices enrolled yet."))
+
+    # Active Global Reservations
+    lines.append("")
+    lines.append(f"  {theme.bold('GLOBAL RESERVATIONS')} ({len(gres)})")
+    if not gres:
+        lines.append(theme.dim("  No active cross-machine reservations."))
+    else:
+        now = time.time()
+        for r in gres[:4]:
+            slug = gid_slug.get(str(r.get("global_account_id") or ""), str(r.get("global_account_id") or "?")[:14])
+            ttl_left = max(0, int(float(r.get("expires_at") or 0) - now))
+            lines.append(
+                f"    {theme.cyan_bold(pad_cell(slug, 14))} machine:{str(r.get('machine_id') or '?')[:10]}  "
+                f"model:{r.get('model') or 'any'}  fence:#{r.get('fencing_token', 0)}  ttl:{ttl_left}s"
             )
 
+    # Identity summary & collisions
+    sugg = ident.get("suggestions") or []
+    cols = ident.get("collisions") or []
+    if cols or sugg:
+        lines.append("")
+        for c in cols[:2]:
+            lines.append(f"  {theme.yellow_bold('!')} {truncate_text(str(c['message']), max(24, width - 6))}")
+        for s in sugg[:2]:
+            lines.append(f"  {theme.cyan('i')} Link hint: {s['command']}")
+
+    # Router & circuit breakers
     lines.append("")
     lines.append(f"  {theme.bold('ROUTER & CIRCUIT BREAKERS')}")
     if router_st.get("running"):
@@ -700,7 +809,7 @@ def _render_help_overlay(theme: Theme, width: int) -> list[str]:
         ("Enter / Esc", "Open / close item inspector"),
         ("/  (Esc clears)", "Filter rows in current tab"),
         ("[ / ]  (Analytics)", "Cycle time range (today..all)"),
-        ("g / m  (Analytics)", "Cycle grouping / metric (tokens/cost/reqs)"),
+        ("g / m / s (Analytics)", "Cycle grouping / metric / global vs local scope"),
         ("w / u  (Sessions)", "Live-switch routed session / unpin"),
         ("x      (Sync tab)", "Run encrypted cross-machine sync now"),
         ("r / Space / + -", "Refresh now / pause / adjust interval"),
@@ -760,7 +869,7 @@ def render_frame(
     elif state.detail:
         hint = theme.dim("  j/k scroll  PgUp/PgDn page  Enter/Esc back  r refresh  q quit")
     elif state.tab == 3:
-        hint = theme.dim("  [/] range  g group  m metric  / filter  r refresh  ? help  q quit")
+        hint = theme.dim("  [/] range  g group  m metric  s scope  / filter  r refresh  ? help  q quit")
     elif state.tab == 2:
         hint = theme.dim("  w switch->auto  u unpin  j/k move  Enter detail  r refresh  ? help  q quit")
     elif state.tab == 5:
@@ -932,6 +1041,10 @@ def handle_key(
             state.metric_idx = (state.metric_idx + 1) % len(ANALYTICS_METRICS)
             state.toast(f"Metric: {state.metric}")
             return False, False
+        if key == "s":
+            state.analytics_scope = "local" if state.analytics_scope == "global" else "global"
+            state.toast(f"Analytics scope: {state.analytics_scope}")
+            return False, True
 
     # Live session switching / unpin from Sessions tab
     if state.tab == 2 and rows and key in ("w", "u"):
@@ -960,11 +1073,17 @@ def handle_key(
             state.toast(f"Switch failed: {exc}")
         return False, False
 
-    # Trigger encrypted cross-machine sync from Sync & Health tab
+    # Trigger cloud + folder cross-machine sync from Sync & Health tab
     if state.tab == 5 and key == "x":
         try:
-            rep = sync_now(data["home"])
-            state.toast(f"Synced: pushed {rep.pushed_ops} ops, pulled {rep.pulled_ops} ops ({rep.peers_seen} peers)")
+            msgs: list[str] = []
+            if is_cloud_sync_configured(data["home"]):
+                cres = flush_sync_daemon(data["home"]) or sync_now_http(home=data["home"])
+                msgs.append(f"cloud pushed {cres.get('pushed', 0)} seq #{cres.get('head_seq', 0)}")
+            if data["sync"].get("configured"):
+                rep = sync_now(data["home"])
+                msgs.append(f"folder +{rep.pushed_ops}/-{rep.pulled_ops} ({rep.peers_seen} peers)")
+            state.toast("Synced: " + (", ".join(msgs) if msgs else "no sync backend configured"))
             return False, True
         except Exception as exc:  # noqa: BLE001
             state.toast(f"Sync failed: {exc}")
@@ -996,7 +1115,13 @@ def run_tui(
     if initial_range in ANALYTICS_RANGES:
         state.range_idx = ANALYTICS_RANGES.index(initial_range)
 
-    data = load_tui_data(h, range_name=state.range_name, group_by=state.group_by, model=state.model_filter)
+    data = load_tui_data(
+        h,
+        range_name=state.range_name,
+        group_by=state.group_by,
+        scope=state.analytics_scope,
+        model=state.model_filter,
+    )
     state.last_refresh_at = time.monotonic()
 
     out = sys.stdout
@@ -1033,6 +1158,7 @@ def run_tui(
                         h,
                         range_name=state.range_name,
                         group_by=state.group_by,
+                        scope=state.analytics_scope,
                         model=state.model_filter,
                     )
                     state.last_refresh_at = time.monotonic()

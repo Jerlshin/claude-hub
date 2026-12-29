@@ -15,9 +15,10 @@ import pathlib
 import time
 from typing import Any
 
+from .cloud_sync import get_sync_daemon_status
 from .ledger import database
 from .models import PRICING_SOURCE_URL, PRICING_VERSION, estimate_message_cost, lookup_pricing
-from .paths import resolve_home
+from .paths import machine_id, resolve_home
 
 VALID_RANGES: tuple[str, ...] = (
     "today",
@@ -137,15 +138,28 @@ def compute_analytics(
     from_date: str | None = None,
     to_date: str | None = None,
     group_by: str = "account",
+    scope: str = "global",
     account_filter: str | None = None,
     model_filter: str | None = None,
     machine_filter: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Compute complete durable token, cost, cache, latency, switch, and efficiency analytics."""
+    """Compute complete durable token, cost, cache, latency, switch, and efficiency analytics.
+
+    ``scope="global"`` merges local + synchronized cross-machine messages and compacted
+    ``analytics_daily_rollup`` buckets without double-counting, unifying accounts across
+    computers by ``global_account_id``. ``scope="local"`` restricts results to this machine.
+    """
     if group_by not in VALID_GROUPS:
         raise ValueError(f"Invalid group '{group_by}'. Choose: {', '.join(VALID_GROUPS)}")
+    eff_scope = (scope or "global").strip().lower()
+    if eff_scope not in ("global", "local"):
+        raise ValueError("Invalid scope. Choose: global or local.")
+
     h = home or resolve_home()
+    local_mid = machine_id(h)
+    eff_machine = machine_filter or (local_mid if eff_scope == "local" else None)
+
     start, end, range_label, gran = resolve_time_range(
         range_name, from_date=from_date, to_date=to_date, now=now
     )
@@ -154,38 +168,123 @@ def compute_analytics(
     ev_where, ev_params = _where_time("at", start, end)
     sw_where, sw_params = _where_time("at", start, end)
 
-    if account_filter:
-        msg_where += " AND account = ?"
-        msg_params.append(account_filter)
-        ev_where += " AND account = ?"
-        ev_params.append(account_filter)
-        sw_where += " AND (from_account = ? OR to_account = ?)"
-        sw_params.extend([account_filter, account_filter])
     if model_filter:
         msg_where += " AND lower(coalesce(model, '')) LIKE ?"
         msg_params.append(f"%{model_filter.lower()}%")
         ev_where += " AND lower(coalesce(model, '')) LIKE ?"
         ev_params.append(f"%{model_filter.lower()}%")
-    if machine_filter:
-        msg_where += " AND machine_id = ?"
-        msg_params.append(machine_filter)
-        ev_where += " AND machine_id = ?"
-        ev_params.append(machine_filter)
-        sw_where += " AND machine_id = ?"
-        sw_params.append(machine_filter)
+    if eff_machine:
+        if eff_scope == "local" and not machine_filter:
+            # Backward-compatible: pre-v1.0 rows may have NULL machine_id on local machine
+            msg_where += " AND (machine_id = ? OR machine_id IS NULL)"
+            msg_params.append(eff_machine)
+            ev_where += " AND (machine_id = ? OR machine_id IS NULL)"
+            ev_params.append(eff_machine)
+            sw_where += " AND (machine_id = ? OR machine_id IS NULL)"
+            sw_params.append(eff_machine)
+        else:
+            msg_where += " AND machine_id = ?"
+            msg_params.append(eff_machine)
+            ev_where += " AND machine_id = ?"
+            ev_params.append(eff_machine)
+            sw_where += " AND machine_id = ?"
+            sw_params.append(eff_machine)
 
     bucket_fmt = {"hourly": "%Y-%m-%d %H:00", "daily": "%Y-%m-%d", "monthly": "%Y-%m"}[gran]
+    start_day = time.strftime("%Y-%m-%d", time.gmtime(start)) if start is not None else None
+    end_day = time.strftime("%Y-%m-%d", time.gmtime(end - 0.001)) if end is not None else None
 
     with database(h, write=False) as db:
+        gid_to_slug = {
+            str(r["global_account_id"]): str(r["display_slug"])
+            for r in db.execute("SELECT global_account_id, display_slug FROM global_accounts")
+        }
+        prof_to_gid = {
+            str(r["local_profile"]): str(r["global_account_id"])
+            for r in db.execute("SELECT local_profile, global_account_id FROM account_identities")
+        }
+        machine_hostnames: dict[str, str] = {}
+        for r in db.execute("SELECT machine_id, hostname FROM sync_peers"):
+            if r["machine_id"] and r["hostname"]:
+                machine_hostnames[str(r["machine_id"])] = str(r["hostname"])
+        for r in db.execute("SELECT machine_id, hostname FROM cloud_devices"):
+            if r["machine_id"] and r["hostname"]:
+                machine_hostnames[str(r["machine_id"])] = str(r["hostname"])
+
+        # Resolve account filter across local profile name, display_slug, and global_account_id
+        acct_filter_gids: set[str] = set()
+        if account_filter:
+            af_low = account_filter.strip().lower()
+            if af_low in prof_to_gid:
+                acct_filter_gids.add(prof_to_gid[af_low])
+            for g, slug in gid_to_slug.items():
+                if g.lower() == af_low or slug.lower() == af_low:
+                    acct_filter_gids.add(g)
+            if acct_filter_gids:
+                marks = ",".join("?" for _ in acct_filter_gids)
+                msg_where += f" AND (account = ? OR global_account_id IN ({marks}))"
+                msg_params.extend([account_filter, *sorted(acct_filter_gids)])
+                ev_where += f" AND (account = ? OR global_account_id IN ({marks}))"
+                ev_params.extend([account_filter, *sorted(acct_filter_gids)])
+                sw_where += (
+                    f" AND (from_account = ? OR to_account = ? OR from_global_id IN ({marks}) OR to_global_id IN ({marks}))"
+                )
+                sw_params.extend([account_filter, account_filter, *sorted(acct_filter_gids), *sorted(acct_filter_gids)])
+            else:
+                msg_where += " AND account = ?"
+                msg_params.append(account_filter)
+                ev_where += " AND account = ?"
+                ev_params.append(account_filter)
+                sw_where += " AND (from_account = ? OR to_account = ?)"
+                sw_params.extend([account_filter, account_filter])
+
         cov = db.execute("SELECT min(at), max(at), count(*) FROM messages").fetchone()
         msg_rows = db.execute(f"SELECT * FROM messages WHERE {msg_where} ORDER BY at ASC", msg_params).fetchall()
         ev_rows = db.execute(f"SELECT * FROM events WHERE {ev_where} ORDER BY at ASC", ev_params).fetchall()
         sw_rows = db.execute(f"SELECT * FROM switches WHERE {sw_where} ORDER BY at ASC", sw_params).fetchall()
+
+        # Fetch compacted daily rollup rows within date window (for historical queries after 90d compaction)
+        roll_clauses: list[str] = []
+        roll_params: list[Any] = []
+        if start_day:
+            roll_clauses.append("day >= ?")
+            roll_params.append(start_day)
+        if end_day:
+            roll_clauses.append("day <= ?")
+            roll_params.append(end_day)
+        if model_filter:
+            roll_clauses.append("lower(coalesce(model, '')) LIKE ?")
+            roll_params.append(f"%{model_filter.lower()}%")
+        if eff_machine:
+            roll_clauses.append("machine_id = ?")
+            roll_params.append(eff_machine)
+        if account_filter:
+            if acct_filter_gids:
+                marks = ",".join("?" for _ in acct_filter_gids)
+                roll_clauses.append(f"global_account_id IN ({marks})")
+                roll_params.extend(sorted(acct_filter_gids))
+            else:
+                roll_clauses.append("global_account_id = ?")
+                roll_params.append(account_filter)
+        roll_where = " AND ".join(roll_clauses) if roll_clauses else "1=1"
+        rollup_rows = db.execute(
+            f"SELECT * FROM analytics_daily_rollup WHERE {roll_where} ORDER BY day ASC",
+            roll_params,
+        ).fetchall()
+
+        cur_t = time.time() if now is None else now
         active_leases = db.execute(
             "SELECT account, machine_id, session, model, until FROM leases WHERE until > ?",
-            (time.time() if now is None else now,),
+            (cur_t,),
+        ).fetchall()
+        active_global_res = db.execute(
+            "SELECT * FROM global_reservations WHERE state='active' AND expires_at > ?",
+            (cur_t,),
         ).fetchall()
         peers = [dict(r) for r in db.execute("SELECT * FROM sync_peers")]
+        cloud_devs = [dict(r) for r in db.execute("SELECT * FROM cloud_devices WHERE revoked_at IS NULL")]
+
+    cloud_st = get_sync_daemon_status(h, query_ipc=False)
 
     # Aggregate messages into totals, grouped breakdown, and time series
     totals = {
@@ -206,6 +305,8 @@ def compute_analytics(
     }
     groups: dict[str, dict[str, Any]] = {}
     series: dict[str, dict[str, Any]] = {}
+    raw_covered_rollup_keys: set[tuple[str, str, str, str]] = set()
+    distinct_machines: set[str] = set()
 
     def _new_bucket(label: str) -> dict[str, Any]:
         return {
@@ -226,6 +327,12 @@ def compute_analytics(
             "estimated_cache_savings_usd": 0.0,
         }
 
+    def _acct_label(account_col: Any, gid_col: Any) -> str:
+        gid = str(gid_col or "") or (prof_to_gid.get(str(account_col or ""), "") if account_col else "")
+        if gid and gid in gid_to_slug:
+            return gid_to_slug[gid]
+        return str(account_col or gid or "unknown")
+
     for r in msg_rows:
         inp = int(r["input"] or 0)
         out = int(r["output"] or 0)
@@ -236,11 +343,19 @@ def compute_analytics(
         thk = int(r["thinking"]) if r["thinking"] is not None else None
         tot = inp + out + cre + rds
         usd, sav = _row_cost(r)
+        r_mid = str(r["machine_id"] or "")
+        if r_mid:
+            distinct_machines.add(r_mid)
+        r_gid = str(r["global_account_id"] or "") or (prof_to_gid.get(str(r["account"] or ""), "") if r["account"] else "")
+        r_day = time.strftime("%Y-%m-%d", time.gmtime(float(r["at"] or 0.0)))
+        raw_covered_rollup_keys.add((r_day, r_gid, str(r["model"] or ""), r_mid))
 
         if group_by == "global":
             gkey = "global"
         elif group_by == "machine":
-            gkey = str(r["machine_id"] or "local")
+            gkey = r_mid or "local"
+        elif group_by == "account":
+            gkey = _acct_label(r["account"], r["global_account_id"])
         else:
             gkey = str(r[group_by] or "unknown")
 
@@ -266,6 +381,69 @@ def compute_analytics(
                 target["estimated_api_cost_usd"] += usd
             else:
                 target["unpriced_responses"] += 1
+            target["estimated_cache_savings_usd"] += sav
+
+    # Merge compacted daily rollups for historical days where raw messages were compacted away
+    rollups_used = 0
+    for rr in rollup_rows:
+        r_day = str(rr["day"] or "")
+        r_gid = str(rr["global_account_id"] or "")
+        r_mod = str(rr["model"] or "")
+        r_mid = str(rr["machine_id"] or "")
+        if (r_day, r_gid, r_mod, r_mid) in raw_covered_rollup_keys:
+            continue  # Raw messages already cover this bucket — never double-count!
+        rollups_used += 1
+        if r_mid:
+            distinct_machines.add(r_mid)
+        n_resp = int(rr["responses"] or 0)
+        inp = int(rr["input_tokens"] or 0)
+        out = int(rr["output_tokens"] or 0)
+        cre = int(rr["cache_creation"] or 0)
+        rds = int(rr["cache_read"] or 0)
+        c5 = int(rr["cache_5m"] or 0)
+        c1 = int(rr["cache_1h"] or 0)
+        thk = int(rr["thinking_tokens"] or 0)
+        tot = inp + out + cre + rds
+        usd = float(rr["cost_usd"] or 0.0)
+        sav = 0.0
+        pricing, _ = lookup_pricing(r_mod)
+        if pricing is not None and rds > 0:
+            sav = rds * pricing.input_per_m * (1.0 - pricing.cache_read_mult) / 1_000_000.0
+
+        if group_by == "global":
+            gkey = "global"
+        elif group_by == "machine":
+            gkey = r_mid or "local"
+        elif group_by == "account":
+            gkey = gid_to_slug.get(r_gid, r_gid or "unknown")
+        elif group_by == "model":
+            gkey = r_mod or "unknown"
+        elif group_by == "project":
+            gkey = str(rr["project_hash"] or "unknown")
+        else:
+            gkey = "compacted"
+
+        bkey = r_day[:7] if gran == "monthly" else (f"{r_day} 00:00" if gran == "hourly" else r_day)
+        for target in (totals, groups.setdefault(gkey, _new_bucket(gkey)), series.setdefault(bkey, _new_bucket(bkey))):
+            target["responses"] += n_resp
+            target["input_tokens"] += inp
+            target["output_tokens"] += out
+            target["cache_creation_tokens"] += cre
+            target["cache_5m_tokens"] += c5
+            target["cache_1h_tokens"] += c1
+            target["cache_read_tokens"] += rds
+            target["total_tokens"] += tot
+            if thk > 0:
+                target["thinking_tokens"] += thk
+                if "thinking_observed_responses" in target:
+                    target["thinking_observed_responses"] += n_resp
+                else:
+                    target["thinking_observed"] += n_resp
+            if usd > 0:
+                target["priced_responses"] += n_resp
+                target["estimated_api_cost_usd"] += usd
+            else:
+                target["unpriced_responses"] += n_resp
             target["estimated_cache_savings_usd"] += sav
 
     def _finalize_bucket(b: dict[str, Any]) -> dict[str, Any]:
@@ -296,7 +474,6 @@ def compute_analytics(
     by_class: dict[str, int] = {}
     continuity_counts: dict[str, int] = {}
     distinct_sessions: set[str] = set()
-    distinct_machines: set[str] = set()
 
     for e in ev_rows:
         oc = str(e["outcome"] or "")
@@ -357,7 +534,10 @@ def compute_analytics(
             "end_epoch": end,
             "granularity": gran,
         },
+        "scope": eff_scope,
         "group_by": group_by,
+        "machine_labels": machine_hostnames,
+        "rollups_merged": rollups_used,
         "coverage_utc_epoch": [cov[0], cov[1]] if cov else [None, None],
         "total_retained_messages": int(cov[2]) if cov else 0,
         "pricing": {
@@ -377,8 +557,9 @@ def compute_analytics(
             "by_class": by_class,
             "thinking_continuity": continuity_counts,
             "distinct_sessions": len(distinct_sessions),
-            "distinct_machines": max(1, len(distinct_machines)) if msg_rows or ev_rows else 0,
+            "distinct_machines": max(1, len(distinct_machines)) if (msg_rows or ev_rows or rollups_used) else 0,
             "active_leases": len(active_leases),
+            "active_global_reservations": len(active_global_res),
         },
         "latency_ms": {
             "ttfb_samples": len(ttfb_vals),
@@ -400,7 +581,16 @@ def compute_analytics(
             "recovery_ms_p50": _percentile(recovery_vals, 50),
             "recovery_ms_p95": _percentile(recovery_vals, 95),
         },
-        "sync_peers_count": len(peers),
+        "sync_peers_count": max(len(peers), len(cloud_devs)),
+        "cloud_sync": {
+            "configured": bool(cloud_st.get("configured")),
+            "connected": bool(cloud_st.get("connected")),
+            "stale": bool(cloud_st.get("configured") and not cloud_st.get("connected")),
+            "state": cloud_st.get("state"),
+            "last_sync_at": cloud_st.get("last_sync_at"),
+            "devices_connected": cloud_st.get("devices_connected", 0),
+            "devices_total": cloud_st.get("devices_total", 0),
+        },
     }
 
 
