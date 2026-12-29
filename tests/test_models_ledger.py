@@ -184,7 +184,7 @@ class TestLedgerMigrationAndRollback:
 
         assert v1_backup_path(h).is_file()
         ok, summary = db_integrity_check(h)
-        assert ok and "schema v2" in summary
+        assert ok and "schema v3" in summary
 
         # Hot backup works
         bak = backup_database(h, h / "hot.sqlite3")
