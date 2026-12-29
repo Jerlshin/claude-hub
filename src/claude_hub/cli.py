@@ -18,7 +18,9 @@ import time
 from typing import Any
 
 from claude_hub import __version__
+from claude_hub.analytics import VALID_GROUPS, VALID_RANGES, compute_analytics
 from claude_hub.auth import (
+    audit_all_accounts_auth,
     describe_auth_source,
     format_age,
     get_cached_probe,
@@ -42,6 +44,7 @@ from claude_hub.config import (
     build_default_registry,
     load_registry,
     registry_path,
+    resolve_account_name,
     save_registry,
     validate_account_name,
 )
@@ -57,9 +60,27 @@ from claude_hub.handoff import (
     parse_account_list,
     resolve_session,
 )
+from claude_hub.ledger import database
+from claude_hub.machine_sync import (
+    create_encrypted_backup,
+    init_machine_sync,
+    join_machine_sync,
+    pull_sync,
+    push_sync,
+    restore_encrypted_backup,
+    sync_now,
+    sync_status,
+)
 from claude_hub.notify import VALID_LEVELS as VALID_NOTIFY_LEVELS
 from claude_hub.notify import send_desktop_notification
-from claude_hub.paths import account_wrapper_path, bin_dir, resolve_home, shared_dir, short_path
+from claude_hub.paths import (
+    account_wrapper_path,
+    bin_dir,
+    machine_id,
+    resolve_home,
+    shared_dir,
+    short_path,
+)
 from claude_hub.router import (
     DEFAULT_DRAIN_TIMEOUT,
     clamp_threshold,
@@ -88,14 +109,21 @@ from claude_hub.ui import (
     Column,
     Theme,
     elide_path,
+    format_duration,
+    format_ms,
+    format_tokens,
+    format_usd,
+    horizontal_bar_chart,
     pad_cell,
     render_header,
     render_kv_panel,
     render_scale_ruler,
     render_table,
+    should_use_ascii,
     should_use_color,
     term_width,
     truncate_text,
+    vertical_bar_chart,
 )
 from claude_hub.usage import (
     VALID_ROUTING_POLICIES,
@@ -114,11 +142,15 @@ from claude_hub.usage import (
 RESUME_PICKER = "\x00claude-hub-resume-picker"
 
 # Subcommands whose unknown options are forwarded to Claude Code (everything after `--` always is)
-PASSTHROUGH_COMMANDS = ("pool", "station", "handoff", "switch", "reroute", "adopt", "bg-adopt")
+PASSTHROUGH_COMMANDS = ("run", "pool", "station", "handoff", "switch", "reroute", "adopt", "bg-adopt")
 
 
 def _make_theme(args: argparse.Namespace) -> Theme:
-    return Theme(color=should_use_color(getattr(args, "color", "auto")))
+    asc = "always" if getattr(args, "ascii", False) else "auto"
+    return Theme(
+        color=should_use_color(getattr(args, "color", "auto")),
+        ascii_mode=should_use_ascii(asc),
+    )
 
 
 def _compact_limit_msg(msg: str) -> str:
@@ -192,77 +224,68 @@ def render_help_overview(theme: Theme) -> str:
 
     lines = [
         f"{theme.bold('claude-hub')}  {theme.dim(f'v{__version__}')}  "
-        f"{theme.dim('— native Claude Code profiles and session recovery · macOS · Linux · Windows')}",
+        f"{theme.dim('— unified live multi-account Claude Code orchestrator')}",
         rule,
         "",
         section("USAGE"),
         f"  {theme.cyan('claude-hub')} {theme.dim('[--color auto|always|never]')} {theme.bold('<command>')} {theme.dim('[options]')}",
-        f"  {theme.cyan('claude-hub launch')} {theme.bold('<account>')} {theme.dim('[claude args…]')}"
-        f"     {theme.dim(f'(same as {wrapper})')}",
+        f"  {theme.cyan('claude-hub launch')} {theme.bold('<acct>')} {theme.dim('[args…]')}  {theme.dim('(same as ' + wrapper + ')')}",
         "",
-        section("DAILY"),
-        row("overview [--model NAME]", "", "Running sessions, outcomes and capacity"),
-        row("tui", "", "Interactive session and quota monitor"),
-        row("history [--period daily]", "", "Observed tokens and API estimates"),
-        row("observe --install", "", "Record native turn outcomes and usage"),
+        section("POOL, SWITCH & QUOTAS", "(live orchestration & analytics)"),
+        row("run / pool [-a a,b]", "claude-pool", "Launch live-routed Claude with auto-switch"),
+        row("tui [--tab NAME]", "", "Interactive 6-tab live dashboard"),
+        row("usage [--watch]", "claude-usage", "Fleet capacity, 5h/7d/Fable graph & forecast"),
+        row("stats [--range 7d]", "", "Token, cache, latency & cost analytics"),
+        row("overview [--model M]", "", "Compact snapshot of sessions & capacity"),
+        row("sessions [--all]", "claude-sessions", "Live FG/BG/routed (⚡) sessions & shells"),
+        row("switch [ID] --to <X>", "claude-switch", "Zero-restart live switch (or --unpin)"),
+        row("router [action]", "claude-router", "Live router: status, policy, dynamic-margin"),
         "",
-        section("SET UP"),
-        row("init [--install-shell]", "", "Discover profiles, build shared state & wrappers"),
-        row("add <name> [email]", "", "Create an account profile and its wrapper"),
-        row("token <account>", "", "Mint or store the account's 1-year setup-token (0600)"),
-        row("launch <acct> [args]", wrapper, "Run Claude Code as an account; args pass through"),
+        section("ACCOUNTS & AUTHENTICATION"),
+        row("init [--install-shell]", "", "Discover profiles, shared state & wrappers"),
+        row("accounts [--health]", "claude-accounts", "Accounts, auth lifecycle & quota status"),
+        row("add <name> [email]", "", "Provision an account profile and wrapper"),
+        row("token <account>", "", "Mint or store 1-year setup-token (0600)"),
+        row("alias [alias] [acct]", "", "Manage short account aliases"),
+        row("launch <acct> [args]", wrapper, "Run Claude as an account (--login|--direct)"),
+        row("statusline --install", "", "Show serving account & quota in status bar"),
+        row("observe --install", "", "Record native hook telemetry passively"),
         "",
-        section("POOL, SWITCH & QUOTAS", "(native admission at launch)"),
-        row("pool [-a a,b]", "claude-pool", "Choose an eligible starting profile"),
-        row("switch [ID] --to <X>", "claude-switch", "Local test router only"),
-        row("usage [--watch]", "claude-usage", "Fleet capacity, 5h/7d quota graph & recommendation"),
-        row("status [--probe]", "claude-accounts", "Accounts, auth source, live sessions & quota status"),
-        row("sessions [--all]", "claude-sessions", "Sessions, routing (⚡), running shells & monitors"),
-        row("router [action]", "claude-router", "Loopback router: status, restart, policy, notify"),
-        row("statusline --install", "", "Account & 5h/7d quota in Claude Code's status bar"),
-        "",
-        section("HAND OFF & STOP", "(for sessions that are stopped or not routed)"),
-        row("handoff [ID] --to <X>", "claude-handoff", "Live-switch if routed, else resume/fork elsewhere"),
-        row("adopt [ID] --to <X>", "claude-adopt", "Resume in another account's background daemon"),
-        row("stop <ID...>", "claude-stop", "Stop sessions by ID (protects running shells)"),
+        section("CROSS-MACHINE SYNC & RECOVERY"),
+        row("sync [init|join|now]", "", "Repair local links OR encrypted multi-PC sync"),
+        row("handoff [ID] --to <X>", "claude-handoff", "Live-switch if ⚡, else resume/fork"),
+        row("adopt [ID] --to <X>", "claude-adopt", "Resume in target account's BG daemon"),
+        row("stop <ID...>", "claude-stop", "Stop sessions safely (protects shells)"),
         "",
         section("MAINTENANCE"),
-        row("remove <name>", "", "Unregister an account (keeps its profile dir)"),
-        row("priority <name> <n>", "", "Fallback order for --to auto (lower = preferred)"),
-        row("sync", "", "Repair links, scratchpad, wrappers & shell loaders"),
-        row("doctor [--fix|--probe]", "", "Audit links, permissions, PATH, router & secrets"),
-        row("help [command]", "", "This overview, or full help for one command"),
+        row("config [set K V]", "", "View or edit persistent hub preferences"),
+        row("priority <name> <n>", "", "Fallback priority order (lower = preferred)"),
+        row("remove <name>", "", "Unregister an account (keeps profile dir)"),
+        row("doctor [--fix|--probe]", "", "Audit links, SQLite, auth, sync & router"),
+        row("help [command]", "", "This overview, or help for one command"),
         "",
         section("EXAMPLES"),
         "",
-        heading("1. First run"),
+        heading("1. First run & setup"),
         ex(f"claude-hub init --install-shell{shell_flag}", "discover profiles, hook your shell"),
         ex(reload_hint, "reload the shell"),
-        ex("claude-hub add work you@company.com", "add another account"),
-        ex("claude-hub token work", "1-year token (or: claude-work auth login)"),
+        ex("claude-hub token work", "1-year token (or: claude-work --login)"),
         "",
-        heading("2. Pool accounts at launch"),
-        ex("claude-pool -a work,backup --threshold 95", "admit below 95% including reserve"),
-        ex("claude-pool --resume 3e9e32c0", "resume or fork on an eligible profile"),
-        heading("3. Check progress"),
-        ex("claude-hub overview --model fable", "see profile and remaining options"),
-        ex("claude-hub history --period weekly", "retained observations"),
-        heading("4. Review admission settings"),
-        ex("claude-router threshold 96", "admission ceiling (50-99)"),
-        ex("claude-router policy smart", "smart | headroom | priority"),
+        heading("2. Pool accounts at launch & live-switch"),
+        ex("claude-hub run", "auto-select best account & auto-switch"),
+        ex("claude-pool -a work,backup --model opus", "restrict pool & model-aware start"),
+        ex("claude-switch latest --to backup", "switch serving account live (no restart)"),
         "",
-        heading("5. Sessions started with --direct, or already stopped"),
-        ex("claude-handoff 3e9e32c0 --to backup --fork", "keep the old window, continue on backup"),
-        ex("claude-handoff 3e9e32c0 --to backup --stop-source", "note running shells, stop, resume"),
-        ex("claude-adopt 3e9e32c0 --to backup", "resume in backup's background daemon"),
+        heading("3. Analytics, quotas & interactive TUI"),
+        ex("claude-hub tui", "6-tab interactive dashboard"),
+        ex("claude-hub stats --range month --by model", "monthly token, cache & latency report"),
+        ex("claude-usage --watch", "live fleet capacity & 5h/7d/Fable bars"),
         "",
-        heading("6. Launch flags (any claude-<acct> wrapper or claude-hub launch)"),
-        f"     {theme.dim('Permission bypass requires explicit --dangerously-skip-permissions or opt-in.')}",
-        ex("claude-work --safe-permissions", "keep permission prompts (also: claude-pool)"),
-        ex("claude-work --login", "interactive login instead of the 1-year token"),
-        ex("claude-work --direct", "bypass the router for this run"),
-        ex("claude-hub doctor --fix --probe", "repair the setup and check every account"),
+        heading("4. Encrypted multi-computer sync (macOS / Windows / Linux)"),
+        ex("claude-hub sync init ~/Sync/claude-hub", "create encrypted sync store (no secrets)"),
+        ex("claude-hub sync now", "pull peer stats & push local deltas"),
         "",
+        f"  {theme.dim('Bypass needs --dangerously-skip-permissions (--safe-permissions forces prompts).')}",
         theme.dim("Run `claude-hub help <command>` or `claude-hub <command> -h` for every option."),
         theme.dim("Docs & troubleshooting: https://github.com/Jerlshin/claude-hub"),
     ]
@@ -909,6 +932,35 @@ def _render_usage_once(
                 f"{r7}"
             )
 
+            # Optional Row 2b: model-scoped quota (e.g. Fable 7d_oi) when observed
+            scoped_fable = None
+            with contextlib.suppress(Exception), database(home, write=False) as db:
+                scoped_fable = db.execute(
+                    "SELECT pct, resets, status FROM windows WHERE account=? AND name='seven_day_fable'",
+                    (name,),
+                ).fetchone()
+            if scoped_fable and scoped_fable["pct"] is not None:
+                fpct = float(scoped_fable["pct"])
+                frej = scoped_fable["status"] == "rejected"
+                bf = theme.meter_bar(fpct, width=bar_w, rejected=frej, tone="magenta", track="·")
+                pf = _format_pct_cell(fpct, theme, rejected=frej)
+                rf = (
+                    theme.red_bold(f"cap hit · resets {format_countdown(scoped_fable['resets'])}")
+                    if frej
+                    else (
+                        theme.dim(f"resets {format_countdown(scoped_fable['resets'])}")
+                        if scoped_fable["resets"]
+                        else theme.dim("fable-scoped")
+                    )
+                )
+                print(
+                    f"{blank_left}"
+                    f"{pad_cell(theme.magenta('fb'), win_w)}  "
+                    f"{bf}  "
+                    f"{pad_cell(pf, used_w, 'right')}  "
+                    f"{rf}"
+                )
+
             # Optional Row 3: rolling trend sparkline when multi-point history exists
             pts5, rate5 = usage_trend_points(history, name, window="5h")
             pts7, rate7 = usage_trend_points(history, name, window="7d")
@@ -1094,6 +1146,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.probe or args.cli_probe:
         cli_probes = probe_accounts_concurrent(accounts, home=home)
 
+    auth_audits = (
+        {a.account: a for a in audit_all_accounts_auth(reg, home=home)[0]}
+        if getattr(args, "health", False)
+        else {}
+    )
+
     json_rows: list[dict[str, Any]] = []
     table_rows: list[tuple[list[str], list[str]]] = []
     has_cached_telemetry = False
@@ -1189,6 +1247,20 @@ def cmd_status(args: argparse.Namespace) -> int:
             color_fn = theme.red if status_code in ("REVOKED", "ERROR") else theme.yellow
             sublines.append(color_fn(status_note))
 
+        au = auth_audits.get(name)
+        if au:
+            bits = [f"health:{au.state}"]
+            if au.org_hash:
+                bits.append(f"org:{au.org_hash[:8]}")
+            if au.days_remaining is not None:
+                bits.append(f"exp:{au.days_remaining}d")
+            if au.state == "CONTAMINATED":
+                bits.append("CONTAMINATED")
+            if acc.get("aliases"):
+                bits.append(f"aliases:{','.join(acc['aliases'])}")
+            c_fn = theme.red if au.state in ("CONTAMINATED", "REVOKED", "EXPIRED", "INVALID") else theme.dim
+            sublines.append(c_fn(" · ".join(bits)))
+
         auth_cell = theme.green(auth_plain) if auth_kind == "1yr-token" else theme.dim(auth_plain)
 
         table_rows.append(
@@ -1210,6 +1282,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "name": name,
                 "command": acc["command"],
                 "email": acc.get("email", ""),
+                "aliases": acc.get("aliases") or [],
                 "priority": acc.get("priority", 99),
                 "auth_kind": auth_kind,
                 "token_expires": exp,
@@ -1219,6 +1292,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "note": status_note,
                 "usage": usage_res.to_dict() if usage_res else None,
                 "probe": probe_res.to_dict() if probe_res else None,
+                "auth_health": au.to_dict() if au else None,
             }
         )
 
@@ -1576,6 +1650,8 @@ def cmd_pool(args: argparse.Namespace) -> int:
     theme = _make_theme(args)
 
     extra = list(getattr(args, "extra", None) or [])
+    if getattr(args, "model", None) and "--model" not in extra:
+        extra = ["--model", str(args.model), *extra]
     resume_query = args.resume
     if resume_query == RESUME_PICKER:
         # Bare `--resume`: no ID to resolve, so let Claude Code show its own session picker
@@ -1588,14 +1664,25 @@ def cmd_pool(args: argparse.Namespace) -> int:
         raise ValueError("--wait must be between 0 and 86400 seconds")
     if args.threshold is not None and not 50 <= args.threshold <= 99:
         raise ValueError("--threshold must be between 50 and 99")
-    deadline = time.monotonic()+args.wait
+    deadline = time.monotonic() + args.wait
     delay = 1
     while True:
         try:
-            plan = build_pool_plan(reg,accounts_raw=args.accounts,resume_query=resume_query,
-                bg=args.bg,attach=args.attach,safe_permissions=args.safe_permissions,
-                threshold=args.threshold,policy=args.policy,probe=args.probe,extra=args.extra,
-                home=home,reserve=not args.dry_run)
+            plan = build_pool_plan(
+                reg,
+                accounts_raw=args.accounts,
+                resume_query=resume_query,
+                bg=args.bg,
+                attach=args.attach,
+                safe_permissions=args.safe_permissions,
+                direct=bool(getattr(args, "direct", False)),
+                threshold=args.threshold,
+                policy=args.policy,
+                probe=args.probe,
+                extra=args.extra,
+                home=home,
+                reserve=not args.dry_run,
+            )
             break
         except Unavailable as exc:
             args.probe = False
@@ -1625,10 +1712,15 @@ def cmd_pool(args: argparse.Namespace) -> int:
             if plan.safe_permissions
             else theme.yellow("bypass requested in environment") if os.environ.get("CLAUDE_HUB_SKIP_PERMISSIONS")=="1" else "Claude defaults"
         )
+        routing_str = (
+            theme.yellow("direct (--direct, no mid-session switch)")
+            if getattr(args, "direct", False)
+            else theme.green_bold(f"live-routed {theme.bolt} (base {plan.switch_threshold:g}% · {plan.policy})")
+        )
         items = [
             ("Pool", pool_str),
             ("Starting", f"{theme.green_bold(plan.initial_account)}  {theme.dim(f'({plan.selection_reason})')}"),
-            ("Admission", f"{plan.switch_threshold:g}% · {plan.policy} · native"),
+            ("Routing", routing_str),
             ("Permissions", perms_str),
             ("Workspace", short_path(plan.cwd, home)),
         ]
@@ -1767,8 +1859,33 @@ def cmd_switch(args: argparse.Namespace) -> int:
     reg = load_registry(home)
     theme = _make_theme(args)
 
+    if getattr(args, "unpin", False):
+        rst = get_router_status(home)
+        if not rst.get("running"):
+            raise RuntimeError("Local live router is not running (nothing to unpin).")
+        payload: dict[str, Any] = {"unpin": True, "to_account": "auto", "reason": "unpin"}
+        if args.all:
+            payload["all"] = True
+        else:
+            sess = resolve_session(reg, args.session, collect_sessions(reg, home=home, include_children=False))
+            payload["session_id"] = sess["session_id"]
+            if sess.get("route_slot"):
+                payload["slot"] = sess["route_slot"]
+        if args.dry_run:
+            if args.json:
+                print(json.dumps({"dry_run": True, "unpin": True, "payload": payload}, indent=2))
+            else:
+                print(f"{theme.dim('(dry-run)')} Would unpin {args.session} -> automatic scheduler selection.")
+            return 0
+        res = router_request(home, "POST", "/_hub/switch", payload, timeout=3.0)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"{theme.green_bold('✓')} Unpinned {theme.cyan_bold(args.session)} — router will schedule automatically.")
+        return 0
+
     if not args.to and not args.pool and args.threshold is None and not args.policy:
-        raise ValueError("Pass `--to <account|auto>` (or `--pool a,b`, `--threshold N`, `--policy ...`).")
+        raise ValueError("Pass `--to <account|auto>` (or `--unpin`, `--pool a,b`, `--threshold N`, `--policy ...`).")
     if not args.to:
         # Settings-only update: never auto-pick a new account and never fall back to a handoff
         return _switch_settings_only(args, home, reg, theme)
@@ -1919,19 +2036,15 @@ def cmd_router(args: argparse.Namespace) -> int:
     theme = _make_theme(args)
     action = getattr(args, "action", None) or "status"
     value = (getattr(args, "value", None) or "").strip()
-    if value and action not in ("failover", "threshold", "policy", "notify"):
+    if value and action not in ("failover", "threshold", "policy", "notify", "dynamic-margin"):
         raise ValueError(f"`claude-router {action}` takes no value (got '{value}')")
 
-    if action in ("start","ensure","restart","upgrade"):
-        current = get_router_status(home)
-        if not str(current.get("upstream","")).startswith("http://127.0.0.1:"):
-            raise RuntimeError("Subscription routing is disabled. Use native launch or handoff. Stop legacy routers when idle.")
     if action == "ensure":
         # Called by every routed launch. A router left running from an older claude-hub version is
-        # upgraded here, but only via zero-downtime handover, so streaming sessions never notice.
+        # upgraded here via zero-downtime handover so streaming sessions never notice.
         st = ensure_router_running(home, upgrade_stale=True)
         if st.get("stale"):
-            raise RuntimeError("Router is still outdated. Finish routed sessions and stop it when idle.")
+            raise RuntimeError("Router is still outdated. Run `claude-router upgrade` or stop it when idle.")
         if not getattr(args, "quiet", False):
             if args.json:
                 print(json.dumps(st, indent=2))
@@ -1954,13 +2067,13 @@ def cmd_router(args: argparse.Namespace) -> int:
         addr = f"127.0.0.1:{st['port']}"
         thresh_s = f"{int(round(float(st.get('switch_threshold', 96))))}%"
         pol_s = str(st.get("policy", "smart"))
+        dm_s = "dynamic" if st.get("dynamic_margin", True) else "static"
         print(
             f"{theme.green_bold('✓')} Local auth router running on {theme.cyan_bold(addr)} "
-            f"(pid {st['pid']}, failover {fo}, pre-switch {thresh_s}, policy {pol_s})"
+            f"(pid {st['pid']}, failover {fo}, pre-switch {thresh_s} [{dm_s}], policy {pol_s})"
         )
         if st.get("stale"):
             print(theme.yellow(f"  ! Already running v{st.get('version')} (this is v{__version__}): run `claude-router restart`."))
-        print(theme.dim("  Native profiles bypass the test router."))
         return 0
 
     if action == "stop":
@@ -2012,6 +2125,47 @@ def cmd_router(args: argparse.Namespace) -> int:
             return 0
         state_s = theme.green_bold("ON") if enabled else theme.yellow_bold("OFF")
         print(f"{theme.green_bold('✓')} Automatic proactive + 429/401 quota failover is now {state_s}.")
+        return 0
+
+    if action == "dynamic-margin":
+        val = value.lower()
+        if val not in ("on", "off", "true", "false", "1", "0"):
+            raise ValueError("Usage: `claude-router dynamic-margin on|off`")
+        enabled = val in ("on", "true", "1")
+        res = _router_set_settings(home, {"dynamic_margin": enabled})
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        state_s = theme.green_bold("ON") if enabled else theme.yellow_bold("OFF")
+        print(f"{theme.green_bold('✓')} Dynamic confidence/velocity safety margin is now {state_s}.")
+        return 0
+
+    if action == "circuits":
+        st = get_router_status(home)
+        circuits = st.get("circuits") or {}
+        if args.json:
+            print(json.dumps({"running": bool(st.get("running")), "circuits": circuits}, indent=2))
+            return 0
+        if not st.get("running"):
+            print(theme.dim("Local auth router is in standby (no circuit breakers active)."))
+            return 0
+        if not circuits:
+            print(f"{theme.green_bold('✓')} All account circuit breakers closed (healthy).")
+            return 0
+        rows_cb = [
+            (
+                [
+                    theme.bold(acct),
+                    theme.red_bold("OPEN") if cb.get("state") == "open" else theme.yellow(str(cb.get("state"))),
+                    str(cb.get("failures", 0)),
+                    str(cb.get("last_error") or "·"),
+                ],
+                [],
+            )
+            for acct, cb in sorted(circuits.items())
+        ]
+        for line in render_table(theme, [Column("ACCOUNT"), Column("STATE"), Column("FAILS", align="right"), Column("LAST ERROR", flex=True)], rows_cb):
+            print(line)
         return 0
 
     if action == "threshold":
@@ -2202,9 +2356,9 @@ def cmd_router(args: argparse.Namespace) -> int:
     else:
         print(theme.dim("  No live routed sessions connected yet."))
         if not st.get("running"):
-            print(theme.dim("  Native profile sessions do not require a router."))
+            print(theme.dim("  Router starts automatically when you run `claude-hub run` or `claude-<acct>`."))
         else:
-            print(theme.dim("  Native profiles bypass the test router."))
+            print(theme.dim("  Start a live-routed session with `claude-hub run` (or `claude-pool`)."))
     return 0
 
 
@@ -2370,33 +2524,456 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     return execute_handoff(plan, reg, home=home)
 
 
+def _read_passphrase(args: argparse.Namespace, *, confirm: bool = False, optional: bool = False) -> str | None:
+    """Safely read an encryption passphrase from stdin or hidden terminal prompt (never CLI args)."""
+    if getattr(args, "no_passphrase", False):
+        return None
+    if getattr(args, "passphrase_stdin", False):
+        val = sys.stdin.readline().rstrip("\r\n")
+        if not val and not optional:
+            raise ValueError("Empty passphrase received on stdin.")
+        return val or None
+    if getattr(args, "key_file", None):
+        return None
+    if not sys.stdin.isatty():
+        return None if optional else None
+    pw = getpass.getpass("Sync passphrase (leave blank for local random key): " if optional else "Sync passphrase: ")
+    if not pw:
+        return None
+    if confirm:
+        pw2 = getpass.getpass("Confirm sync passphrase: ")
+        if pw != pw2:
+            raise ValueError("Passphrases do not match.")
+    return pw
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    theme = _make_theme(args)
+    action = (getattr(args, "action", None) or "local").strip().lower()
+    target = getattr(args, "target", None)
+
+    if action == "local":
+        reg = load_registry(home)
+        for sd in {normalize_path(shared_dir(home)): shared_dir(home), normalize_path(reg["shared_dir"]): pathlib.Path(reg["shared_dir"])}.values():
+            _harden_shared_dir(sd)
+
+        report = sync_all(
+            reg,
+            home=home,
+            update_settings_env=not args.no_settings_env,
+            clone_legacy_tmp=args.clone_tmp,
+        )
+
+        if args.json:
+            print(json.dumps(report.to_dict(), indent=2))
+            return int(bool(report.skipped_accounts))
+
+        print(
+            f"{theme.green_bold('✓')} Synced {report.accounts_synced} accounts "
+            f"({len(reg['shared_subdirs'])} shared dirs, {report.links_created} links updated, "
+            f"{report.files_merged} files merged, {report.wrappers_written} wrappers, "
+            f"{len(report.shell_loaders)} shell loaders)."
+        )
+        for w in report.warnings:
+            print(f"  {theme.yellow('!')} {w}", file=sys.stderr)
+        return int(bool(report.skipped_accounts))
+
+    if action == "init":
+        if not target:
+            raise ValueError("Usage: `claude-hub sync init <sync-directory> [--backend folder|git]`")
+        pw = _read_passphrase(args, confirm=True, optional=True)
+        cfg = init_machine_sync(
+            target,
+            backend=args.backend,
+            passphrase=pw,
+            include_transcripts=bool(args.transcripts),
+            home=home,
+        )
+        if args.json:
+            print(json.dumps(cfg, indent=2))
+            return 0
+        print(f"{theme.green_bold('✓')} Initialized encrypted {cfg['backend']} sync at {short_path(cfg['target'], home)}")
+        print(f"  Machine ID : {theme.cyan_bold(cfg['machine_id'])}  ·  Key ID: {theme.dim(cfg['key_id'])}")
+        print(f"  Credentials: {theme.green('NEVER synced')} (local-only firewall enforced)")
+        print(theme.dim("  Join another machine with: `claude-hub sync join <same-sync-dir>`"))
+        return 0
+
+    if action == "join":
+        if not target:
+            raise ValueError("Usage: `claude-hub sync join <sync-directory> [--key-file PATH|--passphrase-stdin]`")
+        pw = _read_passphrase(args, confirm=False, optional=bool(args.key_file))
+        cfg = join_machine_sync(
+            target,
+            backend=args.backend,
+            passphrase=pw,
+            key_file=args.key_file,
+            include_transcripts=bool(args.transcripts),
+            home=home,
+        )
+        if args.json:
+            print(json.dumps(cfg, indent=2))
+            return 0
+        print(f"{theme.green_bold('✓')} Joined encrypted {cfg['backend']} sync at {short_path(cfg['target'], home)}")
+        print(f"  Machine ID : {theme.cyan_bold(cfg['machine_id'])}  ·  Key ID: {theme.dim(cfg['key_id'])}")
+        print(theme.dim("  Run `claude-hub sync now` to pull peer analytics and push local state."))
+        return 0
+
+    if action in ("push", "pull", "now"):
+        if action == "push":
+            rep = push_sync(home, force=bool(args.force))
+        elif action == "pull":
+            rep = pull_sync(home)
+        else:
+            rep = sync_now(home)
+        if args.json:
+            print(json.dumps(rep.to_dict(), indent=2))
+            return 0
+        print(
+            f"{theme.green_bold('✓')} Cross-machine sync ({action}) complete: "
+            f"pushed {rep.pushed_ops} op(s), pulled {rep.pulled_ops} op(s) from {rep.peers_seen} peer(s)"
+            + (f" ({rep.skipped_duplicates} duplicate(s) skipped)" if rep.skipped_duplicates else "")
+        )
+        if rep.transcripts_pushed or rep.transcripts_pulled or rep.transcript_conflicts:
+            print(
+                f"  Transcripts: +{rep.transcripts_pushed} pushed · +{rep.transcripts_pulled} pulled"
+                + (f" · {rep.transcript_conflicts} conflict copy(ies)" if rep.transcript_conflicts else "")
+            )
+        for w in rep.warnings:
+            print(f"  {theme.yellow('!')} {w}", file=sys.stderr)
+        return 0
+
+    if action in ("status", "peers"):
+        st = sync_status(home)
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        if not st.get("configured"):
+            print(f"Machine ID: {theme.cyan_bold(st['machine_id'])}")
+            print(theme.dim("Cross-machine sync is not configured. Run `claude-hub sync init <dir>` to enable."))
+            return 0
+        meta = [
+            ("Machine ID", theme.cyan_bold(st["machine_id"])),
+            ("Backend", f"{st['backend']}  →  {short_path(st['target'], home)}"),
+            ("Key ID", f"{st.get('key_id')}  ·  push seq #{st.get('push_seq', 0)}"),
+            ("Freshness", f"{format_duration(st.get('freshness_s'))} ago" if st.get("freshness_s") is not None else "never synced"),
+            ("Transcripts", "enabled (encrypted)" if st.get("include_transcripts") else "disabled (metadata/analytics only)"),
+        ]
+        for line in render_header(theme, "Cross-Machine Encrypted Sync", f"v{__version__}", meta=meta):
+            print(line)
+        peers = st.get("peers") or []
+        if not peers:
+            print(theme.dim("  No remote peers discovered yet."))
+        else:
+            rows_p = [
+                (
+                    [
+                        theme.bold(str(p.get("hostname") or p["machine_id"])),
+                        theme.dim(str(p["machine_id"])),
+                        str(p.get("platform") or "?"),
+                        f"#{p.get('last_pulled_seq', 0)}",
+                        f"{p.get('clock_skew_ms', 0):+.0f}ms",
+                        format_duration(time.time() - float(p["last_seen"])) + " ago" if p.get("last_seen") else "·",
+                    ],
+                    [],
+                )
+                for p in peers
+            ]
+            cols = [
+                Column("HOSTNAME"),
+                Column("MACHINE ID"),
+                Column("OS"),
+                Column("SEQ", align="right"),
+                Column("SKEW", align="right"),
+                Column("LAST SEEN", flex=True),
+            ]
+            for line in render_table(theme, cols, rows_p):
+                print(line)
+        return 0
+
+    if action == "backup":
+        if not target:
+            raise ValueError("Usage: `claude-hub sync backup <output-file.chbak> [--passphrase-stdin]`")
+        pw = _read_passphrase(args, confirm=True, optional=True)
+        out_p = create_encrypted_backup(target, passphrase=pw, home=home)
+        if args.json:
+            print(json.dumps({"backup": str(out_p)}, indent=2))
+            return 0
+        print(f"{theme.green_bold('✓')} Created encrypted credential-free backup -> {short_path(str(out_p), home)}")
+        return 0
+
+    if action == "restore":
+        if not target:
+            raise ValueError("Usage: `claude-hub sync restore <backup-file.chbak> [--passphrase-stdin]`")
+        pw = _read_passphrase(args, confirm=False, optional=True)
+        res = restore_encrypted_backup(target, passphrase=pw, home=home)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        print(
+            f"{theme.green_bold('✓')} Restored encrypted backup: "
+            f"{res['applied']} op(s) merged ({res['skipped']} duplicate(s) skipped)."
+        )
+        return 0
+
+    raise ValueError(
+        f"Unknown sync action '{action}'. Use: local, init, join, push, pull, now, status, peers, backup, restore."
+    )
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    theme = _make_theme(args)
+    data = compute_analytics(
+        home,
+        range_name=args.range,
+        from_date=args.from_date,
+        to_date=args.to_date,
+        group_by=args.by,
+        account_filter=args.account,
+        model_filter=args.model,
+        machine_filter=args.machine,
+    )
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    tot = data["totals"]
+    lat = data["latency_ms"]
+    reqs = data["requests"]
+    sw = data["switches"]
+    tw = term_width()
+
+    hit_s = f"{tot['cache_hit_rate_pct']:.1f}%" if tot.get("cache_hit_rate_pct") is not None else "·"
+    thk_s = format_tokens(tot["thinking_tokens"]) if tot["thinking_observed_responses"] else "n/a (not exposed)"
+    grp_note = f"(grouped by {data['group_by']})"
+    tok_break = (
+        f"(in {format_tokens(tot['input_tokens'])} · out {format_tokens(tot['output_tokens'])} · "
+        f"cache-w {format_tokens(tot['cache_creation_tokens'])} "
+        f"[5m:{format_tokens(tot['cache_5m_tokens'])} 1h:{format_tokens(tot['cache_1h_tokens'])}] · "
+        f"cache-r {format_tokens(tot['cache_read_tokens'])})"
+    )
+    sav_note = f"(est. savings {format_usd(tot['estimated_cache_savings_usd'])})"
+    price_note = f"(pricing {data['pricing']['version']}; API-equivalent estimate, NOT subscription charge)"
+    meta = [
+        ("Window", f"{theme.cyan_bold(data['range']['name'])}  {theme.dim(grp_note)}"),
+        ("Tokens", f"{theme.bold(format_tokens(tot['total_tokens']))} total  {theme.dim(tok_break)}"),
+        ("Cache & Thinking", f"hit {theme.cyan_bold(hit_s)}  {theme.dim(sav_note)}  ·  thinking {thk_s}"),
+        ("API Est. Cost", f"{theme.green_bold(format_usd(tot['estimated_api_cost_usd']))}  {theme.dim(price_note)}"),
+        (
+            "Latency & Rate",
+            f"TTFB p50 {format_ms(lat['ttfb_p50'])} / p95 {format_ms(lat['ttfb_p95'])} / p99 {format_ms(lat['ttfb_p99'])}  "
+            f"·  tok/s p50 {lat['throughput_tok_s_p50'] or '·'}  "
+            f"·  fail {reqs['failure_rate_pct']:.1f}% ({reqs['failed']}/{reqs['total']})  "
+            f"·  switches {sw['total']}",
+        ),
+    ]
+    for line in render_header(theme, "Claude Hub Usage Analytics", f"v{__version__}", meta=meta):
+        print(line)
+
+    metric = getattr(args, "metric", "tokens")
+    if not getattr(args, "no_chart", False) and data["time_series"]:
+        labels = [r["label"] for r in data["time_series"]]
+        if metric == "cost":
+            vals = [float(r["estimated_api_cost_usd"]) for r in data["time_series"]]
+            vfmt = format_usd
+            tone = "green"
+        elif metric == "requests":
+            vals = [float(r["responses"]) for r in data["time_series"]]
+            vfmt = lambda v: str(int(round(v)))  # noqa: E731
+            tone = "yellow"
+        else:
+            vals = [float(r["total_tokens"]) for r in data["time_series"]]
+            vfmt = format_tokens
+            tone = "cyan"
+        print(theme.bold(f"TIME SERIES ({data['range']['granularity']} · {metric})"))
+        for line in vertical_bar_chart(theme, labels, vals, height=7, width=min(tw - 2, 92), value_fmt=vfmt, tone=tone):
+            print(line)
+        print()
+
+    if data["breakdown"]:
+        if not getattr(args, "no_chart", False):
+            print(theme.bold(f"DISTRIBUTION BY {data['group_by'].upper()}"))
+            chart_items = []
+            for r in data["breakdown"][:12]:
+                if metric == "cost":
+                    chart_items.append((str(r["label"]), float(r["estimated_api_cost_usd"]), format_usd(r["estimated_api_cost_usd"])))
+                elif metric == "requests":
+                    chart_items.append((str(r["label"]), float(r["responses"]), f"{r['responses']} req"))
+                else:
+                    chart_items.append((str(r["label"]), float(r["total_tokens"]), format_tokens(r["total_tokens"])))
+            for line in horizontal_bar_chart(theme, chart_items, width=min(tw - 2, 92)):
+                print(line)
+            print()
+
+        rows_t = []
+        for r in data["breakdown"]:
+            ch = f"{r['cache_hit_rate_pct']:.0f}%" if r.get("cache_hit_rate_pct") is not None else "·"
+            rows_t.append(
+                (
+                    [
+                        theme.bold(str(r["label"])),
+                        str(r["responses"]),
+                        format_tokens(r["input_tokens"]),
+                        format_tokens(r["output_tokens"]),
+                        format_tokens(r["cache_creation_tokens"]),
+                        format_tokens(r["cache_read_tokens"]),
+                        ch,
+                        theme.green(format_usd(r["estimated_api_cost_usd"])),
+                    ],
+                    [],
+                )
+            )
+        cols = [
+            Column(data["group_by"].upper()),
+            Column("REQS", align="right"),
+            Column("INPUT", align="right"),
+            Column("OUTPUT", align="right"),
+            Column("CACHE-W", align="right"),
+            Column("CACHE-R", align="right"),
+            Column("HIT%", align="right"),
+            Column("API EST", align="right"),
+        ]
+        for line in render_table(theme, cols, rows_t):
+            print(line)
+    else:
+        print(theme.dim("  No token observations recorded in this range."))
+    return 0
+
+
+def cmd_alias(args: argparse.Namespace) -> int:
     home = resolve_home()
     reg = load_registry(home)
     theme = _make_theme(args)
-    for sd in {normalize_path(shared_dir(home)): shared_dir(home), normalize_path(reg["shared_dir"]): pathlib.Path(reg["shared_dir"])}.values():
-        _harden_shared_dir(sd)
 
-    report = sync_all(
-        reg,
-        home=home,
-        update_settings_env=not args.no_settings_env,
-        clone_legacy_tmp=args.clone_tmp,
-    )
+    if args.remove:
+        target_al = args.remove.strip().lower()
+        found = False
+        for acc in reg.get("accounts", []):
+            als = [a for a in (acc.get("aliases") or []) if a.lower() != target_al]
+            if len(als) != len(acc.get("aliases") or []):
+                acc["aliases"] = als
+                found = True
+        if not found:
+            raise ValueError(f"Alias '{target_al}' not found.")
+        save_registry(reg, home=home)
+        if args.json:
+            print(json.dumps({"removed": target_al}, indent=2))
+        else:
+            print(f"{theme.green_bold('✓')} Removed alias {theme.bold(target_al)}")
+        return 0
 
+    if not args.alias_name and not args.account:
+        mapping: dict[str, str] = {}
+        for acc in reg.get("accounts", []):
+            for al in acc.get("aliases") or []:
+                mapping[str(al)] = str(acc["name"])
+        if args.json:
+            print(json.dumps(mapping, indent=2))
+            return 0
+        if not mapping:
+            print(theme.dim("No account aliases configured. Add one with `claude-hub alias <alias> <account>`."))
+            return 0
+        for al, acct in sorted(mapping.items()):
+            print(f"  {theme.cyan_bold(al)}  {theme.dim(theme.arrow)}  {theme.bold(acct)}")
+        return 0
+
+    if not args.alias_name or not args.account:
+        raise ValueError("Usage: `claude-hub alias <alias> <account>` (or `claude-hub alias` to list)")
+
+    al_name = validate_account_name(args.alias_name)
+    acct_name = resolve_account_name(reg, args.account)
+    if acct_name is None:
+        raise ValueError(f"Unknown account '{args.account}'.")
+    if al_name in account_map(reg):
+        raise ValueError(f"Cannot use '{al_name}' as an alias because it is already an account name.")
+
+    for acc in reg["accounts"]:
+        existing = [a for a in (acc.get("aliases") or []) if a.lower() != al_name]
+        if acc["name"] == acct_name:
+            existing.append(al_name)
+        acc["aliases"] = sorted(set(existing))
+    save_registry(reg, home=home)
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2))
-        return int(bool(report.skipped_accounts))
+        print(json.dumps({"alias": al_name, "account": acct_name}, indent=2))
+    else:
+        print(f"{theme.green_bold('✓')} Alias {theme.cyan_bold(al_name)} {theme.dim(theme.arrow)} {theme.bold(acct_name)}")
+    return 0
 
-    print(
-        f"{theme.green_bold('✓')} Synced {report.accounts_synced} accounts "
-        f"({len(reg['shared_subdirs'])} shared dirs, {report.links_created} links updated, "
-        f"{report.files_merged} files merged, {report.wrappers_written} wrappers, "
-        f"{len(report.shell_loaders)} shell loaders)."
-    )
-    for w in report.warnings:
-        print(f"  {theme.yellow('!')} {w}", file=sys.stderr)
-    return int(bool(report.skipped_accounts))
+
+def cmd_config(args: argparse.Namespace) -> int:
+    home = resolve_home()
+    theme = _make_theme(args)
+    action = (getattr(args, "action", None) or "show").strip().lower()
+    rcfg = load_router_config(home)
+    editable_keys = ("policy", "switch_threshold", "dynamic_margin", "auto_failover", "notify")
+
+    if action == "show":
+        payload = {
+            "machine_id": machine_id(home),
+            "policy": rcfg.get("policy", "smart"),
+            "switch_threshold": rcfg.get("switch_threshold", 96.0),
+            "dynamic_margin": bool(rcfg.get("dynamic_margin", True)),
+            "auto_failover": bool(rcfg.get("auto_failover", True)),
+            "notify": rcfg.get("notify", "important"),
+            "sync_configured": bool(sync_status(home).get("configured")),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        for line in render_kv_panel(
+            theme,
+            "Claude Hub Configuration",
+            [(k, str(v)) for k, v in payload.items()],
+        ):
+            print(line)
+        return 0
+
+    if action == "get":
+        k = (args.key or "").strip()
+        if not k:
+            raise ValueError(f"Usage: `claude-hub config get <key>` ({', '.join(editable_keys)})")
+        if k not in rcfg:
+            raise ValueError(f"Unknown config key '{k}'. Keys: {', '.join(editable_keys)}")
+        val = rcfg[k]
+        if args.json:
+            print(json.dumps({k: val}, indent=2))
+        else:
+            print(val)
+        return 0
+
+    if action == "set":
+        k = (args.key or "").strip()
+        v = (args.value or "").strip()
+        if not k or not v:
+            raise ValueError(f"Usage: `claude-hub config set <key> <value>` ({', '.join(editable_keys)})")
+        if k == "policy":
+            if v.lower() not in VALID_ROUTING_POLICIES:
+                raise ValueError(f"Invalid policy '{v}'. Choose: {', '.join(VALID_ROUTING_POLICIES)}")
+            parsed: Any = v.lower()
+        elif k == "switch_threshold":
+            num = float(v.rstrip("%"))
+            if not 50.0 <= num <= 99.0:
+                raise ValueError("switch_threshold must be between 50 and 99.")
+            parsed = clamp_threshold(num)
+        elif k in ("dynamic_margin", "auto_failover"):
+            if v.lower() not in ("on", "off", "true", "false", "1", "0"):
+                raise ValueError(f"{k} must be on|off (or true|false)")
+            parsed = v.lower() in ("on", "true", "1")
+        elif k == "notify":
+            if v.lower() not in VALID_NOTIFY_LEVELS:
+                raise ValueError(f"Invalid notify level '{v}'. Choose: {', '.join(VALID_NOTIFY_LEVELS)}")
+            parsed = v.lower()
+        else:
+            raise ValueError(f"Unknown config key '{k}'. Editable keys: {', '.join(editable_keys)}")
+        res = _router_set_settings(home, {k: parsed})
+        if args.json:
+            print(json.dumps({"key": k, "value": parsed, "result": res}, indent=2))
+        else:
+            print(f"{theme.green_bold('✓')} Set {theme.cyan_bold(k)} = {theme.bold(str(parsed))}")
+        return 0
+
+    raise ValueError(f"Unknown config action '{action}'. Use: show, get, set.")
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -2680,16 +3257,56 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         from claude_hub.monitor import command
         return command(args)
 
-    for name in ("overview","tui","history"):
-        view = _add_sub(name,help="Local session, capacity and activity observations")
-        view.add_argument("--json",action="store_true")
+    for name in ("overview", "tui", "history"):
+        view = _add_sub(name, help="Local session, capacity and activity observations")
+        view.add_argument("--json", action="store_true")
         if name != "history":
-            view.add_argument("--model",default="",help="Check admission for this model")
+            view.add_argument("--model", default="", help="Check admission for this model")
         else:
-            view.add_argument("--group",choices=["account","session","project","model"],default="account")
+            view.add_argument("--group", choices=["account", "session", "project", "model"], default="account")
         if name != "overview":
-            view.add_argument("--period",choices=["daily","weekly","monthly","yearly"],default="daily")
+            view.add_argument("--period", choices=["daily", "weekly", "monthly", "yearly"], default="daily")
+        if name == "tui":
+            view.add_argument(
+                "--tab",
+                default="overview",
+                help="Initial TUI tab (overview, accounts, sessions, analytics, timeline, sync)",
+            )
+            view.add_argument("--range", choices=list(VALID_RANGES), default="7d", help="Initial analytics time range")
+            view.add_argument("--interval", type=float, default=5.0, help="Auto-refresh interval in seconds (2..60)")
+            view.add_argument("--ascii", action="store_true", help="Use pure ASCII glyphs instead of Unicode box drawing")
         view.set_defaults(func=monitor)
+
+    # stats (comprehensive persistent analytics)
+    p_an = _add_sub(
+        "stats",
+        aliases=("analytics",),
+        help="Comprehensive persistent token, cache, latency, switch & API-equivalent cost analytics",
+        description=(
+            "Query durable SQLite usage records across arbitrary time windows and grouping dimensions,\n"
+            "rendering time-series charts, distribution bars, prompt-cache hit rates & savings,\n"
+            "TTFB/total latency percentiles, streaming throughput, and API-equivalent cost estimates."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-hub stats                                 # Last 7 days by account\n"
+            "  claude-hub stats --range today --by model        # Today broken down by model\n"
+            "  claude-hub stats --range month --metric cost     # Monthly API-equivalent cost chart\n"
+            "  claude-hub stats --from 2026-12-01 --to 2026-12-29 --by project --json"
+        ),
+    )
+    p_an.add_argument("--range", choices=list(VALID_RANGES), default="7d", help="Time window (default: 7d)")
+    p_an.add_argument("--from", dest="from_date", default=None, metavar="YYYY-MM-DD", help="Custom UTC start date (inclusive)")
+    p_an.add_argument("--to", dest="to_date", default=None, metavar="YYYY-MM-DD", help="Custom UTC end date (inclusive)")
+    p_an.add_argument("--by", "--group", dest="by", choices=list(VALID_GROUPS), default="account", help="Grouping dimension (default: account)")
+    p_an.add_argument("--account", default=None, help="Filter to a single account")
+    p_an.add_argument("--model", default=None, help="Filter by model substring (e.g. opus, fable)")
+    p_an.add_argument("--machine", default=None, help="Filter to a specific synced machine ID")
+    p_an.add_argument("--metric", choices=["tokens", "cost", "requests"], default="tokens", help="Chart metric (default: tokens)")
+    p_an.add_argument("--no-chart", action="store_true", help="Show summary table only (skip ASCII/Unicode charts)")
+    p_an.add_argument("--ascii", action="store_true", help="Render charts using pure ASCII characters")
+    p_an.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_an.set_defaults(func=cmd_stats)
 
     def observe(args):
         from claude_hub.capture import capture, install
@@ -2745,16 +3362,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_in.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_in.set_defaults(func=cmd_init)
 
-    # status
+    # status / accounts
     p_st = _add_sub(
         "status",
         aliases=("accounts",),
         help="Show all accounts, auth methods, live sessions, router, and quota status",
-        description="Display every configured Claude Code account, auth source, live session count, local router status, and cached or live 5h/7d quotas.",
-        epilog="Examples:\n  claude-accounts\n  claude-accounts --probe\n  claude-accounts --json",
+        description="Display every configured Claude Code account, auth source, live session count, local router status, auth lifecycle health, and cached or live 5h/7d quotas.",
+        epilog="Examples:\n  claude-accounts\n  claude-accounts --health\n  claude-accounts --probe\n  claude-accounts --json",
     )
     p_st.add_argument("--probe", action="store_true", help="Run native prompts (spends quota)")
     p_st.add_argument("--cli-probe", action="store_true", help="Alias for --probe (spends quota)")
+    p_st.add_argument("--health", action="store_true", help="Audit credential expiry, org isolation & cross-account contamination")
     p_st.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_st.set_defaults(func=cmd_status)
 
@@ -2827,14 +3445,23 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_se.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_se.set_defaults(func=cmd_sessions)
 
-    # pool (unified multi-account station!)
+    # pool / run (unified multi-account live-switching station!)
     p_pl = _add_sub(
         "pool",
-        aliases=("station",),
-        help="Choose a native profile before launching Claude Code",
-        description="Choose a profile once. Default admission ceiling is 96 percent including reserve. "
-                    "Use --threshold 99 to accept less runway. No subscription proxy or replay.",
-        epilog="Example: claude-hub pool -a work,backup --wait 7200 -- --model opus",
+        aliases=("run", "station"),
+        help="Launch live-routed Claude Code with automatic mid-session account switching",
+        description=(
+            "Select the optimal account using the dynamic quota-aware scheduler and launch Claude Code\n"
+            "through the local loopback router for zero-restart request-boundary account switching.\n"
+            "Pass --direct to bypass live routing for a single run."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  claude-hub run\n"
+            "  claude-hub pool -a work,backup --model opus\n"
+            "  claude-hub pool --resume 3e9e32c0 --wait 3600\n"
+            "  claude-hub run --direct -- --model sonnet"
+        ),
     )
     p_pl.add_argument(
         "-a",
@@ -2851,8 +3478,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         metavar="ID",
         help="Resume an existing session ID inside the unified pool (no ID: Claude Code's session picker)",
     )
-    p_pl.add_argument("--wait", type=int,default=0,metavar="SECONDS",help="Wait for known resets before launch (0..86400)")
-    p_pl.add_argument("--threshold", type=float, default=None, help="Admission ceiling in percent including reserve (50-99, default 96)")
+    p_pl.add_argument("--model", default=None, help="Target Claude model for model-aware initial scheduling (also forwarded)")
+    p_pl.add_argument("--direct", action="store_true", help="Bypass the local live router for this run")
+    p_pl.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="Wait for known resets before launch (0..86400)")
+    p_pl.add_argument("--threshold", type=float, default=None, help="Base quota ceiling in percent (50-99, default 96)")
     p_pl.add_argument(
         "--policy",
         choices=list(VALID_ROUTING_POLICIES),
@@ -2871,10 +3500,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sw = _add_sub(
         "switch",
         aliases=("reroute",),
-        help="Change local test routes or plan a native handoff",
-        description="Only the local test router can change a pin with no restart. A pin is not proof "
-                    "of service. Native Claude Code needs handoff or fork. Use --fallback-handoff "
-                    "with --to to request this explicitly.",
+        help="Switch a live-routed session's serving account in place (no restart)",
+        description=(
+            "Switch a live-routed Claude Code session to another account at the next request boundary\n"
+            "with no restart and without disturbing running shells/monitors. Use --unpin to return\n"
+            "a pinned session to automatic scheduler selection, or --fallback-handoff for direct sessions."
+        ),
     )
     p_sw.add_argument("session", nargs="?", default="latest", help="Session UUID, 8-char ID, slot ID, or 'latest'")
     p_sw.add_argument(
@@ -2883,6 +3514,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         help="Target account name (or 'auto' for smart expiry-aware selection); without it, "
         "--pool/--threshold/--policy only update settings and the account stays the same",
     )
+    p_sw.add_argument("--unpin", action="store_true", help="Clear manual account pin and return session to automatic scheduling")
     p_sw.add_argument("--pool", action="append", help="Update this session's auto-rotation pool (comma-separated, e.g. work,backup)")
     p_sw.add_argument("--threshold", type=float, default=None, help="Update this session's proactive switch threshold %% (50-99)")
     p_sw.add_argument("--policy", choices=list(VALID_ROUTING_POLICIES), default=None, help="Update this session's scheduling policy")
@@ -2901,21 +3533,21 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     # router (local loopback auth-routing daemon)
     p_rt = _add_sub(
         "router",
-        help="Manage the local loopback auth router (status, start, stop, restart, upgrade, failover, threshold, policy, notify, logs)",
-        description="Manage the 127.0.0.1 loopback test router and native admission policy and threshold. "
-                    "Subscription profiles use Claude Code directly.",
+        help="Manage the local live auth router (status, start, stop, restart, upgrade, failover, threshold, dynamic-margin, policy, circuits, notify, logs)",
+        description=(
+            "Manage the 127.0.0.1 loopback live auth router, zero-downtime handover upgrades,\n"
+            "proactive switching policy, dynamic safety margins, and circuit breaker diagnostics."
+        ),
         epilog=(
             "Examples:\n"
             "  claude-router                                # Show status, threshold, policy & live slots\n"
-            "  claude-router start                          # Start local router daemon in background\n"
-            "  claude-router threshold 96                   # Native launch ceiling (50-99, default 96)\n"
+            "  claude-router start                          # Start local live router daemon\n"
+            "  claude-router threshold 96                   # Base ceiling (50-99, default 96)\n"
+            "  claude-router dynamic-margin on              # Dynamic confidence/velocity margins\n"
             "  claude-router policy smart                   # smart (expiry-first) | headroom | priority\n"
-            "  claude-router failover on                    # Enable proactive + HTTP 429/401 failover\n"
-            "  claude-router failover off                   # Require manual `claude-switch` only\n"
-            "  claude-router restart                        # Load new code; zero-downtime handover when supported\n"
-            "  claude-router upgrade                        # Restart only if the running router is outdated\n"
-            "  claude-router notify important               # Desktop alerts: off | important | all | test\n"
-            "  claude-router logs --lines 50                # Show recent switch & failover log entries"
+            "  claude-router circuits                       # Inspect per-account circuit breakers\n"
+            "  claude-router restart                        # Zero-downtime handover reload\n"
+            "  claude-router logs --lines 50                # Show recent switch & failover logs"
         ),
     )
     p_rt.add_argument(
@@ -2932,7 +3564,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             "ensure",
             "failover",
             "threshold",
+            "dynamic-margin",
             "policy",
+            "circuits",
             "notify",
             "logs",
         ],
@@ -2942,7 +3576,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "value",
         nargs="?",
         default=None,
-        help="Value for `failover` (on|off), `threshold` (50-99), `policy` (smart|headroom|priority) "
+        help="Value for `failover`/`dynamic-margin` (on|off), `threshold` (50-99), `policy` (smart|headroom|priority) "
         "or `notify` (off|important|all|test)",
     )
     p_rt.add_argument("--port", type=int, default=None, help="Bind port on 127.0.0.1 (default: 17842)")
@@ -3069,22 +3703,85 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p_sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sp.set_defaults(func=cmd_stop)
 
-    # sync
+    # sync (local profile links + encrypted cross-machine sync)
     p_sy = _add_sub(
         "sync",
-        help="Repair shared-state links, the persistent scratchpad, wrappers and shell loaders",
+        help="Repair local shared-state links OR synchronize encrypted analytics across computers",
         description=(
-            "Idempotently re-link every profile to ~/.claude-shared (symlinks; junctions/hard links on\n"
-            "Windows without Developer Mode), fix scratchpad ownership and permissions, set\n"
-            "CLAUDE_CODE_TMPDIR in each profile's settings.json, and regenerate wrappers and the\n"
-            "fish/zsh/bash/PowerShell loaders. Run it after Claude Code updates or manual edits."
+            "Without arguments (`claude-hub sync` or `claude-hub sync local`): idempotently re-link\n"
+            "every local profile to ~/.claude-shared and refresh wrappers & shell loaders.\n"
+            "\n"
+            "With a cross-machine action (`init`, `join`, `push`, `pull`, `now`, `status`, `peers`,\n"
+            "`backup`, `restore`): synchronize AES-256-GCM encrypted quota/usage analytics across\n"
+            "macOS, Windows, and Linux via a synced folder or private Git repository (OAuth tokens\n"
+            "and local PIDs are strictly firewalled and never synchronized)."
         ),
-        epilog="Examples:\n  claude-hub sync\n  claude-hub sync --json",
+        epilog=(
+            "Examples:\n"
+            "  claude-hub sync                                          # Repair local profile links\n"
+            "  claude-hub sync init ~/Sync/claude-hub --backend folder  # Initialize encrypted sync\n"
+            "  claude-hub sync join ~/Sync/claude-hub                   # Join from another machine\n"
+            "  claude-hub sync now                                      # Pull peer deltas & push local\n"
+            "  claude-hub sync status                                   # Show peers, freshness & skew\n"
+            "  claude-hub sync backup ~/claude-hub-backup.chbak         # Encrypted analytics backup\n"
+            "  claude-hub sync restore ~/claude-hub-backup.chbak        # Restore backup idempotently"
+        ),
     )
-    p_sy.add_argument("--no-settings-env", action="store_true", help="Skip setting CLAUDE_CODE_TMPDIR in settings.json")
-    p_sy.add_argument("--clone-tmp", action="store_true", help="Also copy missing scratchpad files from the OS temp dir (/tmp/claude-<uid> or %%TEMP%%)")
+    p_sy.add_argument(
+        "action",
+        nargs="?",
+        default="local",
+        choices=["local", "init", "join", "push", "pull", "now", "status", "peers", "backup", "restore"],
+        help="Sync action (default: local profile link sync)",
+    )
+    p_sy.add_argument("target", nargs="?", default=None, help="Sync directory (for init/join) or file path (for backup/restore)")
+    p_sy.add_argument("--backend", choices=["folder", "git"], default="folder", help="Cross-machine sync backend (default: folder)")
+    p_sy.add_argument("--passphrase-stdin", action="store_true", help="Read encryption passphrase from stdin (non-interactive)")
+    p_sy.add_argument("--no-passphrase", action="store_true", help="Use machine-local random 256-bit key instead of passphrase")
+    p_sy.add_argument("--key-file", default=None, help="Base64 256-bit key file (0600) for `sync join`")
+    p_sy.add_argument("--transcripts", action="store_true", help="Opt-in: also sync encrypted session transcripts (conflict-safe)")
+    p_sy.add_argument("--force", action="store_true", help="Force writing a push segment even with 0 new ops")
+    p_sy.add_argument("--no-settings-env", action="store_true", help="(local) Skip setting CLAUDE_CODE_TMPDIR in settings.json")
+    p_sy.add_argument("--clone-tmp", action="store_true", help="(local) Copy missing scratchpad files from OS temp dir")
     p_sy.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sy.set_defaults(func=cmd_sync)
+
+    # alias
+    p_al = _add_sub(
+        "alias",
+        help="Manage short aliases for accounts",
+        description="Assign, list, or remove short aliases for configured Claude accounts.",
+        epilog=(
+            "Examples:\n"
+            "  claude-hub alias                     # List all aliases\n"
+            "  claude-hub alias main default        # Map 'main' -> 'default'\n"
+            "  claude-hub alias --remove main       # Remove alias 'main'"
+        ),
+    )
+    p_al.add_argument("alias_name", nargs="?", default=None, help="Alias name to assign")
+    p_al.add_argument("account", nargs="?", default=None, help="Target account name")
+    p_al.add_argument("--remove", default=None, metavar="ALIAS", help="Remove an existing alias")
+    p_al.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_al.set_defaults(func=cmd_alias)
+
+    # config
+    p_cf = _add_sub(
+        "config",
+        help="Inspect or update persistent Claude Hub & scheduler preferences",
+        description="Show, read, or update persistent scheduler and router configuration.",
+        epilog=(
+            "Examples:\n"
+            "  claude-hub config\n"
+            "  claude-hub config set policy smart\n"
+            "  claude-hub config set dynamic_margin on\n"
+            "  claude-hub config get switch_threshold"
+        ),
+    )
+    p_cf.add_argument("action", nargs="?", default="show", choices=["show", "get", "set"], help="Action (default: show)")
+    p_cf.add_argument("key", nargs="?", default=None, help="Config key (policy, switch_threshold, dynamic_margin, auto_failover, notify)")
+    p_cf.add_argument("value", nargs="?", default=None, help="Value to set")
+    p_cf.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_cf.set_defaults(func=cmd_config)
 
     # add
     p_add = _add_sub(

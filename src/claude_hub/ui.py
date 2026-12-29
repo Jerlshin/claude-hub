@@ -8,6 +8,7 @@ import shutil
 import sys
 import unicodedata
 from dataclasses import dataclass
+from typing import Any
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -118,9 +119,9 @@ def truncate_ansi(text: str, max_width: int, *, ellipsis: str = "…") -> str:
     return "".join(out) + ellipsis + "\x1b[0m"
 
 
-def fit_lines(lines: list[str], max_width: int) -> list[str]:
+def fit_lines(lines: list[str], max_width: int, *, ellipsis: str = "…") -> list[str]:
     """Truncate every (possibly styled) line to ``max_width`` visible columns."""
-    return [truncate_ansi(ln, max_width) if display_width(ln) > max_width else ln for ln in lines]
+    return [truncate_ansi(ln, max_width, ellipsis=ellipsis) if display_width(ln) > max_width else ln for ln in lines]
 
 
 def elide_path(path_str: str, max_width: int) -> str:
@@ -157,16 +158,111 @@ def pad_cell(text: str, width: int, align: str = "left") -> str:
     return text + (" " * pad)
 
 
+def should_use_ascii(mode: str = "auto", stream: object | None = None) -> bool:
+    """Return True when Unicode box-drawing/block glyphs should fall back to pure ASCII."""
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    if os.environ.get("CLAUDE_HUB_ASCII", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    target = stream if stream is not None else sys.stdout
+    enc = (getattr(target, "encoding", "") or "").lower().replace("-", "")
+    return bool(enc and enc not in ("utf8", "utf16", "utf32", "utf8sig"))
+
+
+def format_tokens(n: int | float | None) -> str:
+    """Compact human-readable token count (e.g. ``1.24M``, ``45.2K``, ``820``)."""
+    if n is None:
+        return "·"
+    val = float(n)
+    if val >= 1_000_000_000:
+        return f"{val / 1_000_000_000:.2f}B"
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.2f}M"
+    if val >= 10_000:
+        return f"{val / 1_000:.1f}K"
+    if val >= 1_000:
+        return f"{val / 1_000:.2f}K"
+    return f"{int(round(val))}"
+
+
+def format_usd(v: float | None) -> str:
+    """Compact API-equivalent USD estimate string."""
+    if v is None:
+        return "·"
+    val = float(v)
+    if val == 0.0:
+        return "$0.00"
+    if val < 0.01:
+        return f"${val:.4f}"
+    if val < 100.0:
+        return f"${val:.2f}"
+    return f"${val:,.1f}"
+
+
+def format_ms(v: float | None) -> str:
+    """Format milliseconds cleanly as ``340ms`` or ``2.4s``."""
+    if v is None:
+        return "·"
+    val = float(v)
+    if val < 1000.0:
+        return f"{int(round(val))}ms"
+    return f"{val / 1000.0:.2f}s"
+
+
+def format_duration(seconds: float | None) -> str:
+    """Format a positive duration in seconds into compact ``2d 4h`` / ``3h 15m`` / ``42m``."""
+    if seconds is None:
+        return "·"
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{s:02d}s" if mins < 10 and s else f"{mins}m"
+    hrs, m = divmod(mins, 60)
+    if hrs < 48:
+        return f"{hrs}h{m:02d}m" if m else f"{hrs}h"
+    days, h = divmod(hrs, 24)
+    return f"{days}d{h}h" if h else f"{days}d"
+
+
 def term_width(default: int = 112) -> int:
     cols = shutil.get_terminal_size((default, 24)).columns
-    return max(60, cols)
+    return max(40, cols)
 
 
 class Theme:
     """Minimal, crisp ANSI palette modeled after modern developer CLIs (gh / uv / cargo)."""
 
-    def __init__(self, color: bool = True) -> None:
+    def __init__(self, color: bool = True, *, ascii_mode: bool = False) -> None:
         self.color = color
+        self.ascii_mode = ascii_mode
+
+    @property
+    def hrule(self) -> str:
+        return "-" if self.ascii_mode else "─"
+
+    @property
+    def vbar(self) -> str:
+        return "|" if self.ascii_mode else "│"
+
+    @property
+    def dot(self) -> str:
+        return "." if self.ascii_mode else "·"
+
+    @property
+    def arrow(self) -> str:
+        return "->" if self.ascii_mode else "→"
+
+    @property
+    def bolt(self) -> str:
+        return "*" if self.ascii_mode else "⚡"
+
+    @property
+    def star(self) -> str:
+        return "*" if self.ascii_mode else "★"
 
     def _s(self, code: str, text: str) -> str:
         if not self.color or not text:
@@ -209,20 +305,28 @@ class Theme:
     def magenta(self, text: str) -> str:
         return self._s("35", text)
 
+    def reverse(self, text: str) -> str:
+        return self._s("7", text)
+
     def badge_ok(self, label: str = "OK") -> str:
-        return self.green_bold(f"● {label}")
+        sym = "+" if self.ascii_mode else "●"
+        return self.green_bold(f"{sym} {label}")
 
     def badge_warn(self, label: str = "LIMITED") -> str:
-        return self.yellow_bold(f"◐ {label}")
+        sym = "~" if self.ascii_mode else "◐"
+        return self.yellow_bold(f"{sym} {label}")
 
     def badge_err(self, label: str = "REVOKED") -> str:
-        return self.red_bold(f"✕ {label}")
+        sym = "x" if self.ascii_mode else "✕"
+        return self.red_bold(f"{sym} {label}")
 
     def badge_info(self, label: str) -> str:
-        return self.cyan_bold(f"● {label}")
+        sym = "*" if self.ascii_mode else "●"
+        return self.cyan_bold(f"{sym} {label}")
 
     def badge_muted(self, label: str) -> str:
-        return self.dim(f"○ {label}")
+        sym = "o" if self.ascii_mode else "○"
+        return self.dim(f"{sym} {label}")
 
     def progress_bar(
         self,
@@ -231,14 +335,16 @@ class Theme:
         width: int = 10,
         rejected: bool = False,
     ) -> str:
-        """Render a crisp, color-coded Unicode utilization bar like ``█████░░░░░  45%``."""
+        """Render a crisp, color-coded utilization bar like ``█████░░░░░  45%``."""
         if pct is None:
-            return self.dim("·")
+            return self.dim(self.dot)
         clamped = max(0.0, min(100.0, float(pct)))
         filled = round((clamped / 100.0) * width)
         empty = max(0, width - filled)
-        bar_filled = "█" * filled
-        bar_empty = "░" * empty
+        fill_ch = "#" if self.ascii_mode else "█"
+        empty_ch = "-" if self.ascii_mode else "░"
+        bar_filled = fill_ch * filled
+        bar_empty = empty_ch * empty
         pct_str = f"{int(round(clamped)):3d}%"
         if rejected or clamped >= 90.0:
             return f"{self.red_bold(bar_filled)}{self.dim(bar_empty)} {self.red_bold(pct_str)}"
@@ -257,18 +363,22 @@ class Theme:
         track: str = "·",
         framed: bool = True,
     ) -> str:
-        """Render a high-precision horizontal bar graph using Unicode 1/8-block glyphs."""
-        blocks = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+        """Render a high-precision horizontal bar graph using Unicode 1/8-block glyphs (or ASCII)."""
+        if self.ascii_mode:
+            track = "." if track in ("·", "░") else track
+        frame_ch = self.vbar
+        blocks = ("", ".", ":", "-", "=", "+", "*", "#") if self.ascii_mode else ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+        full_ch = "#" if self.ascii_mode else "█"
         if pct is None:
             inner = self.dim(track * width)
-            return f"{self.dim('│')}{inner}{self.dim('│')}" if framed else inner
+            return f"{self.dim(frame_ch)}{inner}{self.dim(frame_ch)}" if framed else inner
 
         clamped = max(0.0, min(100.0, float(pct)))
         total_eighths = int(round((clamped / 100.0) * width * 8))
         if clamped > 0.0 and total_eighths == 0:
             total_eighths = 1
         full, rem = divmod(min(total_eighths, width * 8), 8)
-        fill_str = ("█" * full) + (blocks[rem] if rem else "")
+        fill_str = (full_ch * full) + (blocks[rem] if rem else "")
         empty_len = max(0, width - len(fill_str))
         empty_str = track * empty_len
 
@@ -278,12 +388,14 @@ class Theme:
             styled_fill = self.yellow_bold(fill_str)
         elif tone == "cyan":
             styled_fill = self.cyan(fill_str)
+        elif tone == "magenta":
+            styled_fill = self.magenta(fill_str)
         else:
             styled_fill = self.green(fill_str)
 
         inner = f"{styled_fill}{self.dim(empty_str)}"
         if framed:
-            return f"{self.dim('│')}{inner}{self.dim('│')}"
+            return f"{self.dim(frame_ch)}{inner}{self.dim(frame_ch)}"
         return inner
 
     def stacked_bar(
@@ -303,9 +415,12 @@ class Theme:
             "yellow": self.yellow,
             "red": self.red,
         }
+        frame_ch = self.vbar
+        full_ch = "#" if self.ascii_mode else "█"
+        empty_ch = "." if self.ascii_mode else "░"
         if total <= 0:
-            inner = self.dim("░" * width)
-            return f"{self.dim('│')}{inner}{self.dim('│')}" if framed else inner
+            inner = self.dim(empty_ch * width)
+            return f"{self.dim(frame_ch)}{inner}{self.dim(frame_ch)}" if framed else inner
 
         parts: list[str] = []
         used_cols = 0
@@ -318,20 +433,20 @@ class Theme:
             cols = min(cols, width - used_cols)
             if cols > 0:
                 fn = color_fns.get(cname, self.green)
-                parts.append(fn("█" * cols))
+                parts.append(fn(full_ch * cols))
                 used_cols += cols
 
         rem = max(0, width - used_cols)
         if rem:
-            parts.append(self.dim("░" * rem))
+            parts.append(self.dim(empty_ch * rem))
         inner = "".join(parts)
-        return f"{self.dim('│')}{inner}{self.dim('│')}" if framed else inner
+        return f"{self.dim(frame_ch)}{inner}{self.dim(frame_ch)}" if framed else inner
 
     def sparkline(self, values: list[float], *, max_points: int = 12) -> str:
-        """Render a 0-100% normalized Unicode sparkline (▁▂▃▄▅▆▇█)."""
+        """Render a 0-100% normalized sparkline (▁▂▃▄▅▆▇█ or ASCII)."""
         if not values:
             return ""
-        glyphs = "▁▂▃▄▅▆▇█"
+        glyphs = "._-:=+*#" if self.ascii_mode else "▁▂▃▄▅▆▇█"
         pts = values[-max_points:]
         chars: list[str] = []
         for v in pts:
@@ -477,7 +592,142 @@ def render_table(
 def render_kv_panel(theme: Theme, title: str, items: list[tuple[str, str]]) -> list[str]:
     k_w = max((len(k) for k, _ in items), default=8)
     w = min(term_width(), 96)
-    lines = [theme.bold(title), theme.dim("─" * min(w, 64))]
+    lines = [theme.bold(title), theme.dim(theme.hrule * min(w, 64))]
     for k, v in items:
         lines.append(f"  {theme.dim(k.ljust(k_w))}  {v}")
+    return lines
+
+
+def vertical_bar_chart(
+    theme: Theme,
+    labels: list[str],
+    values: list[float],
+    *,
+    height: int = 7,
+    width: int = 68,
+    value_fmt: Any = None,
+    tone: str = "cyan",
+) -> list[str]:
+    """Render a vertical time-series bar chart with Y-axis scale and X-axis tick labels.
+
+    Works smoothly in both Unicode (1/8-height blocks) and ASCII fallback mode, and adapts to
+    narrow terminals by sampling/fitting the newest columns.
+    """
+    if not values or height < 2:
+        return [theme.dim("  (no time-series observations in selected window)")]
+
+    fmt = value_fmt or format_tokens
+    vmax = max(max(values), 0.0)
+    y_top = str(fmt(vmax)) if vmax > 0 else "0"
+    y_mid = str(fmt(vmax / 2.0)) if vmax > 0 else ""
+    y_w = max(len(y_top), len(y_mid), 4)
+
+    plot_w = max(8, width - y_w - 4)
+    # Decide bar width (1 or 2 chars + optional 1-char gap)
+    n = len(values)
+    if n * 3 <= plot_w:
+        bar_cols, gap = 2, 1
+    elif n * 2 <= plot_w:
+        bar_cols, gap = 1, 1
+    else:
+        bar_cols, gap = 1, 0
+        max_bars = max(1, plot_w)
+        if n > max_bars:
+            labels = labels[-max_bars:]
+            values = values[-max_bars:]
+            n = len(values)
+
+    blocks = (" ", ".", ":", "-", "=", "+", "*", "#", "#") if theme.ascii_mode else (
+        " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"
+    )
+    color_fn = {"cyan": theme.cyan, "green": theme.green, "yellow": theme.yellow, "magenta": theme.magenta}.get(
+        tone, theme.cyan
+    )
+
+    total_levels = height * 8
+    levels = [
+        (0 if vmax <= 0 or v <= 0 else max(1, min(total_levels, int(round((v / vmax) * total_levels)))))
+        for v in values
+    ]
+
+    lines: list[str] = []
+    vaxis = theme.vbar
+    for row in range(height - 1, -1, -1):
+        if row == height - 1:
+            ylab = y_top.rjust(y_w)
+        elif row == height // 2 and height >= 4:
+            ylab = y_mid.rjust(y_w)
+        elif row == 0:
+            ylab = "0".rjust(y_w)
+        else:
+            ylab = " " * y_w
+
+        row_cells: list[str] = []
+        floor_lvl = row * 8
+        for lvl in levels:
+            rem = lvl - floor_lvl
+            if rem <= 0:
+                ch = " " * bar_cols
+            elif rem >= 8:
+                ch = color_fn(blocks[8] * bar_cols)
+            else:
+                ch = color_fn(blocks[rem] * bar_cols)
+            row_cells.append(ch)
+        body = (" " * gap).join(row_cells)
+        lines.append(f"  {theme.dim(ylab)} {theme.dim(vaxis)} {body}")
+
+    step = bar_cols + gap
+    axis_len = max(1, n * step - gap)
+    corner = "+" if theme.ascii_mode else "└"
+    lines.append(f"  {' ' * y_w} {theme.dim(corner + theme.hrule * (axis_len + 1))}")
+
+    # X-axis start / middle / end labels
+    if labels:
+        first_l = labels[0][-5:] if len(labels[0]) > 8 else labels[0]
+        last_l = labels[-1][-5:] if len(labels[-1]) > 8 else labels[-1]
+        mid_l = labels[len(labels) // 2][-5:] if len(labels) >= 5 else ""
+        buf = [" "] * max(axis_len, len(first_l) + len(last_l) + 2)
+        for i, ch in enumerate(first_l):
+            if i < len(buf):
+                buf[i] = ch
+        if mid_l and axis_len >= len(first_l) + len(mid_l) + len(last_l) + 4:
+            mpos = (axis_len - len(mid_l)) // 2
+            for i, ch in enumerate(mid_l):
+                buf[mpos + i] = ch
+        if len(labels) > 1:
+            epos = max(len(first_l) + 1, axis_len - len(last_l))
+            for i, ch in enumerate(last_l):
+                if epos + i < len(buf):
+                    buf[epos + i] = ch
+        lines.append(f"  {' ' * (y_w + 3)}{theme.dim(''.join(buf).rstrip())}")
+    return lines
+
+
+def horizontal_bar_chart(
+    theme: Theme,
+    items: list[tuple[str, float, str]],
+    *,
+    width: int = 72,
+    max_label: int = 18,
+    tones: tuple[str, ...] = ("cyan", "green", "magenta", "yellow"),
+) -> list[str]:
+    """Render proportional horizontal distribution bars: ``items = [(label, value, value_text), ...]``."""
+    if not items:
+        return [theme.dim("  (no data)")]
+    total = sum(max(0.0, v) for _, v, _ in items)
+    vmax = max((max(0.0, v) for _, v, _ in items), default=0.0)
+    lbl_w = min(max_label, max(6, max(display_width(lbl) for lbl, _, _ in items)))
+    val_w = max(5, max(display_width(vt) for _, _, vt in items))
+    bar_w = max(8, min(36, width - lbl_w - val_w - 15))
+    lines: list[str] = []
+    for idx, (lbl, val, vtxt) in enumerate(items):
+        short_lbl = truncate_text(lbl, lbl_w, word_boundary=False)
+        pct_of_max = (val / vmax * 100.0) if vmax > 0 else 0.0
+        share = (val / total * 100.0) if total > 0 else 0.0
+        tone = tones[idx % len(tones)]
+        bar = theme.meter_bar(pct_of_max, width=bar_w, tone=tone, framed=False, track="·")
+        lines.append(
+            f"  {pad_cell(short_lbl, lbl_w)}  {bar}  "
+            f"{theme.bold(pad_cell(vtxt, val_w, 'right'))}  {theme.dim(f'({share:4.1f}%)')}"
+        )
     return lines
