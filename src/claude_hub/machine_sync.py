@@ -628,6 +628,8 @@ def _sync_transcripts_push(home: pathlib.Path, peer_dir: pathlib.Path, key: byte
     tdir.mkdir(parents=True, exist_ok=True)
     pushed = 0
     for jf in proj_root.glob("*/*.jsonl"):
+        if ".conflict-" in jf.name:
+            continue
         try:
             raw = jf.read_bytes()
         except OSError:

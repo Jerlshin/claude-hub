@@ -1052,19 +1052,19 @@ class RouterState:
                         "scope_id": r["scope_id"],
                     }
 
-    def check_sleep_wake(self) -> bool:
+    def check_sleep_wake(self, *, now_wall: float | None = None, now_mono: float | None = None) -> bool:
         """Detect OS sleep/wake via wall-vs-monotonic clock drift and reset stale sockets."""
-        now_wall = time.time()
-        now_mono = time.monotonic()
+        wall = time.time() if now_wall is None else now_wall
+        mono = time.monotonic() if now_mono is None else now_mono
         with self.lock:
-            drift = (now_wall - self._last_wall) - (now_mono - self._last_mono)
-            self._last_wall = now_wall
-            self._last_mono = now_mono
+            drift = (wall - self._last_wall) - (mono - self._last_mono)
+            self._last_wall = wall
+            self._last_mono = mono
             if drift <= WAKE_DRIFT_THRESHOLD_S:
                 return False
             self.wake_events += 1
         self.pool.close_all()
-        self.circuits.reset_expired(now=now_wall)
+        self.circuits.reset_expired(now=wall)
         self._log("WAKE_DETECTED", drift_s=round(drift, 1))
         return True
 
@@ -1593,8 +1593,8 @@ class RouterState:
         norm_thresh = clamp_threshold(switch_threshold) if switch_threshold is not None else None
         norm_pol = policy if policy in VALID_ROUTING_POLICIES else None
 
-        with self.lock:
-            if switch_all:
+        if switch_all:
+            with self.lock:
                 for sl_id, entry in list(self.slots.items()):
                     pid = entry.get("pid")
                     if pid and not self.pid_alive_cached(pid):
@@ -1642,8 +1642,11 @@ class RouterState:
                         pool=",".join(entry["pool_accounts"]) if entry.get("pool_accounts") else None,
                     )
                 self._persist_routes()
-                return switched
+            if switched:
+                self._persist_routes_now()
+            return switched
 
+        with self.lock:
             # Targeted switch by session_id and/or slot_id
             matched_slots: list[str] = []
             prev_session_acct = ""
@@ -1754,7 +1757,9 @@ class RouterState:
                 )
 
             self._persist_routes()
-            return switched
+        if switched:
+            self._persist_routes_now()
+        return switched
 
     def _disk_usage(self) -> dict[str, AccountUsage]:
         """Usage cache written by any process (CLI probes, other routers), re-read only on change."""
@@ -1877,6 +1882,25 @@ class RouterState:
             )
             with self.usage_lock:
                 self._usage_mem[account] = parsed
+            if status_code == 401 and "revoked" in body_text.lower():
+                self._apply_db_ops(
+                    [
+                        (
+                            "window",
+                            {
+                                "account": account,
+                                "name": "auth",
+                                "generation": fp,
+                                "pct": 100.0,
+                                "resets": None,
+                                "seen": now,
+                                "source": "router:401-revoked",
+                                "status": "rejected",
+                                "machine": self.machine_id,
+                            },
+                        )
+                    ]
+                )
             # Queue normalized window + quota-sample writes to SQLite ledger
             for wname, wobj in parsed_sig.windows.items():
                 if wobj.pct is not None or wobj.status == "rejected":

@@ -266,11 +266,18 @@ def _migrate_v1_to_v2(db: sqlite3.Connection, db_file: pathlib.Path, home: pathl
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ctype}")
 
     db.executescript(SCHEMA_V2)
+    db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
     db.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('migrated_from_v1_at', ?)",
         (str(time.time()),),
     )
     db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('machine_id', ?)", (mid,))
+
+
+def _has_v1_tables(db: sqlite3.Connection) -> bool:
+    """True when an existing v0.5.0 DB has v1 tables with PRAGMA user_version == 0."""
+    row = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+    return row is not None
 
 
 @contextlib.contextmanager
@@ -288,11 +295,12 @@ def database(home: pathlib.Path | None, *, write: bool = False) -> Iterator[sqli
             db.execute("PRAGMA busy_timeout=5000")
             db.execute("PRAGMA foreign_keys=ON")
             version = int(db.execute("PRAGMA user_version").fetchone()[0])
-            if version == 0:
+            if version == 0 and not _has_v1_tables(db):
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     db.executescript(SCHEMA_V2)
                     mid = machine_id(home)
+                    db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
                     db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('machine_id', ?)", (mid,))
                     if db.in_transaction:
                         db.commit()
@@ -301,7 +309,7 @@ def database(home: pathlib.Path | None, *, write: bool = False) -> Iterator[sqli
                         db.rollback()
                     raise
                 secure_chmod(db_file, 0o600)
-            elif version == 1:
+            elif version in (0, 1):
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     _migrate_v1_to_v2(db, db_file, home or base.parent.parent)
